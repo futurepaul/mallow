@@ -41,6 +41,7 @@ pub struct RegFlow {
     moves: Vec<(u32, u32)>
     hints: Vec<(u64, u32, u32)>
     loop_depths: Vec<u32> = []
+    edge_defs: Vec<Vec<u32>> = []
 }
 
 pub fn RegFlow.new(vregs: u32) -> RegFlow {
@@ -101,6 +102,19 @@ pub fn RegFlow.edge_moves(f: RegFlow, ei: u64) -> (u64, u64) {
 /// Remove the writes of `optional` registers that nobody reads. A dropped copy
 /// no longer reads its source, which may leave an earlier one unread.
 pub fn RegFlow.prune(mut f: RegFlow, optional: Vec<bool>) {
+    // Both backends record only virtual-to-virtual edge moves. A literal
+    // or other materialized argument still writes its parameter. Record
+    // those definitions when sealing the flow, before allocation, so a
+    // subsequently lost move cannot masquerade as a literal.
+    f.edge_defs = Vec.filled(f.edges.len(), [])
+    for ei in 0..f.edges.len() {
+        let (p0, p1) = f.block_params(f.edges[ei].to)
+        let (m0, m1) = f.edge_moves(ei)
+        for p in p0..p1 {
+            let copied = for k in m0..m1 { if f.moves[k].0 == f.params[p] { break true } } else { false }
+            if !copied { f.edge_defs[ei].push(f.params[p]) }
+        }
+    }
     let reads: Vec<u64> = Vec.filled(f.vregs.to_u64(), 0)
     for r in f.refs { if r is .Use(u) | .Copy { src: u, .. } { reads[u.to_u64()] += 1 } }
     for m in f.moves { reads[m.1.to_u64()] += 1 }
@@ -379,7 +393,7 @@ priv fn RegGraph.touches(mut g: RegGraph, a: u32, b: u32) -> bool {
     false
 }
 
-// At a CFG cut the verifier knows only the homes of the imported words.
+// At a CFG cut translation validation sees only the imported homes.
 // Two copies in different homes are independent inputs there, even when
 // they originally came from the same value. Track equality inside a block.
 priv fn reg_origin(origins: Vec<(u64, u32)>, bi: u64, v: u32) -> u32 {
@@ -657,75 +671,149 @@ pub fn allocate_registers(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> Reg
     let used: Vec<u8> = []
     for r in spec.callee_saved { if (saved >> r.to_u64()) & 1 != 0 { used.push(r) } }
     let alloc = RegAllocation { homes, used_callee_saved: used, slots }
-    verify_allocation(f, l, spec, alloc)
+    assert verify_allocation(f, spec, alloc)
     alloc
 }
 
-// Fail closed if any call-clobber, fixed-register or interference invariant is broken.
-priv fn verify_allocation(f: RegFlow, l: RegLiveness, spec: RegAllocSpec, alloc: RegAllocation) {
-    let caller_mask = 0u64
-    for r in spec.caller_saved { caller_mask |= 1u64 << r.to_u64() }
-    let saved_mask = 0u64
-    for r in alloc.used_callee_saved { saved_mask |= 1u64 << r.to_u64() }
-    let callee_mask = 0u64
-    for r in spec.callee_saved { callee_mask |= 1u64 << r.to_u64() }
+// Each row contains the names known to denote the word in one register or
+// spill slot. Row zero stays empty, so a read of an absent name always fails.
+priv struct RegContents {
+    rows: Vec<Vec<u32>>
+}
+
+priv fn RegContents.holds(c: RegContents, home: Vec<u64>, v: u32) -> bool {
+    c.rows[home[v.to_u64()]].contains(v)
+}
+
+// Rename the old words simultaneously, then move them simultaneously. In
+// particular a swap reads both old words, and a copy adds a name to *all*
+// homes holding the source. A later redefinition must forget that name in
+// all of them, even when it is still in another register or spill slot.
+priv fn RegContents.step(mut c: RegContents, home: Vec<u64>, writes: Vec<(u32, Option<u32>)>, clobbers: Vec<u8>) -> bool {
+    for i in 0..writes.len() {
+        let h = home[writes[i].0.to_u64()]
+        if h == 0 { return false }
+        for j in 0..i { if home[writes[j].0.to_u64()] == h { return false } }
+        if writes[i].1 is .Some(s) && !c.holds(home, s) { return false }
+    }
+    if !writes.is_empty() {
+        for h in 1..c.rows.len() {
+            if c.rows[h].is_empty() { continue }
+            let added: Vec<u32> = []
+            let forget = false
+            for (d, src) in writes {
+                if c.rows[h].contains(d) { forget = true }
+                if src is .Some(s) && c.rows[h].contains(s) { added.push(d) }
+            }
+            if forget { c.rows[h] = c.rows[h].filter { v => !writes.any({ w => w.0 == v }) } }
+            for d in added { c.rows[h].push(d) }
+        }
+    }
+    let values: Vec<Vec<u32>> = []
+    for (d, src) in writes {
+        values.push(if src is .Some(s) { c.rows[home[s.to_u64()]].clone() } else { [d] })
+    }
+    for r in clobbers { c.rows[1 + r.to_u64()] = [] }
+    for i in 0..writes.len() { c.rows[home[writes[i].0.to_u64()]] = values[i].clone() }
+    true
+}
+
+priv fn RegContents.meet(mut c: RegContents, incoming: RegContents) -> bool {
+    let changed = false
+    for h in 1..c.rows.len() {
+        if c.rows[h].is_empty() { continue }
+        let both = c.rows[h].filter { v => incoming.rows[h].contains(v) }
+        if both.len() != c.rows[h].len() { c.rows[h] = both; changed = true }
+    }
+    changed
+}
+
+// Check the actual reads from entry forwards, independently of the graph
+// and of the allocator's backward analysis. The first reachable edge seeds
+// a block. Subsequent edges can only remove facts, so a failed read on any
+// visit is final, and even a backedge to block zero reaches a fixed point.
+priv fn verify_allocation(f: RegFlow, spec: RegAllocSpec, alloc: RegAllocation) -> bool {
+    if alloc.homes.len() != f.vregs.to_u64() { return false }
+    let entry = RegContents { rows: Vec.filled(65 + alloc.slots.to_u64(), []) }
+    let home: Vec<u64> = []
     for v in 0..f.vregs {
         let h = alloc.homes[v.to_u64()]
         if spec.fixed_regs.get_cloned(v) is .Some(fr) {
-            assert h == .Reg(fr)
+            if h != .Reg(fr) || fr >= 64 { return false }
+            entry.rows[1 + fr.to_u64()].push(v)
         }
-        if h is .Reg(r) {
-            let bit = 1u64 << r.to_u64()
-            if l.across_calls.contains(v) || spec.call_clobbered_live.contains(v) {
-                assert caller_mask & bit == 0
+        match h {
+            .Reg(r) => {
+                if r >= 64 || spec.pinned_spill.contains(v) { return false }
+                if spec.caller_saved.contains(r) && spec.call_clobbered_live.contains(v) { return false }
+                if !spec.fixed_regs.contains(v) && spec.callee_saved.contains(r)
+                    && !alloc.used_callee_saved.contains(r) { return false }
+                home.push(1 + r.to_u64())
             }
-            if !spec.fixed_regs.contains(v) && callee_mask & bit != 0 {
-                assert saved_mask & bit != 0
+            .Slot(s) => {
+                if s >= alloc.slots { return false }
+                home.push(65 + s.to_u64())
             }
+            .Absent => home.push(0)
         }
     }
-    let origin = f.origins(spec.fixed_regs)
-    let live = RegLiveSet.new(f.vregs)
-    for bi in 0..f.blocks.len() {
-        live.start_at_exit(l, bi)
+    let nb = f.blocks.len()
+    if nb == 0 { return true }
+    let (p0, p1) = f.block_params(0)
+    let params: Vec<(u32, Option<u32>)> = []
+    for p in p0..p1 {
+        let d = f.params[p]
+        if home[d.to_u64()] != 0 { params.push((d, .None)) }
+    }
+    if !entry.step(home, params, []) { return false }
+    let exits: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for ei in 0..f.edges.len() { exits[f.edges[ei].from].push(ei) }
+    let entries: Vec<RegContents> = Vec.filled(nb, RegContents { rows: [] })
+    entries[0] = move entry
+    let work: Vec<u64> = [0]
+    let queued: Vec<bool> = Vec.filled(nb, false)
+    while !work.is_empty() {
+        let bi = work.pop() ?? break
+        queued[bi] = false
+        let state = entries[bi].clone()
         let (o0, o1) = f.block_ops(bi)
-        let oi = o1
-        while oi > o0 {
-            oi -= 1
+        for oi in o0..o1 {
             let (start, end) = f.op_refs(oi)
+            let writes: Vec<(u32, Option<u32>)> = []
             for r in start..end {
-                let (d, same) = match f.refs[r] {
-                    .Def(d) => (d, d)
-                    .Copy { dst, src } => (dst, src)
-                    .Use(_) | .Dropped => continue
-                }
-                let dh = alloc.homes[d.to_u64()]
-                if dh is .Absent { continue }
-                for v in live.items {
-                    if v != d && v != same && reg_origin(origin, bi, v) != reg_origin(origin, bi, d) {
-                        assert alloc.homes[v.to_u64()] != dh
-                    }
-                }
-                for k in r + 1..end {
-                    if f.refs[k] is .Def(e) | .Copy { dst: e, .. } && e != d {
-                        assert alloc.homes[e.to_u64()] != dh
-                    }
+                match f.refs[r] {
+                    .Use(v) => if !state.holds(home, v) { return false }
+                    .Copy { dst, src } => writes.push((dst, .Some(src)))
+                    .Def(d) => writes.push((d, .None))
+                    .Dropped => {}
                 }
             }
-            live.before(f, oi)
+            if !state.step(home, writes, if f.ops[oi].call { spec.caller_saved } else { [] }) { return false }
         }
-        let (p0, p1) = f.block_params(bi)
-        for p in p0..p1 {
-            let ph = alloc.homes[f.params[p].to_u64()]
-            if ph is .Absent { continue }
-            for v in live.items {
-                if v != f.params[p] { assert alloc.homes[v.to_u64()] != ph }
+        for ei in exits[bi] {
+            let to = f.edges[ei].to
+            let incoming = state.clone()
+            let (m0, m1) = f.edge_moves(ei)
+            let writes: Vec<(u32, Option<u32>)> = []
+            for k in m0..m1 {
+                let (d, s) = f.moves[k]
+                writes.push((d, .Some(s)))
             }
-            for q in p + 1..p1 {
-                assert alloc.homes[f.params[q].to_u64()] != ph
+            if !f.edge_defs.is_empty() {
+                for d in f.edge_defs[ei] { if home[d.to_u64()] != 0 { writes.push((d, .None)) } }
             }
+            let (a, b) = f.block_params(to)
+            for p in a..b {
+                let d = f.params[p]
+                if home[d.to_u64()] != 0 && !writes.any({ w => w.0 == d }) { return false }
+            }
+            if !incoming.step(home, writes, []) { return false }
+            if entries[to].rows.is_empty() { entries[to] = move incoming }
+            else if !entries[to].meet(incoming) { continue }
+            if !queued[to] { work.push(to); queued[to] = true }
         }
     }
+    true
 }
 
 priv fn reg_first(pool: Vec<u8>, free: u64) -> Option<u8> {

@@ -6,6 +6,37 @@ You pick the instructions. Lean 4 checks the machine code. Your tests check the 
 
 **Every time we prove another construct safe, you get to do something a little more unreasonable.**
 
+## Install
+
+The [installer](scripts/install.sh) downloads the prebuilt **v0.1.0** binary. Lean 4’s compiled proof checker runs inside `mallow`. No Lean install, no Homebrew, no source build.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/futurepaul/mallow/main/scripts/install.sh | bash
+```
+
+- **Linux x86-64** needs glibc ≥ 2.36 and the system `libgmp.so.10`.
+- The **Apple Silicon** build for **macOS 15+** comes with [replaceable GMP](THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases).
+
+<details>
+<summary>Inspect the installer first</summary>
+
+```sh
+installer=$(mktemp) &&
+  curl -fsSL https://raw.githubusercontent.com/futurepaul/mallow/main/scripts/install.sh -o "$installer" &&
+  less "$installer"
+```
+
+If you’re happy with it, run `bash "$installer"` in the same shell.
+
+</details>
+
+The installer checks the archive’s SHA-256, puts `mallow` in `~/.local/bin/` and installs both agent skills under `~/.local/share/mallow/skills/`.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+mallow --version
+```
+
 ## Keep your program
 
 Mallow is structured assembly. Write the loop in a `.mlw` file and link the object into your Blood, C or Rust program. In the [Blood example](examples/interop/blood/src/main.blood), [build the kernel and binding](examples/interop/blood/build.sh) and change one line to pick the implementation.
@@ -17,33 +48,18 @@ Mallow is structured assembly. Write the loop in a `.mlw` file and link the obje
          ByteKernels.add_bytes(mut dst, a, b)
 ```
 
-In a project you can already time, give your agent [skills/benchmax/SKILL.md](skills/benchmax/SKILL.md) and this prompt.
+Keep [`ByteKernels.Scalar`](examples/interop/blood/src/service.blood) around. It's pure Blood, so it doubles as the reference. The [interop tests](examples/interop/blood/src/interop_tests.blood) run both implementations at 11 lengths, including 63, 64 and 65.
+
+In your own project, hand your agent [skills/mallow/SKILL.md](skills/mallow/SKILL.md), [skills/benchmax/SKILL.md](skills/benchmax/SKILL.md) and a workload you can time.
 
 ```text
+Read ~/.local/share/mallow/skills/mallow/SKILL.md and ~/.local/share/mallow/skills/benchmax/SKILL.md.
 Profile my app. Benchmax one hot loop in Mallow. Keep the fallback. Require --deny-unsafe, identical output and a faster app.
 ```
 
-Keep [`ByteKernels.Scalar`](examples/interop/blood/src/service.blood) around. It's pure Blood, so it doubles as the reference. The [interop tests](examples/interop/blood/src/interop_tests.blood) run both implementations at 11 lengths, including 63, 64 and 65.
-
 ## Try to break it
 
-Now try an in-place AVX-512 version that adds `src` into `dst`. Take the mask off one load.
-
-```diff
--      vmovdqu8 b {km} {z}, [src.ptr + i];
-+      vmovdqu8 b, [src.ptr + i];
-```
-
-Give it two 65-byte buffers. The first 64 bytes go fine. The last load reads one byte you own and **63 you don't**. The store is still masked, so most output tests would pass if the extra memory happened to be readable.
-
-Mallow's front end stops the build before Lean even sees it. The rejected build writes no object. Use a fresh directory so an old one can't fool you.
-
-```text
-error[E0341]: cannot prove 64-byte SIMD slice access is within bounds
- 14 |       vmovdqu8 b, [src.ptr + i];
-```
-
-Put the mask back. Save this version as `add_bytes.mlw`.
+**The 60-second challenge.** Save this as `add_bytes.mlw` in a fresh directory. It adds `src` into `dst` in place. You can build and verify the x86-64 object on either host without executing AVX-512.
 
 ```mlw
 target x86_64(+avx512f, +avx512bw, +bmi2);
@@ -73,7 +89,21 @@ export proc add_bytes(dst: mut slice<u8>, src: slice<u8>) {
 }
 ```
 
-[Build Mallow](#build-from-source) and put it on your `PATH`. The build checks the bytes before writing them. `verify` reads the object back from disk and has Lean check those bytes against the policy derived from the source.
+**Break it.** Take the mask off the tail load from `src`. Leave the store alone.
+
+```sh
+sed 's/vmovdqu8 b {km} {z}/vmovdqu8 b/' add_bytes.mlw > broken.mlw
+mallow build --deny-unsafe --emit elf broken.mlw -o broken.o
+```
+
+```text
+error[E0341]: cannot prove 64-byte SIMD slice access is within bounds
+ 14 |       vmovdqu8 b, [src.ptr + i];
+```
+
+Give it two 65-byte buffers. The first 64 bytes go fine. The last load reads one byte you own and **63 you don't**. A masked store could hide that from your output tests. Mallow's front end stops the build before Lean even sees it. **No `broken.o`.**
+
+**Fix it and prove it.** Build the original with the mask back in place. Lean checks the bytes before Mallow writes them. `verify` reads them back from disk and checks them against the policy derived from the source.
 
 ```sh
 mallow build --deny-unsafe --emit elf add_bytes.mlw -o add_bytes.o
@@ -84,68 +114,86 @@ Now change both `vpaddb` instructions to `vpsubb`. Lean accepts it. Give it `dst
 
 ## What the last proof unlocked
 
-**One fewer barrier per iteration.** In this [PTX test](compiler/src/emit/ptx_cert_tests.blood#L2094-L2131), 256 threads write four words each to shared memory, wait at a barrier, then read another thread's words. A second barrier keeps a fast writer from starting the next iteration while a slow reader is still busy.
+**One fewer barrier per round.** In this [tiled 1D upwind PDE solver](benchmarks/ptx_pingpong/README.md), 64 threads write a tile to shared memory, wait, then read their neighbors’ values. The second barrier keeps a fast writer from starting the next round while a slow reader is still busy.
 
-| Shared memory | Barriers per iteration | Lean's verdict |
+| Shared memory | Barriers per round | Lean’s verdict |
 | --- | ---: | --- |
-| Reuse the same half | 2 | Passes |
-| Reuse the same half | 1 | Refused with `E0701` (write race) |
-| Alternate halves with `(i & 1) << 10` | 1 | Passes |
+| Reuse the same tile | 2 | Passes for non-wrapping grids |
+| Reuse it without the second barrier | 1 | Refused with `E0701` (write race). No PTX. |
+| Alternate halves with `(r & 1) << 6` | 1 | Passes the default build (`per-goal witness only`) |
 
-The low bit of `i` flips the offset between 0 and 1,024 words. Before any thread can write to the first half again, every thread has to reach the barrier in the second half. By then the old reads are done.
+Double the shared memory. Now the next round writes to the other half. By the time anyone can reuse the first half, everyone has crossed the barrier in the second. The default [race check](#what-to-watch-for) leaves the alternating kernel’s full launch grid unproved.
 
-Now an agent can try double buffering. It costs shared memory and saves a barrier. Only a benchmark gets to call it faster.
+**1.34×–1.36× faster** on an RTX 5070 Ti over 64 MiB and 256 rounds. The alternating version won **31/31** randomized, interleaved pairs in each session.
+
+| Session | 2 barriers, median | 1 barrier, median | Speedup (95% paired bootstrap CI) |
+| --- | ---: | ---: | ---: |
+| 1 | 5.1034 ms | 3.7516 ms | **1.3603×** (1.3256–1.4324×) |
+| 2 | 4.8564 ms | 3.6194 ms | **1.3418×** (1.2620–1.3997×) |
+
+**0 bytes different** across all 67,108,864 bytes between GPU kernels. Both also matched the scalar CPU reference on the 4,194,304 bytes checked.
 
 ## Same answers? How fast?
 
-### What passed the safety check
+### We kept your `bgrep`
 
-Lean checked the [eight FFmpeg kernels](benchmarks/ffmpeg_checkasm/README.md) in three ELF objects. All 137 bounds checks were elided. No `unsafe` procedures.
+Same Blood `apps/bgrep`, same CLI. We [swapped the literal-counting loop](benchmarks/bgrep/bgrep_mallow.patch). Set `MALLOW_BGREP=0` to get the original back.
 
-### What matched the reference
+The [three-way rematch](benchmarks/bgrep/README.md) ran stock `bgrep`, Mallow `bgrep` and `rg 16.0.0` on a Ryzen 9 9950X3D with `BGREP_NO_CACHE=1`. Times are medians in milliseconds over 31 paired, interleaved runs per workload. We randomized the order each round.
 
-- **[Paint](pkg/paint/README.md)** drew the same 256×256 window on eight targets. We also compared each target with pure Blood after every one of 2,000 random commands. Across 26,616,000 fuzzed bytes, **0 bytes different**.
-- **[FFmpeg](benchmarks/ffmpeg_checkasm/README.md)** ran its own `checkasm` suite. **22/22 checks passed** on each of three seeds.
-- **[Bloodshot](benchmarks/bloodshot/README.md)** rendered *Copper Relay*. The AVX-512 MP4 matched stock after decoding all 150 frames and the audio (YUV PSNR ∞ dB, SSIM 1.000000, maximum PCM delta `0.00e+00`). All six raw stills matched too. **The GPU version differed** by up to 1/255 in those RGB stills. Decoded SSIM was 0.999998.
+| Workload | Stock | Mallow | `rg` | vs. stock | vs. `rg` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `log_count_1t` (ERROR) | 7.70 | **5.56** | 8.49 | 1.38× | 1.53× |
+| `log_absent_1t` | 6.59 | 5.73 | 8.84 | 1.15× | 1.54× |
+| `log_common_1t` (INFO) | 9.33 | 8.33 | 24.11 | 1.12× | **2.89×** |
+| `log_dense_1t` | 8.60 | 6.62 | 26.94 | 1.30× | **4.07×** |
+| `tree_count_1t` | 24.57 | 23.96 | 35.92 | 1.03× | 1.50× |
+| `tree_count_mt` | 7.77 | 7.35 | 10.79 | 1.06× | 1.47× |
+| `log_regex_1t` (unchanged) | 7.24 | 7.29 | 10.98 | 0.99× | 1.51× |
 
-### What the stopwatch said
+The 95% confidence intervals against stock include a tie for the absent search, both tree walks and regex. For `ERROR` the interval was 1.08–1.72×.
 
-**Paint.** We timed the 42 commands that draw the window, from the first call until the CPU saw a finished frame. GPU times exclude framebuffer transfers. The [paint report](pkg/paint/README.md#bit-exact-verification) includes a separate run of the same workload.
+**0 bytes different** on all 10 workloads and 54 edge cases. Exit statuses matched. We sorted directory output before comparing it. Another 8,424 guard-page tests found no mismatches or overreads.
 
-| Target | Hardware | Bytes different | UI scene (median) |
-| --- | --- | ---: | ---: |
-| Pure Blood scalar | Ryzen 9 9950X3D | reference | 1,845 µs |
-| x86-64 base / AVX2 ELF | Ryzen 9 9950X3D | **0** / **0** | 772 µs / **417 µs** |
-| ARM64 Mach-O | Apple M4 Pro | **0** | 678 µs |
-| Wasm32 | Node / V8 | **0** | 3,073 µs |
-| NVIDIA PTX (CUDA) | RTX 5070 Ti | **0** | **63 µs** |
-| Khronos SPIR-V (Vulkan 1.4) | RTX 5070 Ti | **0** | 101 µs |
-| Apple Metal (MSL) | Apple M4 Pro GPU | **0** | 362 µs |
-| WebGPU WGSL (Naga→Vulkan 1.4) | RTX 5070 Ti | **0** | 103 µs |
-
-**FFmpeg.** Two kernels against handwritten NASM at the same vector width on a Ryzen 9 9950X3D. These are median cycles from [`checkasm --bench`](benchmarks/ffmpeg_checkasm/README.md), with five runs for PNG and three for audio.
-
-| Kernel | FFmpeg NASM | Mallow | Speedup |
-| --- | ---: | ---: | ---: |
-| PNG Paeth, 8 bytes per pixel, 128-bit | 15,944.4 | 5,915.9 | **2.70×** |
-| Audio `scalarproduct_int16`, 4,096 samples, AVX2 | 324.9 | 194.2 | **1.67×** |
-
-**Bloodshot.** We timed [*Copper Relay*](benchmarks/bloodshot/README.md) end to end, including rendering 150 frames at 1080p60 with 8× shutter sampling, encoding H.264 and AAC, and muxing the MP4. These are medians of three interleaved rounds on a busy Ryzen 9 9950X3D with an RTX 5070 Ti.
-
-| Post-processing | End-to-end MP4 | vs. unmodified |
-| --- | ---: | ---: |
-| Stock, unmodified | 4,885 ms | 1.00× |
-| Patched, Mallow disabled | 4,710 ms | 1.04× |
-| Mallow scalar | 4,727 ms | 1.03× |
-| Mallow AVX2 | 3,924 ms | 1.24× |
-| Mallow AVX-512 | 3,595 ms | **1.36×** |
-| Mallow PTX on RTX 5070 Ti | 3,159 ms | **1.55×** |
+We built the CPU kernels with `--deny-unsafe --require-tv-all`. Lean checked the objects. The report showed 100% of bounds checks elided, 100% of procedures compared by [CFG-TV](#what-to-watch-for) and 0 trust boundaries. Remove the AVX-512 tail mask here too and you get `E0341`. No object.
 
 ### We paid for the whole computer
 
-[`pkg/search`](pkg/search/README.md) has a pure Blood fallback, baseline x86-64 and ARM64, AVX2, AVX-512 and PTX. On 67.64 MiB of source, Ryzen 9 9950X3D AVX-512 hit **69.8 GB/s** for an absent byte (`memchr`) and **63.4 GB/s** for an absent 21-byte literal.
+[`bgrep --gpu-resident`](benchmarks/bgrep/README.md) uploads `log50m.txt` once and keeps all 48.01 MiB in RTX 5070 Ti VRAM. The baseline was warm AVX-512 on the Ryzen, in the same binary and process. Across 200 interleaved queries, **0 bytes different**.
 
-Copy the input to an RTX 5070 Ti for each query and the GPU loses at 19.5–20.3 GB/s. With the input already in VRAM, byte and literal scans reach **660–697 GB/s**. These kernel medians predate `mallow pack` (21 CPU and resident runs, 15 with upload). They haven't been rerun with the packaged dispatcher.
+An absent search went from **2.241 ms to 0.104 ms** (21.58×, 484.7 GB/s). The CPU took **597.50 ms** for the full stream.
+
+| What you pay for | 200 queries | Speedup | Crossover |
+| --- | ---: | ---: | ---: |
+| Already resident | 43.32 ms | **13.79×** | 1 query |
+| Add the 3.17 ms upload | 46.49 ms | **12.85×** | 2 queries |
+| Also add 124.05 ms for cold CUDA init and PTX JIT | 170.54 ms | **3.50×** | 43 queries |
+
+[`bgrep_ptx.mlw`](benchmarks/bgrep/bgrep_ptx.mlw) reports `ptx-race: per-goal witness only`. Check [your actual grid](skills/mallow/references/targets.md#check-one-exact-launch) with `mallow verify bgrep_ptx.ptx --against bgrep_ptx.mlw --launch grid.ptl1`.
+
+### Bloodshot
+
+[We rendered *Copper Relay*](benchmarks/bloodshot/README.md) on a Ryzen 9 9950X3D and RTX 5070 Ti. We timed the whole process, including 150 frames at 1080p60, 8× shutter sampling, H.264/AAC encoding and muxing.
+
+**Same MP4, down to the SHA-256.** `patched_off` (`MALLOW_BLOODSHOT=0`), `mallow_avx2` and `mallow_avx512` all matched `stock_unmodified` byte for byte. Decoded YUV PSNR was ∞ dB and SSIM was 1.000000. Maximum 48 kHz PCM sample delta was `0.00e+00` across every tier.
+
+**The GPU changed the picture.** `mallow_gpu` differed by up to 1/255 in the six RGB stills. Decoded SSIM was 0.999998. The scalar `mallow_base` also differed (SSIM 0.998094).
+
+| Tier | 9 rounds, median | vs. stock (95% paired bootstrap CI) | Earlier 3 rounds, median | vs. stock |
+| --- | ---: | ---: | ---: | ---: |
+| `stock_unmodified` | 19,160.2 ms | 1.00× | 4,885 ms | 1.00× |
+| `patched_off` | 17,135.8 ms | 1.12× (0.71–1.25×) | 4,710 ms | 1.04× |
+| `mallow_base` | 21,917.6 ms | 0.87× (0.60–1.10×) | 4,727 ms | 1.03× |
+| `mallow_avx2` | 16,764.6 ms | 1.14× (0.81–1.51×) | 3,924 ms | 1.24× |
+| `mallow_avx512` | 16,694.6 ms | 1.15× (0.86–1.39×) | 3,595 ms | **1.36×** |
+| `mallow_gpu` | 7,671.0 ms | **2.50×** (1.58–2.83×) | 3,159 ms | **1.55×** |
+
+Both sessions interleaved the same binaries. The shared host was busier during the nine randomized rounds (load average 79.8 → 64.3, versus roughly 47–54 earlier). Every CPU interval in the nine-round run includes a tie. Compare within each session.
+
+### Paint and FFmpeg
+
+- **[Paint](pkg/paint/README.md#bit-exact-verification)** drew the same 256×256 window on eight targets. We also compared each target with pure Blood after every one of 2,000 random commands. Across 26,616,000 fuzzed bytes, **0 bytes different**.
+- **[FFmpeg](benchmarks/ffmpeg_checkasm/README.md)** passed **22/22** `checkasm` checks on each of three seeds. Against handwritten NASM at the same vector width on a Ryzen 9 9950X3D, median cycles gave **2.70×** for PNG Paeth (8 bytes per pixel, five runs) and **1.67×** for audio `scalarproduct_int16` (4,096 samples, three runs).
 
 ## Get started
 
@@ -218,23 +266,23 @@ SPIR-V, Metal and WGSL accept [a smaller language](skills/mallow/references/targ
 
 ### Proof audits
 
-The 13 audits cover **24,623 environment theorems**. Another **242** in `Spec` and `BumperCars` bring the total to **24,865**, including helpers Lean generates. The audits allow only `[propext, Classical.choice, Quot.sound]`. The checks found **0 `sorry`** and **0 `bv_decide`**. The [build ratchet](lean/ratchet.txt) enforces the tactic count.
+The 13 audits cover **24,631 environment theorems**. Another **242** in `Spec` and `BumperCars` bring the total to **24,873**, including helpers Lean generates. The audits allow only `[propext, Classical.choice, Quot.sound]`. The checks found **0 `sorry`** and **0 `bv_decide`**. The [build ratchet](lean/ratchet.txt) enforces the tactic count.
 
 | Audit | Theorems | Audit | Theorems | Audit | Theorems |
 | --- | ---: | --- | ---: | --- | ---: |
 | [x86-64](lean/MallowCert/Audit.lean) | 9,735 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,034 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 303 |
 | [ARM64](lean/MallowCert/Arm64Audit.lean) | 5,429 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,015 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 |
-| [PTX](lean/MallowCert/PtxAudit.lean) | 2,781 | [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 814 | [Metal](lean/MallowCert/Metal/Audit.lean) | 220 |
+| [PTX](lean/MallowCert/PtxAudit.lean) | 2,789 | [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 814 | [Metal](lean/MallowCert/Metal/Audit.lean) | 220 |
 | [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,742 | [Syscall & GPU guards](lean/MallowCert/GuardAudit.lean) | 730 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 157 |
 | [Language](lean/MallowCert/LangAudit.lean) | 377 | [Spec & demo](examples/lean_spec_demo/BumperCars.lean) | 242 | | |
 
-Eight Blood modules come from Lean, including instruction encoders, policy formats, scalar and layout rules, calling conventions and the seccomp filter compiler. Run `(cd lean && lake exe mw-gen-blood --check)` to check that they match. See the [theorem index](docs/verification.md#the-theorems).
+Run `(cd lean && lake build)` to reproduce the audit counts. Eight Blood modules come from Lean, including instruction encoders, policy formats, scalar and layout rules, calling conventions and the seccomp filter compiler. Run `(cd lean && lake exe mw-gen-blood --check)` to check that they match.
 
 ### What to watch for
 
 - **Callers own the memory contract.** Pass live buffers, true lengths in elements and a CPU with the declared features. Keep writable regions separate from other arguments. [`volatile`](tests/CONCURRENCY.md) allows concurrent external writes while preserving memory safety.
 - **Read the comparison count.** On x86-64, ARM64 and Wasm32, [control-flow graph translation validation (CFG-TV)](lean/MallowCert/Core/CfgTv.lean) compares eligible procedures against the compiler's IR. Even `tv: compared 1/1 procs` leaves SIMD lane values and floating-point arithmetic to your tests. Use `--require-tv <proc>` for a particular procedure. On x86-64, `mallow export-lean` and `mallow diff-lean` help connect eligible code to [Lean specs](lean/MallowCert/Spec.lean).
-- **Check the actual PTX grid.** Default certification checks global and shared memory bounds and matching barriers. The [bounded global write-race check](lean/MallowCert/Ptx/Sound.lean#L634-L649) covers up to three workgroups. Some kernels pass because a safe launch exists. To check your concrete launch, run `mallow verify k.ptx --against k.mlw --launch grid.ptl1` with [your grid, buffers and scalars](skills/mallow/references/targets.md#check-one-exact-launch).
+- **Read `ptx-race:` before launch.** Certified PTX reports [what Lean proved](lean/MallowCert/Ptx/Sound.lean). A bounded proof covers up to three workgroups. With `per-goal witness only`, different checks can have different witnesses. Neither guarantees an arbitrary grid. Use `--require-ptx-race-static` on `check` or `build` to reject both. It accepts only proofs covering all legal grids or all non-wrapping grids. For a concrete launch, run `mallow verify k.ptx --against k.mlw --launch grid.ptl1` with [your grid, buffers and scalars](skills/mallow/references/targets.md#check-one-exact-launch). Check the report for coherent-read requirements and excluded atomics.
 - **GPU hosts still have work to do.** Supply disjoint writable buffers, true lengths, 16-byte alignment and compliant scalar arguments. Order separate dispatches. The [race proof](lean/MallowCert/Core/RaceFree.lean) covers statically separated global reads and writes and shared accesses separated by barriers. Memory-loaded indices without static separation fall outside it.
 - **Preconditions differ by target.** A violated `requires` on a safe CPU or Wasm export traps (`ud2`, `brk #1` or `unreachable`). GPU callers must enforce it.
 - **Constant-time has a scope.** For eligible `secret` procedures, Lean checks control flow, memory addresses and variable-latency division on x86-64 and ARM64. Speculative execution is outside the model.
@@ -249,7 +297,7 @@ Eight Blood modules come from Lean, including instruction encoders, policy forma
 
 ## Build from source
 
-Use Blood 0.0.26–0.0.30, Lean 4.37.0 via elan and a Linux C toolchain. The build writes `target/mallow`. Read [`AGENTS.md`](AGENTS.md) before changing the compiler.
+Use Blood 0.0.26–0.0.30, Lean 4.37.0 via elan and a C toolchain on Linux or the Xcode command line tools on Apple Silicon. The build writes `target/mallow`. Read [`AGENTS.md`](AGENTS.md) before changing the compiler.
 
 ```sh
 ./scripts/build.sh
@@ -258,7 +306,9 @@ mallow doc-test README.md
 (cd compiler && export BLOOD_JOBS=2 && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
 ```
 
-The full suite also uses Clang, GNU binutils, Node, QEMU, `spirv-val`, Naga, an NVIDIA GPU and an Apple Silicon Mac for Mach-O and Metal. If Clang 23.1.5 warns about loop vectorization, select Clang 22.1.4 with `BLOOD_CC`.
+The full suite also uses Clang, GNU binutils, Node, QEMU, `spirv-val`, Naga, an NVIDIA GPU and an Apple Silicon Mac for Mach-O and Metal. If Clang 23.1.5 warns about loop vectorization, use `BLOOD_CC` to select Clang 22.1.4 or 23.1.8.
+
+To build a redistributable archive, run [`./scripts/build_release.sh`](scripts/build_release.sh) on Linux x86-64 or Apple Silicon macOS. It writes the host’s archive and `SHA256SUMS` to `dist/`. Linux builds need the system GMP development package. See [third-party notices](THIRD_PARTY.md#binary-distribution-checklist).
 
 ## Credits
 
@@ -270,8 +320,4 @@ The full suite also uses Clang, GNU binutils, Node, QEMU, `spirv-val`, Naga, an 
 
 ## Your turn
 
-Give your agent [the Mallow language skill](skills/mallow/SKILL.md), [skills/benchmax/SKILL.md](skills/benchmax/SKILL.md) and a workload you care about.
-
-```text
-Profile my app. Benchmax one hot loop in Mallow. Keep the fallback. Require --deny-unsafe, identical output and a faster app.
-```
+[Give your agent one hot loop](#keep-your-program). Keep the fallback. Make it beat the clock.

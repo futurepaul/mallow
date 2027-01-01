@@ -150,6 +150,22 @@ request the libraries below. `compiler/csrc/mw_cert.c` bridges the verifier
 | [CaDiCaL](https://github.com/arminbiere/cadical) | MIT. Use the author notices in the matching Lean distribution for the solver archive. |
 | Linux system libraries | dl, pthread, m and libc. GNU libc is generally LGPL-2.1-or-later. Check the actual platform and any redistributed runtime files. |
 
+### GNU GMP in prebuilt releases
+
+[The release build](scripts/build_release.sh) links GNU GMP dynamically on
+both platforms under LGPLv3.
+
+- **Linux x86-64** uses the system-provided `libgmp.so.10`. You can replace
+  it with an interface-compatible modified version without rebuilding
+  Mallow (LGPLv3 §4(d)(1)). The archive includes the GPLv3 and LGPLv3
+  texts under `licenses/`.
+- **macOS ARM64** loads GNU GMP 6.3.0 from
+  `@loader_path/../lib/libgmp-mallow.10.dylib`. You can substitute an
+  interface-compatible modified library without relinking Mallow.
+  The archive includes the matching upstream source (`gmp-6.3.0.tar.xz`),
+  rebuild instructions (`GMP.txt`) and the GPLv3 and LGPLv3 texts under
+  `licenses/`.
+
 ### Binary distribution checklist
 
 1. Record the exact toolchains, archive versions, build flags and link map
@@ -164,16 +180,15 @@ request the libraries below. `compiler/csrc/mw_cert.c` bridges the verifier
    displays copyright notices, include GMP's notice and direct users to both
    licenses there. Permit modification of the library portions and reverse
    engineering for debugging those modifications.
-4. Follow [LGPLv3 §4](https://www.gnu.org/licenses/lgpl-3.0.html#section4)
+4. **For that static build**, follow [LGPLv3 §4](https://www.gnu.org/licenses/lgpl-3.0.html#section4)
    and [GPLv3 §6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
    Supply Minimal Corresponding Source (including matching GMP source,
    changes and build scripts) and Corresponding Application Code in a form
    and under terms allowing relinking with modified GMP. A practical package
    includes the other required objects or rebuildable sources, exact link
    commands and any required installation information. Test the relink.
-   A replaceable, interface-compatible shared library can satisfy §4(d)(1)
-   in a different build. Choosing GMP's GPL option requires evaluating and
-   satisfying GPL terms for the combined work.
+   Choosing GMP's GPL option requires evaluating and satisfying GPL terms
+   for the combined work.
 
 ## Optional integrations and benchmarks
 

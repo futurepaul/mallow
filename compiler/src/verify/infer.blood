@@ -4,6 +4,7 @@ namespace mallow.verify
 @derive(Copy, Eq, Show)
 pub struct VerifyConfig {
     pub max_steps: u32
+    pub max_postdom_rounds: u32 = 64
 }
 
 pub fn VerifyConfig.default() -> VerifyConfig {
@@ -339,16 +340,20 @@ pub fn infer_proc_invs(
 ) -> InferResult {
     let nb = pr.blocks.len()
     let diags: Vec<mallow.diag.Diag> = []
-    let pdom = compute_postdom(pr)
     if nb == 0 || (pr.kind is .Unsafe) {
-        return InferResult { invs: Vec.filled(nb, .None), pdom, diags }
+        return InferResult { invs: Vec.filled(nb, .None), pdom: Vec.filled(nb, Set.new()), diags }
     }
 
+    let (headers, rpo_rank, back_edges, postorder) = find_loop_headers_and_rpo(pr)
+    let .Some(pdom) = compute_postdom(pr, postorder, cfg.max_postdom_rounds) else {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0341", pr.span,
+            "verifier post-dominator round budget exhausted at ${cfg.max_postdom_rounds} in '${pr.name}'",
+            "simplify loop control flow or split the procedure"
+        ))
+        return InferResult { invs: Vec.filled(nb, .None), pdom: Vec.filled(nb, Set.new()), diags }
+    }
     let def_op = build_def_op_map(pr)
-    let cfg_info = find_loop_headers_and_rpo(pr)
-    let headers = cfg_info.0
-    let rpo_rank = cfg_info.1
-    let back_edges = cfg_info.2
     let out_edges: Vec<Vec<u64>> = Vec.filled(nb, [])
     for ei in 0..pr.edges.len() {
         out_edges[pr.edges[ei].from.idx.to_u64()].push(ei)
@@ -368,15 +373,15 @@ pub fn infer_proc_invs(
     let dummy_diags: Vec<mallow.diag.Diag> = []
 
     while !pending.is_empty() {
-        steps += 1
-        if steps > cfg.max_steps {
+        if steps >= cfg.max_steps {
             diags.push(mallow.diag.Diag.with_help(
                 "E0341", pr.span,
-                "verifier fixpoint step cap (${cfg.max_steps}) exceeded in '${pr.name}' (fail-closed)",
+                "verifier fixpoint step budget exhausted at ${cfg.max_steps} in '${pr.name}' (fail-closed)",
                 "simplify loop control flow or add explicit loop guards"
             ))
             return InferResult { invs, pdom, diags }
         }
+        steps += 1
         // Pop queued block with smallest Reverse Post-Order rank so predecessors settle before merges!
         let best_pos: u64 = 0
         let best_rank: u32 = rpo_rank[pending[0]]
@@ -516,7 +521,7 @@ priv fn merge_block_inv(a: BlockInv, b: BlockInv, widen: bool) -> BlockInv {
     }
 }
 
-priv fn find_loop_headers_and_rpo(pr: mallow.ir.IrProc) -> (Vec<bool>, Vec<u32>, Vec<bool>) {
+priv fn find_loop_headers_and_rpo(pr: mallow.ir.IrProc) -> (Vec<bool>, Vec<u32>, Vec<bool>, Vec<u64>) {
     let nb = pr.blocks.len()
     let headers: Vec<bool> = Vec.filled(nb, false)
     let back_edges: Vec<bool> = Vec.filled(pr.edges.len(), false)
@@ -527,14 +532,17 @@ priv fn find_loop_headers_and_rpo(pr: mallow.ir.IrProc) -> (Vec<bool>, Vec<u32>,
     }
     let color: Vec<u8> = Vec.filled(nb, 0u8)
     let postorder: Vec<u64> = []
-    if nb > 0 { dfs_headers_rpo(0, adj, mut color, mut headers, mut back_edges, mut postorder) }
+    // Replay validates post-dominators on every edge, including unreachable blocks.
+    for bi in 0..nb {
+        if color[bi] == 0 { dfs_headers_rpo(bi, adj, mut color, mut headers, mut back_edges, mut postorder) }
+    }
     let rpo_rank: Vec<u32> = Vec.filled(nb, nb.to_u32())
     let npo = postorder.len()
     for i in 0..npo {
         let bi = postorder[npo - 1 - i]
         rpo_rank[bi] = i.to_u32()
     }
-    (headers, rpo_rank, back_edges)
+    (headers, rpo_rank, back_edges, postorder)
 }
 
 priv fn dfs_headers_rpo(
@@ -560,7 +568,10 @@ priv fn dfs_headers_rpo(
     postorder.push(u)
 }
 
-priv fn compute_postdom(pr: mallow.ir.IrProc) -> Vec<Set<u32>> {
+// DFS postorder visits successors first except on back edges. Reverse block
+// numbers can take a round per inlined return even in an acyclic chain.
+// Never infer reconvergence from a partial (over-approximating) solution.
+priv fn compute_postdom(pr: mallow.ir.IrProc, postorder: Vec<u64>, max_rounds: u32) -> Option<Vec<Set<u32>>> {
     let nb = pr.blocks.len()
     let succs: Vec<Vec<u64>> = Vec.filled(nb, [])
     for e in pr.edges {
@@ -580,14 +591,9 @@ priv fn compute_postdom(pr: mallow.ir.IrProc) -> Vec<Set<u32>> {
             pdom.push(all_nodes.clone())
         }
     }
-    let changed = true
-    let iter: u32 = 0
-    while changed && iter < 64 {
-        changed = false
-        iter += 1
-        let bi = nb
-        while bi > 0 {
-            bi -= 1
+    for _ in 0..max_rounds {
+        let changed = false
+        for bi in postorder {
             if succs[bi].is_empty() { continue }
             let inter = pdom[succs[bi][0]].clone()
             for k in 1..succs[bi].len() {
@@ -604,8 +610,9 @@ priv fn compute_postdom(pr: mallow.ir.IrProc) -> Vec<Set<u32>> {
                 changed = true
             }
         }
+        if !changed { return .Some(move pdom) }
     }
-    pdom
+    .None
 }
 
 // =========================================================================

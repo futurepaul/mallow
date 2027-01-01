@@ -196,25 +196,25 @@ private def inclusiveUnitLoop (m : PtxModule) (pc id : Nat) (s : Symbols) : Bool
   let some (.setp .le .u32 d (.reg i) bound) := body[n]? | return false
   if (body.extract 0 n).any (fun op => (writes op).contains i) then return false
   let code := m.code.set! (pc+n) (.setp .lt .u32 d (.reg i) bound)
-  let some l := suggest {m with code} pc id s | return false
+  let some l := suggest (loopHints {m with code}) pc id s | return false
   return l.counter == i && l.modulus == some (.num 1)
 
 /-- Replay the bounded traversal with the same transfer predicates, retaining
     the first failed obligation. No report here can authorize execution. -/
-private def diagnose (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) :
+private def diagnose (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (hints : LoopHints) :
     Nat → Nat → Nat → Symbols → Path → List Loop → Except String Report
   | 0, _, pc, _, _, _ => .error s!"PC {pc}: control-flow budget exceeded"
   | n+1, splits, pc, s, path, lp => do
     let failAt := fun msg => Except.error s!"PC {pc} ({((m.code[pc]?).map PtxInsn.render).getD "<end>" |>.trimAscii}): {msg}"
-    if splits == 0 then return ← failAt "branch budget exceeded"
+    if splits == 0 then return ← failAt s!"PTX branch budget exhausted at {branchBudget}"
     let act := fetch m pc
-    let go := diagnose m p labels n splits
+    let go := diagnose m p labels hints n splits
     if let some l := lp.find? (·.pc == pc) then
       if !l.backOK p path s then
         if !l.kept s then return ← failAt "loop modifies a preserved register"
         return ← failAt "loop stride, guard or no-wrap bound not proven"
       return l.returned s
-    if let some l := suggest m pc n s then
+    if let some l := suggest hints pc n s then
       let .jump dest := act | return ← failAt "unsupported loop header"
       if !(l.pc == pc && l.id == n && l.entryOK s) then return ← failAt "loop entry invariant failed"
       let some r := closeLoop l (← go dest l.header (l.facts ++ path) (l :: lp))
@@ -228,17 +228,18 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) :
         failAt s!"warp instruction needs a workgroup of full warps, not {m.threads} threads"
       else failAt "unsupported or invalid instruction"
     | .ret => return ⟨[],some .done,0,[]⟩
-    | .assign d x => go (pc+1) (put s d (record n s d x)) path lp
+    | .assign d x => go (pc+1) (s.put d (record n s d x)) path lp
     | .forget ds => go (pc+1) (fresh n s ds) path lp
     | .jump dest => go dest s path lp
     | .branch d yes no =>
       if !(s d).known then return ← failAt "unknown branch predicate"
+      if (s d).literal then return ← go (if (s d).literalValue ≠ 0 then yes else no) s path lp
       if let some (stop,a,b) := diamond m p labels s path (s d) yes no then
         let joined := joinRegs n s a b
-        let tail ← diagnose m p labels n (splits-1) stop joined path lp
+        let tail ← diagnose m p labels hints n (splits-1) stop joined path lp
         return {(tail.log (a.sites ++ b.sites)) with cost := tail.cost + 1}
-      let a ← diagnose m p labels n (splits-1) yes s (assume true (s d) path) lp
-      let b ← diagnose m p labels n (splits-1-a.cost) no s (assume false (branchTest (s d)) path) lp
+      let a ← diagnose m p labels hints n (splits-1) yes s (assume true (s d) path) lp
+      let b ← diagnose m p labels hints n (splits-1-a.cost) no s (assume false (branchTest (s d)) path) lp
       let some r := merge (s d) a b | return ← failAt "divergent barrier or warp synchronization"
       return r
     | .sync ds =>
@@ -260,7 +261,7 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) :
       go (pc+1) (loaded n s [d]) path lp
     | .divide t d x y rem =>
       if !divOK path t (substTerm s y) then return ← failAt "division guard not proven"
-      let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))
+      let next := if t == .u32 then s.put d (record n s d (.bin (if rem then .rem32 else .div32) x y))
         else fresh n s [d]
       go (pc+1) next path lp
 
@@ -272,15 +273,12 @@ def explainPtx (policy cert ptx : ByteArray) : String := Id.run do
   let bytes := (renderPtx m).toUTF8
   for i in [:max bytes.size ptx.size] do
     if bytes[i]? != ptx[i]? then return s!"{loc}: text differs from certificate at byte {i}"
-  if !structureOK m p then
-    for ins in m.code, pc in [:m.code.size] do
-      if !wellFormed m ins then return s!"{loc}, PC {pc} ({ins.render.trimAscii}): invalid operands"
-    return loc ++ ": entry, workgroup, ABI, declarations or code size do not satisfy PTP1"
+  if let some reason := structureIssue m p then return s!"{loc}: {reason}"
   -- Use the successful traversal's sites, including an immutable-read
   -- retry. Only replay transfer failures when neither pass succeeded.
   match explore m p with
   | none =>
-    match diagnose m p (epochTable m) (m.code.size + 1) branchBudget 0 (fun _ => .top) [] [] with
+    match diagnose m p (epochTable m) (loopHints m) (m.code.size + 1) branchBudget 0 {base := fun _ => .top} [] [] with
     | .error reason => return s!"{loc}, {reason}"
     | .ok _ => return loc ++ ": incomplete synchronization schedule"
   | some rep =>

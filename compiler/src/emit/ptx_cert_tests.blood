@@ -756,7 +756,7 @@ test "PTX LLM live noncontracted f32 differs from explicit fma by one ULP and la
     }
 }
 
-test "PTX LLM exact instruction cap, uniform dot products, mixed scalar ABI and computed indices" {
+test "PTX LLM uniform dot products, mixed scalar ABI and computed indices" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let scalar = """
         target ptx;
@@ -777,16 +777,6 @@ test "PTX LLM exact instruction cap, uniform dot products, mixed scalar ABI and 
             let _ = llm_checked(src, false)
             let _ = llm_checked(src.replace("out[k] = 1.0;", "lease value: f32 = out[k];"), true)
         }
-        let src = "target ptx; gpu proc cap() workgroup(256) {}"
-        let c = mallow.ir.compile_to_ir(src, .Some(.Ptx))
-        let .Ok(a) = emit_ptx_artifact(c.ir) else { assert false; return }
-        let insn = "    mov.u32 %_t0, 0;\n"
-        let body = ""
-        for _ in 0..8191 { body.push(insn) }
-        let exact = a.ptx.replace("    ret;", "${body}    ret;")
-        assert mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(exact), exact) is .Ok
-        let over = exact.replace("    ret;", "${insn}    ret;")
-        assert mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(over), over) is .Rejected
     }
 }
 
@@ -899,6 +889,46 @@ priv fn gpu_artifact(source: str) -> PtxArtifact {
     assert c.diags.is_empty()
     let .Ok(a) = emit_ptx_artifact(c.ir) else { assert false; return PtxArtifact { policy: [], cert: [], ptx: "" } }
     a
+}
+
+test "PTX literal branches follow only the proven successor and check its memory accesses" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let choices = "if tile == 1 { x = 2; }\n".repeat(16)
+        let src = """
+            target ptx;
+            gpu proc tiles(out: mut buffer<u32>) workgroup(32) {
+              lease tile: u32 = 0;
+              lease x: u32 = 1;
+              $choices
+              if tile == 1 { out[0] = x; }
+            }
+            """
+        let dead = gpu_artifact(src)
+        assert dead.ptx.contains("bra ")
+        assert mallow.verify.check_ptx_inproc(dead.policy, dead.cert, dead.ptx) is .Ok
+        let live = gpu_artifact(src.replace("tile: u32 = 0", "tile: u32 = 1"))
+        assert mallow.verify.check_ptx_inproc(live.policy, live.cert, live.ptx) is .Rejected
+    }
+}
+
+test "PTX structural rejections name the failed header condition and exact code limit" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = gpu_artifact("target ptx; gpu proc empty() workgroup(32) {}")
+        let insn = "    mov.u32 %_t0, 0;\n"
+        let at_limit = a.ptx.replace("    ret;", "${insn.repeat(32767)}    ret;")
+        assert mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(at_limit), at_limit) is .Ok
+        for (ptx, reason) in [
+            (a.ptx.replace("empty()", "renamed()"), "entry name mismatch"),
+            (a.ptx.replace(".reqntid 32", ".reqntid 64"), "workgroup thread count mismatch"),
+            (a.ptx.replace(".reqntid 32", ".reqntid 1025"), "invalid workgroup thread count"),
+            (a.ptx.replace("empty()", "empty(\n    .param .u32 param_x\n)"), "ABI parameter mismatch"),
+            (at_limit.replace("    ret;", "${insn}    ret;"), "code size 32769 exceeds PTX limit 32768"),
+        ] {
+            let status = mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(ptx), ptx)
+            assert status is .Rejected
+            assert mallow.verify.mach_check_error(status).contains(reason)
+        }
+    }
 }
 
 /// Lean's verdict on the artifact after replacing `from` everywhere in the PTX.

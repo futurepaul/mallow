@@ -233,7 +233,7 @@ theorem State.next {S m u data lp again n s path r t r'}
 theorem model_fresh {w s r n ds result} (hg : Input.ghosts w n = overwrite r ds result)
     (hm : Models w s r) : Models w (fresh n s ds) (overwrite r ds result) := by
   intro i
-  unfold fresh overwrite
+  simp only [fresh,Symbols.read_overwrite,overwrite]
   split
   · rename_i h
     simp only [Term.val,Term.eval,hg,overwrite,h,↓reduceIte,implies_true]
@@ -242,19 +242,19 @@ theorem model_fresh {w s r n ds result} (hg : Input.ghosts w n = overwrite r ds 
 theorem model_loaded {w s r n ds result} (hg : Input.ghosts w n = overwrite r ds result)
     (hm : Models w s r) : Models w (loaded n s ds) (overwrite r ds result) := by
   intro i
-  unfold loaded overwrite
+  simp only [loaded,Symbols.read_overwrite,overwrite]
   split
   · rename_i h
     simp only [Term.val,Term.eval,hg,overwrite,h,↓reduceIte,implies_true]
   · exact hm i
 
 theorem model_record {w s r n d x} (hg : Input.ghosts w n = put r d (x.eval w.real r))
-    (hm : Models w s r) : Models w (put s d (record n s d x)) (put r d (x.eval w.real r)) := by
+    (hm : Models w s r) : Models w (s.put d (record n s d x)) (put r d (x.eval w.real r)) := by
   simp only [record]
   split
   · exact model_put hm d x
   · intro i
-    unfold put
+    simp only [Symbols.read_put,put]
     split
     · subst i
       simp [Term.val,Term.eval,hg,put]
@@ -309,9 +309,9 @@ theorem State.map {S m u data lp again n s path r t r'}
   exact ⟨transfer _ rfl hm,hp,hr⟩
 
 theorem model_forget {w s r ds result} (hm : Models w s r) :
-    Models w (overwrite s ds fun _ => .top) (overwrite r ds result) := by
+    Models w (s.overwrite ds fun _ => .top) (overwrite r ds result) := by
   intro i
-  unfold overwrite
+  simp only [Symbols.read_overwrite,overwrite]
   split
   · intro h; contradiction
   · exact hm i
@@ -323,7 +323,7 @@ theorem arm_sound {ticks S m p u data lp again n path stop fuel pc s result k r 
     (same : ∀ d, d ∉ changed → s d = initial d)
     (v : Valid m p u) (st : State S m u data lp again n s path r)
     (sub : result.sites ⊆ S.sites)
-    (next : ∀ k' r' regs path', (∀ d, d ∉ result.changed → regs d = initial d) →
+    (next : ∀ k' r' (regs : Symbols) path', (∀ d, d ∉ result.changed → regs d = initial d) →
       State S m u data lp again n regs path' r' →
       Good S m u data k' stop r' goal ((clock S.splitPhase lp ticks).count u)) : Good S m u data k pc r goal ((clock S.splitPhase lp ticks).count u) := by
   induction fuel generalizing pc s k r result changed path nested with
@@ -392,7 +392,7 @@ theorem joinRegs_sound {n u r} {s regs : Symbols} {a b : Arm} (hg : Input.ghosts
     (same : ∀ d, d ∉ a.changed ++ b.changed → regs d = s d)
     (h : Models u regs r) : Models u (joinRegs n s a b) r := by
   intro d
-  unfold joinRegs loaded overwrite
+  simp only [joinRegs,loaded,Symbols.read_overwrite]
   split
   · simp [Term.val,Term.eval,hg]
   · rename_i hd
@@ -504,7 +504,7 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {ti
           · subst i
             -- Even under fresh ghost bindings the address term denotes
             -- the actual machine register, including at a loop backedge.
-            simp only [put,overwrite,show [d].contains d = true by simp,↓reduceIte]
+            simp only [Symbols.read_put,overwrite,show [d].contains d = true by simp,↓reduceIte]
             split
             · rename_i lit
               rw [show off.val u = off.literalValue from literal_val lit _ _] at value
@@ -542,6 +542,11 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {ti
     split at ok <;> try contradiction
     rename_i test
     have known : (s d).known := by simpa using test
+    split at ok
+    · rename_i lit
+      have eq : r d = (s d).literalValue := (hr _ known).trans (literal_val lit _ _)
+      exact Good.next (rest := goal) (by rw [hf,advance,eq]) (by exact ⟨trivial,trivial⟩)
+        (Sound.next (ih _) ok v (st.next fun _ _ _ hm => hm) fit) rfl
     split at ok
     · rename_i stop a b arms
       obtain ⟨tail,ht,rfl⟩ := verdict_map.mp (read_ok.mp ok)
@@ -605,7 +610,7 @@ theorem header_state {S m p} {l : Loop} {u data r again next lp path s} {ρ : Na
   have idx := index_eval (w := w) snap turned hi
   refine ⟨?_,?_,?_⟩
   · intro d
-    unfold Loop.header
+    simp only [Loop.header,Symbols.read_put,Symbols.read_overwrite,Symbols.read_base]
     split
     · subst d; exact fun _ => idx.symm
     · split
@@ -741,7 +746,7 @@ theorem loop_sound {ticks S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest 
         simp only [Loop.goal,ht,next,↓reduceIte,Bool.false_eq_true]
         exact recur regs' (by change 2^32 - _ < 2^32 - _; omega) hi' hc' hk k'
 
-theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable m) S.immutable S.splitPhase n budget) := by
+theorem check_sound (S m p n budget) : Sound S m p n (checkWith ⟨m,p,epochTable m,S.immutable,S.splitPhase,loopHints m⟩ n budget) := by
   induction n generalizing budget with
   | zero => intro ticks pc s path lp report h; contradiction
   | succ n ih =>

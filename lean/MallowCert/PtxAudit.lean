@@ -72,9 +72,9 @@ run_cmd do
     .label "$L_end",write,.ret,
     .label "$L_dead",write,.bra none "$L_step",
     .label "$L_body",.alu .mov .u64 (.tmp .a0) [.imm 0],.bra none "$L_step"]
-  let some l := suggest loop 0 1 (fun _ => .num 0) | throwError "missed loop"
+  let some l := suggest (loopHints loop) 0 1 {base := fun _ => .num 0} | throwError "missed loop"
   unless l.keep == [.r 1] do throwError "incorrect preserved registers {repr l.keep}"
-  unless (suggest loop 4 1 (fun _ => .num 0)).isNone do throwError "mistook step for header"
+  unless (suggest (loopHints loop) 4 1 {base := fun _ => .num 0}).isNone do throwError "mistook step for header"
   logInfo m!"Passed {cases.length} PTX execution checks"
 
 open Lean in

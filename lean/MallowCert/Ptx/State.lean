@@ -1,3 +1,4 @@
+import Std.Data.TreeMap
 import MallowCert.PtxMachine
 import MallowCert.Core.RaceFree
 
@@ -144,7 +145,7 @@ def wellFormed (m : PtxModule) := operands m m.regType
 
 -- Register declarations are often one per line. Build the index once
 -- per module instead of scanning every declaration for every operand.
-local instance : Hashable PtxReg where
+instance : Hashable PtxReg where
   hash
     | .r i => hash i
     | .ptr i => hash (i,1)
@@ -208,19 +209,85 @@ def scalarOK (ty : PtxType) (name : String) : Bool :=
   | .u64 => !(name.endsWith "_ptr" || name.endsWith "_len")
   | _ => false
 
-def structureOK (m : PtxModule) (p : PtxPolicy) : Bool :=
-  m.code.size ≤ 8192 && m.name == p.entry && m.threads == p.threads && 0 < m.threads && m.threads ≤ 1024 &&
-  p.scalars.all (fun (t,name) => scalarOK t name) && p.buffers.all (0 < ·.stride) &&
-  m.params == (p.buffers.flatMap fun b =>
-    [(.u64,"param_" ++ b.name ++ "_ptr"),(.u64,"param_" ++ b.name ++ "_len")]) ++
-      p.scalars &&
-  (m.params.map Prod.snd).Nodup && (m.shared.map Prod.fst).Nodup &&
-  distinctNames {} (m.regs.flatMap fun pair => pair.2.map PtxReg.text) &&
-  (m.code.toList.filterMap fun insn =>
-    if let .label name := insn then some name else none).Nodup &&
-  checkOperands m && decodePtx (renderPtx m) == some m
+def codeLimit : Nat := 32768
 
-abbrev Symbols := PtxReg → Term
+/-- Keep rejection reasons and the structural acceptance test in lockstep. -/
+def structureIssue (m : PtxModule) (p : PtxPolicy) : Option String :=
+  if ¬ (0 < m.threads ∧ m.threads ≤ 1024) then
+    some s!"invalid workgroup thread count {m.threads} (expected 1..1024)"
+  else if m.code.size > codeLimit then some s!"code size {m.code.size} exceeds PTX limit {codeLimit}"
+  else if m.name != p.entry then some s!"entry name mismatch (found '{m.name}')"
+  else if m.threads != p.threads then
+    some s!"workgroup thread count mismatch (expected {p.threads}, found {m.threads})"
+  else if !p.scalars.all (fun (t,name) => scalarOK t name) then some "invalid scalar parameter"
+  else if !p.buffers.all (0 < ·.stride) then some "invalid buffer stride"
+  else if m.params != (p.buffers.flatMap fun b =>
+    [(.u64,"param_" ++ b.name ++ "_ptr"),(.u64,"param_" ++ b.name ++ "_len")]) ++
+      p.scalars then some "ABI parameter mismatch"
+  else if ¬ (m.params.map Prod.snd).Nodup then some "duplicate parameter name"
+  else if ¬ (m.shared.map Prod.fst).Nodup then some "duplicate shared-memory declaration"
+  else if !distinctNames {} (m.regs.flatMap fun pair => pair.2.map PtxReg.text) then
+    some "duplicate register declaration"
+  else if ¬ (m.code.toList.filterMap fun insn =>
+    if let .label name := insn then some name else none).Nodup then some "duplicate label"
+  else if !checkOperands m then Id.run do
+    for ins in m.code, pc in [:m.code.size] do
+      if !wellFormed m ins then return some s!"PC {pc} ({ins.render.trimAscii}): invalid operands"
+    return some "invalid operands"
+  else if decodePtx (renderPtx m) != some m then some "noncanonical PTX rendering"
+  else none
+
+def structureOK (m : PtxModule) (p : PtxPolicy) : Bool :=
+  (structureIssue m p).isNone
+
+-- A structural key keeps lookup reducible in the kernel (unlike hashing).
+private def PtxReg.key : PtxReg → List Nat
+  | .r i => [0,i]
+  | .ptr i => [1,i]
+  | .len i => [2,i]
+  | .v i j => [3,i,j]
+  | .tmp t => [4,t.ctorIdx]
+
+private theorem sameKey (i d : PtxReg) : i.key = d.key ↔ i = d := by
+  have scratch (x y : Scratch) : x.ctorIdx = y.ctorIdx ↔ x = y := by
+    cases x <;> cases y <;> decide
+  cases i <;> cases d <;> simp [PtxReg.key,scratch]
+
+/-- Index register writes since the last loop header. A chain of functional
+    updates otherwise makes rechecking every saved register quadratic. -/
+structure Symbols where
+  base : PtxReg → Term
+  updates : Std.TreeMap (List Nat) Term := {}
+
+def Symbols.read (s : Symbols) (r : PtxReg) : Term :=
+  match s.updates[r.key]? with
+  | some t => t
+  | none => s.base r
+
+instance : CoeFun Symbols (fun _ => PtxReg → Term) := ⟨Symbols.read⟩
+
+def Symbols.put (s : Symbols) (d : PtxReg) (t : Term) : Symbols :=
+  {s with updates := s.updates.insert d.key t}
+
+@[simp] theorem Symbols.read_put (s : Symbols) (d : PtxReg) (t : Term) (i : PtxReg) :
+    (s.put d t) i = if i = d then t else s i := by
+  simp [Symbols.put,Symbols.read,Std.TreeMap.getElem?_insert,sameKey]
+  grind
+
+def Symbols.overwrite (s : Symbols) (ds : List PtxReg) (data : PtxReg → Term) : Symbols :=
+  ds.foldl (fun m d => m.put d (data d)) s
+
+@[simp] theorem Symbols.read_overwrite (s : Symbols) (ds : List PtxReg) (data : PtxReg → Term) (i : PtxReg) :
+    (s.overwrite ds data) i = if ds.contains i then data i else s i := by
+  induction ds generalizing s with
+  | nil => simp [Symbols.overwrite]
+  | cons d ds ih =>
+    rw [show s.overwrite (d :: ds) data = (s.put d (data d)).overwrite ds data from rfl, ih]
+    simp only [Symbols.read_put,List.contains_cons,Bool.or_eq_true,beq_iff_eq]
+    grind
+
+@[simp] theorem Symbols.read_base (f : PtxReg → Term) (i : PtxReg) :
+    ({base := f} : Symbols) i = f i := by simp [Symbols.read]
 
 def Term.val (u : Input) (x : Term) := x.eval u (fun _ => 0)
 
@@ -308,9 +375,9 @@ theorem subst_sound {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
 
 theorem model_put {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
     (d : PtxReg) (x : Term) :
-    Models u (put s d (substTerm s x)) (put r d (x.eval u.real r)) := by
+    Models u (s.put d (substTerm s x)) (put r d (x.eval u.real r)) := by
   intro i
-  unfold put
+  simp only [Symbols.read_put,put]
   split
   · exact subst_sound h x
   · exact h i

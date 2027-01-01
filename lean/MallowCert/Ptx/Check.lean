@@ -153,11 +153,15 @@ private def reachable (edges : Array (List Nat)) (start : Nat) : Array Bool := I
 private def loopWrites (m : PtxModule) (header : Nat) : Option (List PtxReg × Bool) := do
   let mut succ := Array.replicate m.code.size []
   let mut pred := Array.replicate m.code.size []
-  for pc in [:m.code.size] do
-    let next := match fetch m pc with
-      | .jump dest => [dest]
-      | .branch _ yes no => [yes,no]
-      | .ret | .fault => []
+  -- This is a proposal only. Index labels once per walk instead of
+  -- lowering every operand and scanning the module again for each branch.
+  let mut targets : Std.HashMap String Nat := {}
+  for ins in m.code, pc in [:m.code.size] do
+    if let .label name := ins then targets := targets.insert name pc
+  for ins in m.code, pc in [:m.code.size] do
+    let next := match ins with
+      | .bra pred name => targets[name]?.toList ++ (if pred.isSome then [pc+1] else [])
+      | .ret | .trap .. => []
       | _ => [pc+1]
     for dest in next do
       if dest ≥ m.code.size then continue
@@ -210,7 +214,7 @@ private def fixedStep (m : PtxModule) (body : Array PtxInsn) (i : PtxReg) (keep 
 
 /-- Discovery is only a heuristic. Both the incoming and returning edges
     are checked, even when the apparent write set is incomplete. -/
-def suggest (m : PtxModule) (pc id : Nat) (s : Symbols) : Option Loop := do
+private def loopPlan (m : PtxModule) (pc : Nat) : Option (Nat → Symbols → Loop) := do
   let .label label ← m.code[pc]? | none
   let body := m.code.extract pc m.code.size
   guard (body.contains (.bra none label))
@@ -226,16 +230,30 @@ def suggest (m : PtxModule) (pc id : Nat) (s : Symbols) : Option Loop := do
       | some (.cvt .plain .u64 .u32 _ (.reg i)) => some i
       | _ => some lhs
   let (dirty,syncs) ← loopWrites m pc
-  let keep := (m.regs.flatMap Prod.snd).filter fun r =>
-    !dirty.contains r && (s r).known
-  return ⟨pc,id,i,vector,keep,s,fixedStep m body i keep s,syncs && !vector && (s i).uniform⟩
+  let dirty := Std.HashSet.ofList dirty
+  let clean := (m.regs.flatMap Prod.snd).filter (!dirty.contains ·)
+  return fun id s =>
+    let keep := clean.filter fun r => (s r).known
+    ⟨pc,id,i,vector,keep,s,fixedStep m body i keep s,syncs && !vector && (s i).uniform⟩
+
+abbrev LoopHints := Array (Option (Thunk (Option (Nat → Symbols → Loop))))
+
+/-- Cache only the control-flow analysis of each label. Different paths
+    still supply their own symbols and must prove entry and every backedge. -/
+def loopHints (m : PtxModule) : LoopHints :=
+  m.code.mapIdx fun pc insn =>
+    if insn matches .label .. then some (Thunk.mk fun _ => loopPlan m pc) else none
+
+def suggest (plans : LoopHints) (pc id : Nat) (s : Symbols) : Option Loop := do
+  let some t ← plans[pc]? | none
+  return (← t.get) id s
 
 def Loop.index (l : Loop) : Term :=
   .low (if l.turn then .round l.pc else if l.vector then .idx l.id l.counter else .sym l.id l.counter)
 
-def Loop.header (l : Loop) : Symbols := fun d =>
-  if d = l.counter then l.index
-  else if l.keep.contains d then l.saved d else .sym l.id d
+def Loop.header (l : Loop) : Symbols :=
+  let initial : Symbols := {base := .sym l.id}
+  (initial.overwrite l.keep l.saved).put l.counter l.index
 
 def Loop.kept (l : Loop) (s : Symbols) :=
   l.keep.all fun d => (s d).known && s d == l.saved d
@@ -445,12 +463,12 @@ def record (n : Nat) (s : Symbols) (d : PtxReg) (x : Term) : Term :=
   else .sym n d
 
 def fresh (n : Nat) (s : Symbols) (ds : List PtxReg) : Symbols :=
-  overwrite s ds (.sym n)
+  s.overwrite ds (.sym n)
 
 /-- Words read from memory stay recognizable: an index built from them
     depends on data that no launch condition describes. -/
 def loaded (n : Nat) (s : Symbols) (ds : List PtxReg) : Symbols :=
-  overwrite s ds (.load n)
+  s.overwrite ds (.load n)
 
 open Core (AccessKind AccessSpace)
 
@@ -673,12 +691,12 @@ def arm (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (stop : Nat) (c : C
       return ⟨a.changed ++ b.changed, a.sites ++ b.sites, a.memory || b.memory, a.candidate || b.candidate⟩
     | .assign d x =>
       let t := substTerm s x
-      if (t.spend 256).isSome then arm m p labels stop c n path nested (pc+1) (put s d t) (d :: changed) else none
-    | .forget ds => arm m p labels stop c n path nested (pc+1) (overwrite s ds fun _ => .top) (ds ++ changed)
+      if (t.spend 256).isSome then arm m p labels stop c n path nested (pc+1) (s.put d t) (d :: changed) else none
+    | .forget ds => arm m p labels stop c n path nested (pc+1) (s.overwrite ds fun _ => .top) (ds ++ changed)
     | .mem w sp t a ds => do
       let facts := accessPath m path (s a)
       guard (memoryOK m p facts sp t w (s a))
-      let result ← arm m p labels stop c n path nested (pc+1) (overwrite s ds fun _ => .top) (ds ++ changed)
+      let result ← arm m p labels stop c n path nested (pc+1) (s.overwrite ds fun _ => .top) (ds ++ changed)
       let log := c.sites pc facts sp t w (s a) p (labelAt labels pc)
       return {result with
         memory := true
@@ -727,20 +745,25 @@ def afterMemory (ro : Bool) (p : PtxPolicy) (n : Nat) (s : Symbols) (w : Bool)
     match w,sp,t,ds,s a with
     | false,.global,.u32,[d],.bin .add64 (.base name) off =>
       if uniformSource p name off then
-        put s d (if off.literal then .scalar (roKey name off.literalValue) else .ro name (s a))
+        s.put d (if off.literal then .scalar (roKey name off.literalValue) else .ro name (s a))
       else loaded n s ds
     | _,_,_,_,_ => loaded n s ds
   else loaded n s ds
 
-def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro splitPhase : Bool) (n budget : Nat) (go : Nat → Checker)
+-- Inlining exposes tail calls to checkWith. A long straight-line run
+-- otherwise consumes one native stack frame per instruction.
+@[inline] def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro splitPhase : Bool) (n budget : Nat) (go : Nat → Checker)
     (ticks pc : Nat) (s : Symbols) (path : Path) (lp : List Loop) : Act → Verdict
   | .fault => .error .ordinary
   | .ret => .ok ⟨[],some .done,0,[]⟩
-  | .assign d x => go budget ticks (pc+1) (put s d (record n s d x)) path lp
+  | .assign d x => go budget ticks (pc+1) (s.put d (record n s d x)) path lp
   | .forget ds => go budget ticks (pc+1) (fresh n s ds) path lp
   | .jump dest => go budget ticks dest s path lp
   | .branch d yes no =>
     if !(s d).known then .error .ordinary else
+    -- Inlined tile selectors often compare two constants. A literal test
+    -- has just one successor and consumes fuel like an unconditional jump.
+    if (s d).literal then go budget ticks (if (s d).literalValue ≠ 0 then yes else no) s path lp else
     -- A diamond forgets the destinations of both arms. In coherent
     -- mode follow uniform guards separately so a guarded read survives.
     match (if ro && (s d).uniform then none else diamond m p labels s path (s d) yes no (clock splitPhase lp ticks)) with
@@ -772,7 +795,7 @@ def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro splitPhase 
     else .error .ordinary
   | .divide t d x y rem =>
     if divOK path t (substTerm s y) then
-      let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))
+      let next := if t == .u32 then s.put d (record n s d (.bin (if rem then .rem32 else .div32) x y))
         else fresh n s [d]
       go budget ticks (pc+1) next path lp
     else .error .ordinary
@@ -787,15 +810,26 @@ def closeLoop (l : Loop) (r : Report) : Option Report :=
     return {r with out := some (.loop l.pc (l.saved l.counter) (← r.out))}
   else some {r with back := r.back.filter (· != l.id)}
 
-def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro splitPhase : Bool) : Nat → Nat → Checker
+structure CheckContext where
+  m : PtxModule
+  p : PtxPolicy
+  labels : Array Nat
+  ro : Bool
+  splitPhase : Bool
+  hints : LoopHints
+
+def checkWith (ctx : CheckContext) : Nat → Nat → Checker
   | 0, _ => fun _ _ _ _ _ => .error .ordinary
   | n+1, budget => fun ticks pc s path lp =>
-    let go := checkWith m p labels ro splitPhase n
+    let m := ctx.m
+    let p := ctx.p
+    let splitPhase := ctx.splitPhase
+    let go := checkWith ctx n
     if budget == 0 then .error .ordinary else
     if let some l := lp.find? (·.pc == pc) then
       if !l.backOK p path s then .error .ordinary else
       if (clock splitPhase lp ticks).back l s then .ok (l.returned s) else .error .clock
-    else if let some l := suggest m pc n s then
+    else if let some l := suggest ctx.hints pc n s then
       match fetch m pc with
       | .jump dest =>
         if l.pc == pc && l.id == n && l.entryOK s then
@@ -804,13 +838,13 @@ def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro splitPhas
           else .error .clock
         else .error .ordinary
       | _ => .error .ordinary
-    else inspect m p labels ro splitPhase n budget go ticks pc s path lp (fetch m pc)
+    else inspect m p ctx.labels ctx.ro splitPhase n budget go ticks pc s path lp (fetch m pc)
 
 /-- Total branch visits, debited across both successors. -/
 def branchBudget := 4096
 
 def runCheck (m : PtxModule) (p : PtxPolicy) (ro splitPhase : Bool) :=
-  checkWith m p (epochTable m) ro splitPhase (m.code.size + 1) branchBudget 0 0 (fun _ => .top) [] []
+  checkWith ⟨m,p,epochTable m,ro,splitPhase,loopHints m⟩ (m.code.size + 1) branchBudget 0 0 {base := fun _ => .top} [] []
 
 /-- Only a hint. A failed clock invariant falls back to the ordinary
     conservative epoch labels. -/

@@ -133,7 +133,47 @@ test "Round 8 P0-2: inferencer step cap fails closed with E0341" {
     let compiled = mallow.ir.compile_to_ir("target x86_64;\nproc f(xs: slice<u64>) -> u64 {\n  lease s: u64 = 0;\n  for i in 0..xs.len {\n    s += xs[i];\n  }\n  return s;\n}\n", .Some(.X86_64))
     assert compiled.diags.is_empty()
     let rep = verify_module(compiled.ir, VerifyConfig { max_steps: 2 })
-    assert has_diag_code(rep.diags, "E0341")
+    assert rep.diags.len() == 1 && rep.diags[0].code == "E0341"
+    assert rep.diags[0].message.contains("fixpoint step budget exhausted at 2")
+}
+
+test "post-dominator exhaustion stops inference before replaying partial reconvergence facts" {
+    let c = mallow.ir.compile_to_ir("""
+        target ptx;
+        gpu proc spin(n: u32) workgroup(32) {
+          lease i: u32 = 0;
+          while i < n { i += 1; }
+          barrier();
+        }
+        """, .Some(.Ptx))
+    assert c.diags.is_empty()
+    let cfg = VerifyConfig.default()
+    cfg.max_postdom_rounds = 1
+    let rep = verify_module(c.ir, cfg)
+    assert rep.diags.len() == 1 && rep.diags[0].code == "E0341"
+    assert rep.diags[0].message.contains("post-dominator round budget exhausted at 1")
+}
+
+test "post-dominators converge across long chains of nested inline float selects" {
+    // Inlining puts each continuation before the inner return in block order.
+    // Reconvergence after the divergent branch must still be proved at the barrier.
+    let chain = "x = weight(x, tid < 16);\n".repeat(72)
+    let src = """
+        target ptx;
+        inline proc min_f32(a: f32, b: f32) -> f32 { return select(a < b, a, b); }
+        inline proc weight(x: f32, seen: bool) -> f32 {
+          return select(seen, min_f32(x, 80.0), 0.0);
+        }
+        gpu proc weights() workgroup(32) {
+          lease tid: u32 = local_id.x;
+          lease x: f32 = 0.0;
+          if tid < 16 { x = 1.0; }
+          $chain
+          barrier();
+        }
+        """
+    assert compile_and_verify(src, .Some(.Ptx)).diags.is_empty()
+    assert has_diag_code(compile_and_verify(src.replace("barrier();", "if tid < 16 { barrier(); }"), .Some(.Ptx)).diags, "E0365")
 }
 
 test "pool-tag laundering blocked across copies, arithmetic, joins, slots, and returns (E0359)" {

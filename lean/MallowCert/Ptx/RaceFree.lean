@@ -260,20 +260,35 @@ theorem Shape.gid_bound {k : Shape} {u path} (su : k.sound u) (h : Holds u path)
   have lt := bound_sound (x := k.gid) su h
   rwa [gid_val su,Nat.mod_mod] at lt
 
-def Shape.bits (k : Shape) (path : Path) : Term → Bits
-  | .tid => Bits.source .lane k.lanes
-  | .cta => Bits.source .group (k.bound path .cta)
-  | .num n => Bits.mask Bits.unknown n
+/-- Return the bit function as data, so each addition checks for carries
+    once. Otherwise native code repeats the 32-bit check for each queried
+    bit, recursively through every nested addition in a tiled address. -/
+structure BitSummary where
+  read : Bits
+
+def BitSummary.add (x y : BitSummary) : BitSummary :=
+  if (List.range 32).all (fun i => x.read i == .zero || y.read i == .zero)
+  then ⟨Bits.union x.read y.read⟩ else ⟨Bits.unknown⟩
+
+theorem BitSummary.read_add (x y : BitSummary) :
+    (x.add y).read = Bits.plus x.read y.read := by
+  unfold BitSummary.add Bits.plus
+  split <;> rfl
+
+def Shape.bits (k : Shape) (path : Path) : Term → BitSummary
+  | .tid => ⟨Bits.source .lane k.lanes⟩
+  | .cta => ⟨Bits.source .group (k.bound path .cta)⟩
+  | .num n => ⟨Bits.mask Bits.unknown n⟩
   | .low x => k.bits path x
-  | .bin .band x (.num n) => Bits.mask (k.bits path x) n
-  | .bin .shl x (.num n) => Bits.left (k.bits path x) (min 32 n)
-  | .bin .shr x (.num n) => Bits.right (k.bits path x) (min 32 n)
-  | .bin .mul32 x (.num n) => Bits.scale (k.bits path x) n
-  | .bin .bor x y => Bits.union (k.bits path x) (k.bits path y)
+  | .bin .band x (.num n) => ⟨Bits.mask (k.bits path x).read n⟩
+  | .bin .shl x (.num n) => ⟨Bits.left (k.bits path x).read (min 32 n)⟩
+  | .bin .shr x (.num n) => ⟨Bits.right (k.bits path x).read (min 32 n)⟩
+  | .bin .mul32 x (.num n) => ⟨Bits.scale (k.bits path x).read n⟩
+  | .bin .bor x y => ⟨Bits.union (k.bits path x).read (k.bits path y).read⟩
   | .bin .add32 x y =>
-    if Term.bin .add32 x y = k.gid then Bits.source .gid (k.bound path k.gid)
-    else Bits.plus (k.bits path x) (k.bits path y)
-  | x => Bits.bounded (k.bound path x)
+    if Term.bin .add32 x y = k.gid then ⟨Bits.source .gid (k.bound path k.gid)⟩
+    else (k.bits path x).add (k.bits path y)
+  | x => ⟨Bits.bounded (k.bound path x)⟩
 
 theorem Shape.group_bound {k : Shape} {u path} (su : k.sound u) (h : Holds u path) :
     u.cta < k.bound path .cta := by
@@ -284,7 +299,7 @@ theorem Shape.group_bound {k : Shape} {u path} (su : k.sound u) (h : Holds u pat
   rwa [Nat.mod_eq_of_lt (by omega)] at lt
 
 theorem Shape.bits_sound {k : Shape} {u path} (su : k.sound u) (h : Holds u path) (t : Term) :
-    Bits.Valid (coords u.cta u.tid k.lanes) (t.val u) (k.bits path t) := by
+    Bits.Valid (coords u.cta u.tid k.lanes) (t.val u) (k.bits path t).read := by
   induction t using Shape.bits.induct k <;> rw [Shape.bits] <;> try assumption
   · exact Bits.source_valid (axis := .lane) su.tid
   · exact Bits.source_valid (axis := .group) (group_bound su h)
@@ -300,7 +315,7 @@ theorem Shape.bits_sound {k : Shape} {u path} (su : k.sound u) (h : Holds u path
   · rename_i x y eq
     rw [ite_eq_left eq,eq,gid_val su]
     exact Bits.source_valid (axis := .gid) (gid_bound su h)
-  · rename_i x y ne ih jh; rw [ite_eq_right ne]; exact ih.plus jh
+  · rename_i x y ne ih jh; rw [ite_eq_right ne,BitSummary.read_add]; exact ih.plus jh
   · exact Bits.bounded_valid (bound_sound su h)
 
 /-- Exactly one element per site. Vector and multi-element coverage
@@ -308,7 +323,7 @@ theorem Shape.bits_sound {k : Shape} {u path} (su : k.sound u) (h : Holds u path
 def Shape.partition (k : Shape) (s : Site) : Option Layout := do
   let (i,c) ← elementAt 4 s.offset
   guard (word i && c + s.width ≤ 4)
-  return Bits.layout (k.bits s.path i) (k.bound s.path .cta) k.lanes (k.bound s.path k.gid)
+  return Bits.layout (k.bits s.path i).read (k.bound s.path .cta) k.lanes (k.bound s.path k.gid)
 
 def partitioned (k : Shape) (g : List Site) (localOnly : Bool) : Bool :=
   (g.head?.bind k.partition).any fun l =>

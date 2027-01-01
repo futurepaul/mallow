@@ -125,8 +125,9 @@ theorem explore_threads {m p rep} (ok : explore m p = some rep) :
     0 < m.threads ∧ m.threads ≤ 1024 := by
   simp [explore,guard,Option.bind_eq_some_iff] at ok
   have hs := ok.1
-  simp only [structureOK,Bool.and_eq_true,decide_eq_true_eq] at hs
-  grind
+  apply Classical.byContradiction
+  intro bad
+  simp [structureOK,structureIssue,bad] at hs
 
 /-- Recover the clock selected by proof search, without rerunning the
     traversal in the executable checker. -/

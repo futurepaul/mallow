@@ -1740,8 +1740,7 @@ test "arm64 bswap, lzcnt, tzcnt, popcnt and rev, rev16, clz, rbit on leases cert
         assert c.diags.is_empty()
         for fmt in [Arm64Format.Elf64, .MachO64] {
             let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
-            assert cfg.checked_procs == 21 && cfg.skipped_procs == 1
-            assert cfg.skipped[0].0 == "spilled" && cfg.skipped[0].1 == "stack arguments"
+            assert cfg.checked_procs == 22 && cfg.skipped_procs == 0
             let verdict = mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, bytes)
             if !(verdict is .Ok) { std.sys.Stdio.eprintln(mallow.verify.mach_check_error(verdict)) }
             assert verdict is .Ok
@@ -3430,6 +3429,69 @@ test "arm64 CFG-TV rejects fresh safety certificates for scalar, branch and edge
                 }
                 tv.push(0)
                 assert mallow.verify.check_arm64_cfg_tv_inproc(tv, policy, original, bytes) is .ParseError
+            }
+        }
+    }
+}
+
+test "arm64 CFG-TV checks incoming and outgoing stack bytes on both ABIs" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            proc mix(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,
+                     p:u8,q:u8,r:u16,s:u32,t:u64,v:slice<u8>) -> u64 {
+                return u64(p) + u64(q)*3 + u64(r) + u64(s) + t + v.len;
+            }
+            export proc probe(x:u8,y:u8,z:u16,w:u32,n:u64,v:slice<u8>) -> u64 {
+                return mix(n,n,n,n,n,n,n,n,x,y,z,w,n,v);
+            }
+            // The load of each raw byte must preserve CMP until CSEL.
+            export proc pick(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,p:bool,q:bool) -> bool {
+                return select(a < b, p, q);
+            }
+            // An inlined literal on the left can become CBZ on the right.
+            export proc zero_left(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,x:u32) -> u32 {
+                lease z:u64 = 0;
+                if z == 6 || z == 8 { return 7; }
+                return x;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let darwin = fmt is .MachO64
+            let ir = c.ir
+            let (policy, cert, bytes, cfg) = arm64_cfg_artifact([ir.clone()], fmt)?
+            assert cfg.checked_procs == 4 && cfg.skipped_procs == 0
+            check_arm64_artifact(policy, cert, bytes, cfg)?
+            // Read q in place of p, or send zero in place of x. Both
+            // operations still touch initialized, correctly sized slots.
+            for incoming in [true, false] {
+                let obj = arm_object(ir, fmt)?
+                obj.text = std.bytes.Bytes.new()
+                obj.fixes = []
+                let changed = false
+                for pr in ir.procs {
+                    let code = arm64_code(ir.index, pr, Set.new(), Set.new(), darwin)
+                    for i in 0..code.insns.len() {
+                        let insn = code.insns[i].clone()
+                        if incoming && pr.name == "mix" && insn is .Mem { op: .Ldrb, t, n: .Sp, off: .Scaled { units: 0 } } {
+                            code.insns[i] = .Mem { op: .Ldrb, t, n: .Sp, off: .Scaled { units: if darwin { 1 } else { 8 } } }
+                        } else if !incoming && pr.name == "probe" && insn is .Mem { op, t, n: .Sp, off: .Scaled { units: 0 } } {
+                            assert !(t is .Xzr)
+                            assert if darwin { op is .Strb } else { op is .Str { w: .W64 } }
+                            code.insns[i] = .Mem { op, t: .Xzr, n: .Sp, off: .Scaled { units: 0 } }
+                        } else { continue }
+                        changed = true
+                        break
+                    }
+                    arm_append(mut obj, code.link()?)?
+                }
+                assert changed
+                let file = arm_image(obj, fmt)?
+                let wire = arm_certificate(obj)?
+                assert file != bytes
+                assert mallow.verify.check_arm64_object_inproc(policy, wire, file) is .Ok
+                assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, wire, file) is .Rejected
             }
         }
     }

@@ -1,3 +1,4 @@
+import MallowCert.Core.Abi
 import MallowCert.Arm64.CfgTv
 import MallowCert.Arm64Ffi
 
@@ -30,13 +31,42 @@ private def ids (n : Nat) (limit := 65536) : WireDecode (List Nat) := do
   for _ in [:(← count limit)] do xs := (← idField n) :: xs
   return xs.reverse
 
-private def home : WireDecode (Option H) := do
+-- Eight GP registers plus A6P1's one-byte count of stack arguments.
+private def maxWords := 8 + 255
+
+private def scalar : Nat → Core.AbiScalarKind
+  | 1 => .u8 | 2 => .i8 | 3 => .u16 | 4 => .i16 | 5 => .u32 | 6 => .i32
+  | 7 => .bool | 8 => .i64 | _ => .u64
+
+/-- The scalar projection already splits slices and pools into two words.
+    AAPCS64 reserves eight bytes but only the declared width may be read. -/
+private def stackParams (fmt : Format) (ts : Array Nat) (params : List Nat) :=
+  let cfg := Core.abiConfig (if fmt == .elf then .linuxArm64 else .darwinArm64)
+  let words := Core.placeWords cfg (Core.startCursor cfg) (params.map fun id => scalar ts[id]!)
+  words.filterMap fun
+    | .stack off size _ => some (off,size)
+    | _ => none
+
+/-- Only a hint for non-entry cuts. The symbolic execution of STP and SUB
+    must establish each suggested home, starting at the original SP. -/
+private def frameDepth (code : Array Arm64Insn) (lo hi : Nat) : Nat := Id.run do
+  let mut depth := 0
+  for pc in [lo:hi] do
+    match code[pc]? with
+    | some (.stp ..) => depth := depth + 16
+    | some (.addImm false .w64 .x29 .sp _) | some (.mov .w64 .x29 .sp) => continue
+    | some (.addImm true .w64 .sp .sp k) => return depth + k.toNat
+    | _ => break
+  return depth
+
+private def home (depth t : Nat) : WireDecode (Option H) := do
   let x := (← u32).toNat
   if x == 0xffffffff then return none
   if x == 0xfffffffe then return some (.imm (BitVec.ofNat 64 (← u64).toNat))
   if x < 29 then return some (.reg (← regs[x]?))
-  guard (32 ≤ x && x < 4128)
-  return some (.frameSlot (x-32))
+  guard (32 ≤ x && x < 4128 + 255*8)
+  if x < 4128 then return some (.frameSlot (slotId (8*(x-32)) 8))
+  return some (.frameSlot (slotId (depth+(x-4128)) (Core.scalarBytes (scalar t))))
 
 private def edge (n blocks : Nat) : WireDecode Edge := do
   let dest ← idField blocks
@@ -95,7 +125,8 @@ private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat)
     return .binop tmp (.alu op w) a b :: finish ty d (.select d (.combine true w) tmp b a)
   return finish ty d (.binop d (.alu op w) a b)
 
-private def operation (ts : Array Nat) (homes : Array (Option H)) (tag : Nat) : WireDecode (List U) := do
+private def operation (targets : List ProcGrant) (ts : Array Nat)
+    (homes : Array (Option H)) (tag : Nat) : WireDecode (List U) := do
   let n := ts.size
   let val := idField n
   match tag with
@@ -115,9 +146,22 @@ private def operation (ts : Array Nat) (homes : Array (Option H)) (tag : Nat) : 
     let x := (← u32).toNat
     guard (x == 0xffffffff || x < n)
     let f ← name
-    let args ← ids n 8
-    if x == 0xffffffff then return [.call none f args]
-    return [.call (some x) f args,normalize ts[x]! x x]
+    let args ← ids n maxWords
+    -- Observe the bytes in the declared callee slots, even when a wider
+    -- source value was passed. Temporary IDs are distinct per argument.
+    let slots := outgoing targets f
+    guard (args.length - 8 == slots.length)
+    let mut casts := []
+    let mut words := (args.take 8).reverse
+    for id in args.drop 8, slot in slots, i in [:slots.length] do
+      if let some op := lowOp slot.2 then
+        let tmp := 2*n+4+i
+        casts := IrOp.cast tmp op id :: casts
+        words := tmp :: words
+      else words := id :: words
+    let d := if x == 0xffffffff then none else some x
+    let call := IrOp.call d f words.reverse
+    return casts.reverse ++ (if d.isSome then [call,normalize ts[x]! x x] else [call])
   | 10 => return [.binop (← val) (.alu .umulh .w64) (← val) (← val)]
   | _ => failure
 
@@ -148,7 +192,7 @@ private def memory (ts : Array Nat) (tag : Nat) : WireDecode (List U) := do
   let load : U := .load d size (size < 8 && sx) a j stride off
   return setup ++ (if ts[d]! == 7 then [load,normalize 7 d d] else [load])
 
-private def readOp (ts : Array Nat) (homes : Array (Option H)) : WireDecode (List U) := do
+private def readOp (targets : List ProcGrant) (ts : Array Nat) (homes : Array (Option H)) : WireDecode (List U) := do
   let tag := (← byte).toNat
   let n := ts.size
   let val := idField n
@@ -230,7 +274,7 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) : WireDecode (Lis
     let sx := isSigned ts[d]! || isSigned ts[a]! || isSigned ts[b]!
     let cc : Arm64Cond := if tag == 11 then (if sx then .lt else .lo) else (if sx then .gt else .hi)
     return [.binop d (.minmax cc) a b]
-  operation ts homes tag
+  operation targets ts homes tag
 
 private def dependencies : U → Option Nat × List Nat
   | .record d _ => (none,[d])
@@ -391,7 +435,10 @@ structure Witness where
   ir : Proc
   cert : Cert
 
-private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
+private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) : WireDecode Witness := do
+  let lo := q.start
+  let hi := q.stop
+  let depth := frameDepth code lo hi
   let n ← count
   guard (n % 2 == 0 && lo < hi)
   let mut ts := #[]
@@ -400,9 +447,18 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
     let t := (← byte).toNat
     guard (t ≤ 8)
     ts := ts.push t
-    homes := homes.push (← home)
-  let args ← ids n 8
-  guard args.Nodup
+    homes := homes.push (← home depth t)
+  let params ← ids n maxWords
+  guard params.Nodup
+  let incoming := stackParams fmt ts params
+  guard (incoming.map (fun (off,size) => (off,if fmt == .elf then 8 else size)) == q.args.reverse)
+  -- Signed and boolean caller-stack homes are reloaded in later blocks.
+  -- Carry their unextended input across cuts, as on x86-64.
+  let raw := fun id => match homes[id]?.join with
+    | some (.frameSlot j) =>
+      if depth ≤ slotOff j && [2,4,6,7].contains ts[id]! then n+4+id else id
+    | _ => id
+  let args := params.map raw
   let nb ← count 8192
   guard (nb > 0)
   let mut pcs := #[]
@@ -414,8 +470,11 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
     let ps ← ids n
     guard (ps.length == (Std.HashSet.ofList ps).size)
     let mut ops := [IrOp.const (O := Op) n 0]
-    if bi == 0 then
-      for id in args do ops := normalize ts[id]! id id :: ops
+    for id in params, i in [:params.length] do
+      if bi == 0 || raw id != id then
+        -- An unsigned stack load is already zero-extended to 64 bits.
+        let t := ts[id]!
+        if i < 8 || [2,4,6,7].contains t then ops := normalize t id (raw id) :: ops
     -- A shared expression DAG can denote an exponentially large tree
     -- (e.g. x := x+x). Bound structural comparison work before expanding it.
     let mut sizes : Std.HashMap Nat Nat := {}
@@ -425,7 +484,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
       prev := atPC
-      let seq ← readOp ts homes
+      let seq ← readOp q.targets ts homes
       for op in seq do
         let (d,uses) := dependencies op
         let cost := uses.foldl (fun k id => k + sizes.getD id 1) 1
@@ -462,19 +521,20 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
   let mut cuts := #[]
   for bi in [:ir.blocks.size] do
     let mut hs := []
-    if bi == 0 then hs := args.zip ((passed args.length).map Home.reg)
+    if bi == 0 then hs := args.zip (passed incoming args.length)
     else
       let ids := live[bi]!.toList
+      let location := fun id => homes[if id ≥ n+4 then id-(n+4) else id]?.join
       -- A rematerialized constant can share its original register with a
       -- later live word. Keep the literal obligation on every incoming
       -- edge, but let the live word own the register. Any subsequent
       -- register use must still match the actual machine computation.
       let mut occupied : Std.HashSet UInt32 := {}
       for id in ids do
-        if let some (.reg r) := homes[id]?.join then
+        if let some (.reg r) := location id then
           if !known.contains id then occupied := occupied.insert r.code
       for id in ids do
-        let loc := homes[id]?.join
+        let loc := location id
         let literal := known[id]?
         if let some h := loc then
           let reused := match h with
@@ -485,9 +545,9 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
         if let some k := literal then
           if !(loc matches some (.imm _)) then hs := (id,.imm k) :: hs
     cuts := cuts.push (Core.CfgTv.Cut.mk starts[bi]! hs)
-  return ⟨nm,ir,⟨lo,hi,cuts,homes⟩⟩
+  return ⟨q.name,ir,⟨⟨lo,hi,cuts,homes⟩,incoming,q.targets⟩⟩
 
-private def readModule (p : Arm64Policy) (o : ObjectSpec) : WireDecode (List Witness) := do
+private def readModule (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : WireDecode (List Witness) := do
   guard ((← u32) == 0x31543641)
   let ps := policies p o
   guard ((← count) == ps.length)
@@ -496,13 +556,13 @@ private def readModule (p : Arm64Policy) (o : ObjectSpec) : WireDecode (List Wit
     let nm ← name
     guard (nm == q.name)
     let reason ← byte
-    guard (reason ≤ 9)
-    if reason == 0 then checked := (← readProc nm q.start q.stop) :: checked
+    guard (reason ≤ 9 && reason != 6)
+    if reason == 0 then checked := (← readProc fmt q o.code) :: checked
   guard ((← get).remaining == 0)
   return checked.reverse
 
-def decode (tv : ByteArray) (p : Arm64Policy) (o : ObjectSpec) : Option (List Witness) :=
-  ((readModule p o).run ⟨tv,0⟩).map Prod.fst
+def decode (tv : ByteArray) (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : Option (List Witness) :=
+  ((readModule fmt p o).run ⟨tv,0⟩).map Prod.fst
 
 def valid (o : ObjectSpec) (w : Witness) := checkArm64CfgTv w.ir o.code w.cert
 
@@ -510,7 +570,7 @@ def valid (o : ObjectSpec) (w : Witness) := checkArm64CfgTv w.ir o.code w.cert
 def status (tv policy cert bytes : ByteArray) : UInt32 :=
   match decodeArm64Policy policy,decodeArm64Cert cert with
   | some (f,p),some (o,c) =>
-    match decode tv p o with
+    match decode tv f p o with
     | some ws => if arm64_checkObject f p c o bytes && ws.all (valid o) then 0 else 1
     | _ => 2
   | _,_ => 2
@@ -519,7 +579,7 @@ def status (tv policy cert bytes : ByteArray) : UInt32 :=
     safety and translation validation for every checked policy row. -/
 theorem status_sound {tv policy cert bytes} (ok : status tv policy cert bytes = 0) :
     ∃ f p o c ws, decodeArm64Policy policy = some (f,p) ∧ decodeArm64Cert cert = some (o,c) ∧
-      decode tv p o = some ws ∧ arm64_checkObject f p c o bytes = true ∧
+      decode tv f p o = some ws ∧ arm64_checkObject f p c o bytes = true ∧
       ∀ w ∈ ws, checkArm64CfgTv w.ir o.code w.cert = true := by
   unfold status at ok
   split at ok
@@ -537,13 +597,13 @@ theorem status_sound {tv policy cert bytes} (ok : status tv policy cert bytes = 
 theorem status_guarantees {tv policy cert bytes f p o c ws}
     (ok : status tv policy cert bytes = 0)
     (hp : decodeArm64Policy policy = some (f,p)) (hc : decodeArm64Cert cert = some (o,c))
-    (hw : decode tv p o = some ws) {w} (checked : w ∈ ws) :
+    (hw : decode tv f p o = some ws) {w} (checked : w ∈ ws) :
     canonical f o = some bytes ∧
     (∃ parsed, parse f bytes = some parsed ∧ WordMatch bytes parsed o) ∧
     ∀ (im : Image), im.code = o.code → ∀ n v s,
       s.pc = im.base + 4*w.cert.start →
-      (∀ arg ∈ w.ir.params.zip (passed w.ir.params.length), s.read arg.2 = v arg.1) →
-      Simulates (model im w.cert) w.ir im.code w.cert n 0 v s := by
+      (∀ arg ∈ w.ir.params.zip (passed w.cert.incoming w.ir.params.length), value s arg.2 = v arg.1) →
+      Simulates (model im w.cert) w.ir im.code w.cert.toBlockHomeCert n 0 v s := by
   obtain ⟨f',p',o',c',ws',hp',hc',hw',file,all⟩ := status_sound ok
   rw [hp] at hp'
   rw [hc] at hc'
@@ -556,12 +616,12 @@ theorem status_guarantees {tv policy cert bytes f p o c ws}
 def explain (tv policy cert bytes : ByteArray) : String := Id.run do
   let some (f,p) := decodeArm64Policy policy | return "ARM64 CFG-TV malformed policy"
   let some (o,c) := decodeArm64Cert cert | return "ARM64 CFG-TV malformed certificate"
-  let some ws := decode tv p o | return "ARM64 CFG-TV malformed A6T1 or policy mismatch"
+  let some ws := decode tv f p o | return "ARM64 CFG-TV malformed A6T1 or policy mismatch"
   if !arm64_checkObject f p c o bytes then return explainArm64Object policy cert bytes
   for w in ws do
     if valid o w then continue
     for b in [:w.ir.blocks.size] do
-      if !checkBlock (model emptyImage w.cert) w.ir o.code w.cert b then
+      if !checkBlock (model emptyImage w.cert) w.ir o.code w.cert.toBlockHomeCert b then
         let pc := (w.cert.cuts[b]?.map (·.pc)).getD 0
         return s!"ARM64 CFG-TV '{w.name}' block {b}, PC {pc}: value, call or edge mismatch"
     return s!"ARM64 CFG-TV '{w.name}': invalid entry or block table"

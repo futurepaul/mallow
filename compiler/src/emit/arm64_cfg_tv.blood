@@ -40,6 +40,8 @@ priv fn cfg_home(h: Arm64Home) -> u32 {
     match h {
         .Reg(r) => r.code()
         .Imm(_) => std.u32.MAX - 1
+        // After the 4096 spill words, encode a byte offset from entry SP.
+        .CallerStack(off, _) => 4128 + off
         .FrameSlot(off) => if off % 8 == 0 { 32 + off / 8 } else { 31 }
         _ => std.u32.MAX
     }
@@ -107,11 +109,9 @@ priv fn cfg_reason(pr: mallow.ir.IrProc) -> u8 {
     if pr.is_export && !pr.requires_preds.is_empty() { return 3 }
     if !pr.slots.is_empty() || !pr.views.is_empty() { return 4 }
     if pr.vals.any({ v => v.ty.is_float() }) { return 5 }
-    if cfg_values(pr, pr.abi_params.map { p => p.val }).len() > 8 { return 6 }
     for op in pr.ops {
         match op {
-            .Call { args, .. } => if cfg_values(pr, args).len() > 8 { return 6 }
-            .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .PoolTagCast { .. }
+            .Call { .. } | .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .PoolTagCast { .. }
             | .Cast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .Return { .. } => {}
             .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
             | .LoadPoolField { .. } | .StorePoolField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
@@ -308,8 +308,9 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
     cfg_name(mut report.records, name)
     report.records.push(reason)
     if reason != 0 {
+        // Wire reason 6 (stack arguments) is retired.
         let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
-            "floating point", "stack arguments", "inline assembly", "instruction intrinsic", "extended IR"]
+            "floating point", "", "inline assembly", "instruction intrinsic", "extended IR"]
         report.skipped_procs += 1
         let why = reasons[reason.to_u64()].clone()
         report.coverage.skip(name, pr.span.line, why)

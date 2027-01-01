@@ -524,7 +524,7 @@ example := @decode_q_scaled
 example := @decode_q_index
 example := @decode_neon
 example := @decode_extractV
-example := @decode_shiftV
+#print axioms decode_shiftV
 
 -- A one-byte change in the extent or a permission downgrade must be
 -- visible to the machine checker, independently of source diagnostics.
@@ -547,6 +547,17 @@ theorem q_bounds_and_permission :
 #guard shiftVResult .sqrshrun 0 0x7fff0040ffff 9 == 0xff0100
 #guard shiftVResult .sqrshrun2 0xabcd 0x0040 9 == (1 <<< 64) + 0xabcd
 #guard shiftVResult .uxtl 0 0xff80 8 == 0xff0080
+#guard shiftVResult (.lane .shl false) 0 0xffff00000000000080ff 9 == 0xfe
+#guard shiftVResult (.lane .ushr true) 0 0xffffffffffffffff 64 == 0
+#guard shiftVResult (.lane .sshr true) 0 0x80007fff 16 == 0xffff0000
+#guard shiftVResult (.lane .sli true) 0x12345678 0xdeadbeef 44 == 0xdbeef678
+#guard shiftVResult (.lane .sri true) 0x12345678 0xdeadbeef 44 == 0x12345dea
+-- ChaCha20 ROTL12 combines the high 20 bits of SHL with the low 12 of SRI.
+#guard (let x : Q := 0x12345678deadbeef
+        let d := shiftVResult (.lane .shl true) 0 x 44
+        shiftVResult (.lane .sri true) d x 44) == 0x45678123dbeefdea
+#guard !((VShift.lane .shl false).valid 64)
+#guard !((VShift.lane .ushr true).valid 7)
 #guard extractResult true (1 <<< 120) 2 15 == 0x201
 
 private def secret : Arm64Policy := {stackBytes := 32, privMask := 1}

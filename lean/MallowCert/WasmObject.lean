@@ -152,7 +152,6 @@ def writes : WasmInsn → Bool
   | .zeroFrame _ => true
   | _ => false
 
-set_option maxHeartbeats 1500000 in
 theorem execute_read (ok : execute m s i = .ok z) (ro : writes i = false) :
     z.mem.read = s.mem.read := by
   cases i <;> simp only [writes] at ro <;> try contradiction
@@ -160,10 +159,10 @@ theorem execute_read (ok : execute m s i = .ok z) (ro : writes i = false) :
     simp only [execute,branch,finish,bind_ok,pure_ok] at ok
     repeat' first
       | rfl
-      | simp only [bind_ok,pure_ok,access,ro] at ok
       | obtain ⟨_,_,ok⟩ := ok
       | subst z; rfl
       | contradiction
+      | simp only [bind_ok,pure_ok,access,ro] at ok
       | split at ok
 
 theorem execute_changes {j : Nat} (ok : execute m s i = .ok z)

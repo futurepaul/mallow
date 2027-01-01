@@ -271,11 +271,12 @@ theorem wasm_opcode_eq_imp_execute_eq {i j : WasmInsn}
 
 /- Check the decoder's actual fixed table in the kernel. In particular,
    multi-byte SIMD and saturation encodings cannot hide a shorter opcode. -/
-set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 4096 in
 private theorem fixed_prefix :
     ∀ i ∈ fixedInsns, ∀ j ∈ fixedInsns, (encodeInsn 0 i).isPrefixOf (encodeInsn 0 j) → i = j := by
-  decide +kernel
+  have checked : (fixedTable.all fun a => fixedTable.all fun b =>
+      decide (a.1.isPrefixOf b.1 → a.2 = b.2)) = true := by decide +kernel
+  simpa only [fixedTable, List.all_map, Function.comp_apply, List.all_eq_true, decide_eq_true_eq] using checked
 
 theorem wasm_fixed_decode_unique {i j : WasmInsn} {a b : Bytes}
     (hi : i ∈ fixedInsns) (hj : j ∈ fixedInsns)

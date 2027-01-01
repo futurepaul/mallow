@@ -1,7 +1,11 @@
 import Lean
 import MallowCert.WasmFfi
+import MallowCert.Wasm.EncodeSound
 
 namespace MallowCert.Wasm
+
+#print axioms wasm_encode_eq_imp_step_eq
+#print axioms wasm_checked_step_eq
 
 private def scalar (args : List WasmValType) (ret : WasmValType) : Contract :=
   { sig := ⟨args, some ret⟩ }
@@ -420,13 +424,15 @@ open Lean in
 run_cmd do
   let env ← getEnv
   let modules := [`MallowCert.WasmMach, `MallowCert.WasmMachine, `MallowCert.WasmCertify,
-                  `MallowCert.WasmObject, `MallowCert.WasmFfi]
+                  `MallowCert.WasmObject, `MallowCert.WasmFfi, `MallowCert.Wasm.EncodeSound]
   let mut count : Nat := 0
   for (name, ci) in env.constants do
     let owned := match env.getModuleIdxFor? name with
       | some idx => modules.contains env.header.moduleNames[idx.toNat]!
       | none => (`MallowCert.Wasm).isPrefixOf (privateToUserName name)
     unless owned do continue
+    if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
+      throwError "Incomplete Wasm declaration {name}"
     if ci.isAxiom then throwError "Unexpected Wasm axiom {name}"
     unless ci.isTheorem do continue
     count := count + 1
@@ -434,4 +440,4 @@ run_cmd do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
   if count == 0 then throwError "Wasm audit did not run"
-  logInfo m!"Audited {count} Wasm theorems, 0 bv_decide checks, 0 forbidden axioms"
+  logInfo m!"Audited {count} Wasm theorems, 0 bv_decide checks, 0 forbidden axioms, 0 sorry"

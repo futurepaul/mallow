@@ -1,0 +1,153 @@
+namespace mallow.emit
+
+test "emit stats x86 GAS counts stack memory, push/pop, moves and immediate jumps" {
+    let stats = analyze_asm_stats("""
+        .intel_syntax noprefix
+        .section .rodata
+        table:
+          .quad 42
+        .text
+        .globl worker
+        .type worker, @function
+        worker:
+          push rbp
+          mov rbp, rsp
+          lea rax, [rsp + 16]
+        .Ltop:
+          mov eax, eax # mov rax, rax
+          mov rdx, qword ptr [rbp - 8]
+          mov qword ptr [rsp + rcx*8], rdx
+          jne .Ltop
+          jmp .Lhop
+        .Lhop:
+          # No instruction intervenes
+          jmp .Lend
+        .Lend:
+          pop rbp
+          ret
+        .size worker, .-worker
+        .section .note.GNU-stack,"",@progbits
+        ignored:
+          push rbx
+        """, .X86_64)
+    assert stats.procs.len() == 1 && stats.procs[0].name == "worker"
+    assert stats.total == (AsmCounts { insns: 11, stack_ops: 4, loop_stack_ops: 2, self_moves: 1,
+        trampolines: 1, fallthrough_jumps: 2 })
+    assert stats.procs[0].counts == stats.total
+}
+
+test "emit stats AT&T syntax unions overlapping loops and isolates procedure labels" {
+    let stats = analyze_asm_stats("""
+        .text
+        .type hot, @function
+        hot:
+          movl %eax, %eax
+        .Louter:
+          movq 8(%rsp), %rax
+        .Linner:
+          movl %eax, -4(%rbp)
+          jne .Linner
+          jne .Louter
+          movq (%rsp), %rdx
+          loop .Linner
+          leaq 8(%rsp), %rcx
+          ret
+        .size hot, .-hot
+        .type cold, @function
+        cold:
+          movq (%rbp), %rdx
+          jmp .Louter
+        .size cold, .-cold
+        """, .X86_64)
+    assert stats.procs.len() == 2
+    assert stats.procs[0].counts == (AsmCounts { insns: 9, stack_ops: 3, loop_stack_ops: 3, self_moves: 1 })
+    assert stats.procs[1].counts == (AsmCounts { insns: 2, stack_ops: 1 })
+    assert stats.total == (AsmCounts { insns: 11, stack_ops: 4, loop_stack_ops: 3, self_moves: 1 })
+}
+
+test "emit stats ARM64 preserves immediates and handles compare, test and conditional branches" {
+    let stats = analyze_asm_stats("""
+        .section .text
+        .type run, @function
+        .p2align 2
+        run:
+          stp x29, x30, [sp, #-16]!
+          mov x29, sp
+          mov x0, x0
+          mov w0,w0 // [sp] is a comment
+        .La:
+          ldr w2, [x29, #8]
+          cbnz w2, .La
+        .Lb:
+          str w3, [sp]
+          tbnz w3, #1, .Lb
+        .Lc:
+          ldr x4, [sp, #16]
+          b.ne .Lc
+          ldr x5, [x1, #8]
+          bl run
+          b .Lfinish
+        .Lskip:
+          b .Lfinish
+        .Lfinish:
+          ldp x29, x30, [sp], #16
+          ret
+        .size run, .-run
+        """, .Arm64)
+    assert stats.total == (AsmCounts { insns: 16, stack_ops: 5, loop_stack_ops: 3, self_moves: 2,
+        trampolines: 1, fallthrough_jumps: 1 })
+    assert stats.summary() == """
+        emit-stats (arm64): 1 procs, 16 insns, 3 loop-stack-ops, 2 self-moves, 1 trampolines, 1 fallthroughs, 5 stack-ops
+          proc 'run': 16 insns, 3 loop-stack, 2 self-moves, 1 trampolines, 1 fallthroughs, 5 stack-ops
+        """.trim()
+}
+
+test "emit stats ranks by loop stack then size and limits only the printed rows" {
+    let gas = ".text\n.type busy, @function\nbusy:\n  push rbx\n  jmp busy\n.size busy, .-busy\n"
+    for n in 1..12 {
+        gas.push(".type f$n, @function\nf$n:\n")
+        for _ in 0..n { gas.push("  nop\n") }
+        gas.push(".size f$n, .-f$n\n")
+    }
+    let stats = analyze_asm_stats(gas, .X86_64)
+    assert stats.total == (AsmCounts { insns: 68, stack_ops: 1, loop_stack_ops: 1 })
+    assert stats.procs.len() == 12
+    assert stats.procs[0].name == "busy" && stats.procs[1].name == "f11"
+    let summary = stats.summary()
+    assert summary.lines().len() == 11
+    assert summary.contains("proc 'f3'") && !summary.contains("proc 'f2'")
+    assert analyze_asm_stats(".text\n.bss\nx:\n.zero 8\n", .Arm64).procs.is_empty()
+}
+
+test "emit stats compiles a private leaf and an exported stack array loop on both CPUs" {
+    let source = """
+        target x86_64, arm64, wasm32;
+        proc identity(x: u64) -> u64 { return x; }
+        export proc fill(x: u64) -> u64 {
+          slot scratch: [u64; 8];
+          for i in 0..8 { scratch[i] = x + i; }
+          return scratch[7];
+        }
+        """
+    for target in [mallow.syntax.TargetArch.X86_64, .Arm64] {
+        let compiled = mallow.ir.compile_to_ir(source, .Some(target))
+        assert compiled.diags.is_empty()
+        assert mallow.verify.verify_module(compiled.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let x86 = target is .X86_64
+        let gas = if x86 {
+            emit_gas(lower_to_x86(compiled.ir, mallow.verify.analyze_callgraph(compiled.ir, 0))?)
+        } else { emit_arm64_gas(compiled.ir) }
+        let stats = analyze_asm_stats(gas, target)
+        assert stats.procs.len() == 2
+        assert stats.procs[0].name == "fill" && stats.procs[1].name == "identity"
+        assert stats.procs[1].counts == (AsmCounts { insns: if x86 { 2 } else { 1 } })
+        if x86 {
+            assert stats.total == (AsmCounts { insns: 20, stack_ops: 3, loop_stack_ops: 1 })
+            assert stats.summary().starts_with("emit-stats (x86_64): 2 procs, 20 insns, 1 loop-stack-ops")
+        } else {
+            assert stats.total == (AsmCounts { insns: 21, stack_ops: 9 })
+            assert stats.summary().starts_with("emit-stats (arm64): 2 procs, 21 insns, 0 loop-stack-ops")
+        }
+        assert stats.summary().contains("\n  proc 'fill':")
+    }
+}

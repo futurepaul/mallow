@@ -93,7 +93,7 @@ priv fn usage_text() -> str {
         mallow — Mallow compiler and verifier (${mallow.syntax.TARGET_NAMES})
 
         Usage:
-          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--timings] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
+          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
           mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
           mallow export-lean <file.mlw> [--only <name>] -o <Impl.lean>
           mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def> [--lean-file <Spec.lean>] [--lean-dir <dir>] [--import <Module>] [--trials N] [--seed S] [--emit-types <Types.lean>]
@@ -103,7 +103,7 @@ priv fn usage_text() -> str {
           mallow diff-check <file.mlw> [--proc <name>]
           mallow objcheck <file.mlw>
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
-          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
+          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
           mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
@@ -155,6 +155,10 @@ priv fn usage_text() -> str {
         no such comparison for the other targets, so there both always fail.
         These three flags make check run Lean, as --certify-inproc does.
         check prints the `tv:` line on stdout. build prints it on stderr.
+
+        --emit-stats prints GAS instruction and stack counts on stderr for x86_64 and arm64.
+        It lists up to ten procedures, ranked by stack accesses in loops, then instruction count.
+        Loops span backward branches. This flag alone does not make check run Lean.
 
         --timings adds a phase breakdown to the elapsed time that check and build print on stderr.
         It repeats verification and the Lean calls to measure them, and leaves that out of the total.
@@ -851,6 +855,28 @@ priv fn check_target_artifact(modules: Vec<mallow.ir.IrModule>, path: str) -> Op
     }
 }
 
+priv fn print_asm_stats(text: str, target: mallow.syntax.TargetArch) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(mallow.emit.analyze_asm_stats(text, target).summary())
+}
+
+// Checks and some object writers have no listing to reuse. Diagnostic lowering
+// is best effort and never changes whether the command succeeds.
+priv fn report_emit_stats(ir: mallow.ir.IrModule, module_id: u32) needs { std.sys.Stdio } {
+    match ir.target {
+        .X86_64 => {
+            let xm = mallow.emit.lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, module_id)) catch {
+                mallow.emit.X86LowerError { message } => {
+                    std.sys.Stdio.eprintln("emit-stats (x86_64): unavailable: $message")
+                    return
+                }
+            }
+            print_asm_stats(mallow.emit.emit_gas(xm), ir.target)
+        }
+        .Arm64 => print_asm_stats(mallow.emit.emit_arm64_gas(ir), ir.target)
+        _ => std.sys.Stdio.eprintln("emit-stats (${ir.target.name()}): not supported for this target")
+    }
+}
+
 priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let phases = Phases {}
@@ -866,6 +892,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let hermetic = false
     let run_objcheck = false
     let show_assumptions = false
+    let emit_stats = false
     let tv = TvFlags {}
     let target_override: Option<mallow.syntax.TargetArch> = .None
     let i: u64 = 1
@@ -891,6 +918,8 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             run_objcheck = true
         } else if a == "--assumptions" {
             show_assumptions = true
+        } else if a == "--emit-stats" {
+            emit_stats = true
         } else if a == "--timings" {
             phases.on = true
         } else if a == "--target" {
@@ -925,7 +954,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if paths.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--timings] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ...] <file.mlw|dir> [...]")
+        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ...] <file.mlw|dir> [...]")
         return 2
     }
 
@@ -1012,6 +1041,12 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         }
         if valid && !tv.all_found(coverage) { valid = false }
         if !valid { return 1 }
+        if emit_stats {
+            for m in ws.modules {
+                if ws.modules.len() > 1 { std.sys.Stdio.eprintln("${m.path}:") }
+                report_emit_stats(m.ir, m.module_id)
+            }
+        }
         write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${max_stack}B)\n")
         if show_assumptions {
             // Workspace resolution reports only unresolved externs. Discard
@@ -1079,6 +1114,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         std.sys.Stdio.eprintln("error[E0701]: --deny-unsafe: '$path' contains an unsafe procedure or block")
         return 1
     }
+    if emit_stats { report_emit_stats(res.ir, 0) }
     let summary = "ok: $path (target=${res.ir.target.name()}, procs=${vrep.procs.len()}, bounds elided=${vrep.elided_checks}/${vrep.total_checks}, max stack=${vrep.max_stack_bytes}B)\n"
     write_stdout(summary)
 
@@ -1322,6 +1358,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let out_path: str = ""
     let emit_kind: str = ""
     let cert_path: str = ""
+    let emit_stats = false
     let tv = TvFlags {}
     let target_override: Option<mallow.syntax.TargetArch> = .None
     let i: u64 = 1
@@ -1339,6 +1376,8 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             deny_unsafe = true
         } else if a == "--allow-unsafe" {
             allow_unsafe = true
+        } else if a == "--emit-stats" {
+            emit_stats = true
         } else if a == "--timings" {
             phases.on = true
         } else if a == "--emit" {
@@ -1400,7 +1439,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
         return 2
     }
     if hermetic && allow_unsafe {
@@ -1483,6 +1522,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             std.sys.Stdio.eprintln("error[E0701]: --emit-cert requires safe procedures; no certificate covers '$path' with its unsafe code")
             return 1
         }
+        if emit_stats { report_emit_stats(ir, 0) }
         return build_with_unsafe(ws.modules, path, out_path, eff_emit, tv, mut phases)
     }
     if ir.target is .X86_64 && has_unsafe && (!is_text || out_path.ends_with(".o")) {
@@ -1525,8 +1565,10 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         if is_text {
             let .Some(xm) = lower_cli_x86(ir, mallow.verify.analyze_callgraph(ir, 0)) else { return 1 }
             let listing = mallow.emit.emit_gas(xm)
+            if emit_stats { print_asm_stats(listing, ir.target) }
             return write_listing(listing, eff_emit, ir.target, out_path)
         }
+        if emit_stats { report_emit_stats(ir, 0) }
         if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move made.object, "Lean-verified") }
         if !cert_path.is_empty() && !write_binary(cert_path, made.cert) { return 1 }
         if !write_binary(dest, made.object) { return 1 }
@@ -1549,6 +1591,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             .Ok(accepted) => accepted
         }
         if !tv.allow_build(path, target, coverage) { return 1 }
+        if emit_stats { report_emit_stats(linked[0], 0) }
         match made {
             .Binary(bytes) => {
                 if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes, "Lean-verified") }
@@ -1624,6 +1667,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 std.sys.Stdio.eprintln("error[E0701]: no complete Lean-verified ELF64 object for '$path' (safe procedures required)")
                 return 1
             }
+            if emit_stats { print_asm_stats(mallow.emit.emit_gas(xm), ir.target) }
             if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes, "Lean-verified") }
             let dest = if out_path.is_empty() { object_path(path) } else { out_path }
             if !write_binary(dest, bytes) { return 1 }
@@ -1632,6 +1676,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         }
         mallow.emit.emit_gas(xm)
     }
+    if emit_stats && is_text { print_asm_stats(text, ir.target) }
     write_listing(text, eff_emit, ir.target, out_path)
 }
 

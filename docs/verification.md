@@ -18,7 +18,7 @@ It describes the Wave 11 (Core Hardening) compiler on `main`. The counts and com
 
 | Property | x86-64 ELF | ARM64 ELF / Mach-O | Wasm32 | `--emit gas` x86-64 / ARM64 |
 | --- | :---: | :---: | :---: | :---: |
-| Output matches the checked code | P (`encodeProc_sound`) | P | P | —² |
+| Output matches the checked code | P (`encodeProc_sound`) | P (`arm64_encode_eq_imp_step_eq`) | P | —² |
 | Loads and stores in bounds | P | P | R | F² |
 | No writes to read-only memory | P | P | P | F² |
 | No division fault | P | P | P / R | F² |
@@ -62,7 +62,7 @@ It describes the Wave 11 (Core Hardening) compiler on `main`. The counts and com
 11. Portable GPU formats (SPIR-V, Metal, WGSL) check shift bounds and guarded integer division.
 12. The WGSL text is validated by Naga; [`pkg/paint`](../pkg/paint/README.md) also translates its certified WGSL shader via Naga→SPIR-V and verifies 0-bit-diff execution on Vulkan 1.4 (RTX 5070 Ti). Browser WebGPU runtime execution is not yet automated.
 13. Marking a slice, pool or pointer parameter `volatile` proves memory safety when another thread or process concurrently overwrites its bytes between any two loads (`export_safe_concurrent`, `arm64_export_safe_concurrent`, `wasm_export_safe_concurrent`).
-14. Marking parameters `secret` proves architectural constant-time noninterference via shared [`Core/ConstTime.lean`](../lean/MallowCert/Core/ConstTime.lean) (`x86_const_time_sound`, `arm64_const_time_sound`): identical branch, memory-address, and division-operand traces for all confidential inputs (no calls or secret stack spills; ARM64 checks the whole object and supports `ptr<T>` stores). Speculative microarchitecture (Spectre) is not modeled.
+14. Marking parameters `secret` proves architectural constant-time noninterference via shared [`Core/ConstTime.lean`](../lean/MallowCert/Core/ConstTime.lean) (`x86_const_time_sound`, `arm64_const_time_sound`): identical branch, memory-address, and division-operand traces for all confidential inputs (no calls or unwiped secret stack spills; ARM64 supports per-procedure `secret` masks and indexed `ptr<T>` / `slice<T>` stores). Speculative microarchitecture (Spectre) is not modeled.
 15. Shared across all three CPU/Wasm targets via [`Core/CfgTv.lean`](../lean/MallowCert/Core/CfgTv.lean) (`cfgTv_simulation`): proves scalar control flow, bounds, memory addresses, calls, spills, and return values match `MwIr` across loops, calls, and slices — including scalar control flow / bounds / addresses inside x86-64 and ARM64 SIMD procedures (vector payloads remain opaque). Every build prints `tv: compared N/M procs`; `--tv-report`, `--require-tv`, and `--require-tv-all` expose or enforce exact per-procedure coverage.
 
 Every cell assumes the caller passes valid, disjoint regions and the CPU has the declared features. `unsafe` code is outside every cell. "Terminates —" is literal: an infinite loop certifies on x86-64, ARM64 and Wasm32.
@@ -81,7 +81,7 @@ Static libraries hold the same checked object. The archive around it is not chec
 | Concurrent memory (`volatile`) | `export_safe_concurrent` ([`Object.lean`](../lean/MallowCert/Object.lean)), `arm64_export_safe_concurrent` ([`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean)), `wasm_export_safe_concurrent` ([`WasmObject.lean`](../lean/MallowCert/WasmObject.lean)) | Reads from `volatile` regions may observe arbitrary concurrent external mutations on every load without ever violating memory safety. |
 | Constant-time (`secret`) | `ct_trace_eq_of_low_equiv` ([`Core/ConstTime.lean`](../lean/MallowCert/Core/ConstTime.lean)), `x86_const_time_sound` ([`X86/CtSound.lean`](../lean/MallowCert/X86/CtSound.lean)), `arm64_const_time_sound` ([`Arm64/Sound.lean`](../lean/MallowCert/Arm64/Sound.lean)) | Branch directions, memory addresses and division operands are independent of `secret` inputs on x86-64 and ARM64. |
 | x86-64 hermetic guests | `hermetic_policy_sound` in [`Object.lean`](../lean/MallowCert/Object.lean) | `--hermetic` guests have no imports, I/O, unsafe code or writable globals. |
-| ARM64 ELF64 and Mach-O | `arm64_checkObject_sound` in [`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean) | Every reachable state, including bounds-checked NEON `ldr`/`str` Q and nested calls (`mut` → read-only borrows allowed; `Safe.immutable_slice` takes an explicit read-only host-region hypothesis), can take a safe step or stops at an intended trap. Returns restore the frame. |
+| ARM64 ELF64, Mach-O & encoding determinism | `arm64_checkObject_sound` ([`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean)), `arm64_encode_eq_imp_step_eq` & `checkedEncoding_sound` ([`Arm64/EncodeSound.lean`](../lean/MallowCert/Arm64/EncodeSound.lean)) | Checked canonical 32-bit encodings have deterministic `step` semantics (`encode_eq → step_eq`); every reachable state, including bounds-checked NEON `ldr`/`str` Q, crypto ops, and nested calls (`mut` → read-only borrows allowed; `Safe.immutable_slice` takes an explicit read-only host-region hypothesis), can take a safe step or stops at an intended trap. Returns restore the frame. |
 | Wasm32 | `checkWasmObject_sound` and `wasm_export_safe` in [`WasmObject.lean`](../lean/MallowCert/WasmObject.lean) | The bytes are canonical, every function is well typed, and whole-execution big-step safety holds across structured branches, nested calls, frame restoration, memory permissions, read-only byte preservation and explicit traps. |
 | GPU data-race freedom | `Core/RaceFree.lean` + `ptx_certify_sound` / `race_static_sound` / `checkPtxLaunch_sound` / `spirv_checkObject_sound` / `metal_checkObject_sound` / `wgsl_checkObject_sound` | Shared across PTX, SPIR-V, Metal and WGSL: proves global WW, global RW, and shared-memory barrier-epoch race freedom (including bit-partitioned, 2D tiled, and coherent immutable-command-read layouts) alongside bounds, read-only preservation, barrier uniformity and termination. |
 | Classic BPF seccomp policies | `compilePolicy_wf`, `compilePolicy_exact`, `compilePolicy_allow_sound`, `compilePolicy_no_prot_exec` in [`Core/SeccompBpf.lean`](../lean/MallowCert/Core/SeccompBpf.lean) | Any compiled policy (including `browserPagePolicy` and `pkg/jit`'s zero-exec filter, for any runtime `selfPid`) passes Linux cBPF bounds/DAG checks, matches the policy predicate exactly, and forbids `PROT_EXEC` on `mmap`/`mprotect`. |
@@ -107,13 +107,13 @@ Static libraries hold the same checked object. The archive around it is not chec
 
 The two counts below measure different things, so we never quote one without the other.
 
-- **1,665 source declarations.** This counts every `theorem` written under `lean/MallowCert/`. Of these, 1,414 lines start with `theorem ` and the other 251 carry an attribute or modifier such as `@[simp]`, `private` or `protected`.
-- **22,848 distinct audited environment theorems** (24,362 summed across the 14 individual audits before subtracting 1,514 shared-module overlaps: `Core.RaceFree`'s 126 theorems are checked by all four GPU audits, `MallowCert.Lang`'s 396 theorems are checked by both `Audit` and `LangAudit`, and `Core.{Abi, Caps, ConstTime, DiffGraph}`'s 740 theorems are checked by both `Audit` and `CoreAudit`), plus **80 `LeanSpecDemo` theorems**. Environment totals include helper and equation theorems generated by Lean; they measure audit coverage, not hand-written proof count.
+- **1,676 source declarations.** This counts every `theorem` written under `lean/MallowCert/`. Of these, 1,419 lines start with `theorem ` and the other 257 carry an attribute or modifier such as `@[simp]`, `private` or `protected`.
+- **23,303 distinct audited environment theorems** (24,817 summed across the 14 individual audits before subtracting 1,514 shared-module overlaps: `Core.RaceFree`'s 126 theorems are checked by all four GPU audits, `MallowCert.Lang`'s 396 theorems are checked by both `Audit` and `LangAudit`, and `Core.{Abi, Caps, ConstTime, DiffGraph}`'s 740 theorems are checked by both `Audit` and `CoreAudit`), plus **80 `LeanSpecDemo` theorems**. Environment totals include helper and equation theorems generated by Lean; they measure audit coverage, not hand-written proof count.
 
 | Audit | Environment theorems | Native `bv_decide` checks |
 | --- | ---: | ---: |
 | [x86-64](../lean/MallowCert/Audit.lean) | 9,563 | 132 |
-| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 4,451 | none allowed |
+| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 4,906 | none allowed |
 | [PTX](../lean/MallowCert/PtxAudit.lean) | 2,646 | none allowed |
 | [Wasm32](../lean/MallowCert/WasmAudit.lean) | 1,651 | 4, also counted under x86-64 |
 | [Return values & specs](../lean/MallowCert/TvAudit.lean) | 1,205 | 115 |
@@ -126,7 +126,7 @@ The two counts below measure different things, so we never quote one without the
 | [Wasm32 CFG-TV](../lean/MallowCert/Wasm/CfgTvAudit.lean) | 284 | none allowed |
 | [Metal](../lean/MallowCert/Metal/Audit.lean) | 220 | none allowed |
 | [WGSL](../lean/MallowCert/Wgsl/Audit.lean) | 157 | none allowed |
-| **14 audits (distinct)** | **22,848** *(raw sum 24,362)* | **247 unique** *(+1 demo)* |
+| **14 audits (distinct)** | **23,303** *(raw sum 24,817)* | **247 unique** *(+1 demo)* |
 
 **Axioms.** The audits fail the build on any axiom outside a fixed list. **Ten of the fourteen audits** allow **only** Lean's standard three (`propext`, `Classical.choice` and `Quot.sound`). Four (`Audit`, `WasmAudit`, `TvAudit`, `LangAudit`) also allow closed `bv_decide` checks, where a SAT certificate is checked by compiled native code instead of the Lean kernel (247 unique checks across the 14 audits plus 1 in `LeanSpecDemo`, adding Lean's compiler to what you trust for those four).
 
@@ -322,8 +322,8 @@ Register allocation, instruction selection, optimization and certificate generat
 
 ```sh
 ./scripts/build.sh                              # builds Lean, runs all 14 audits, builds target/mallow
-grep -rh '^theorem ' lean/MallowCert | wc -l    # 1414
-grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc -l  # 1665
+grep -rh '^theorem ' lean/MallowCert | wc -l    # 1419
+grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc -l  # 1676
 target/mallow check --deny-unsafe --certify-inproc --assumptions examples/find_byte.mlw
 target/mallow build --deny-unsafe --emit elf examples/find_byte.mlw -o /tmp/find.o
 target/mallow verify /tmp/find.o --against examples/find_byte.mlw

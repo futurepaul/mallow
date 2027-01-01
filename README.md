@@ -99,7 +99,7 @@ SPIR-V, Metal and WGSL accept [a smaller language](skills/mallow/references/targ
 
 | Property | x86-64 | ARM64 | Wasm32 | PTX | SPIR-V, Metal, WGSL |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| Output matches the checked code | P (`encodeProc_sound`) | P | P | P | P |
+| Output matches the checked code | P (`encodeProc_sound`) | P (`arm64_encode_eq_imp_step_eq`) | P | P | P |
 | Loads and stores in bounds | P | P | R | P | P |
 | No writes to read-only memory | P | P | P | P | P |
 | Terminates | P with `bounded(fuel)` (incl. non-rec calls) | P with `bounded(fuel)` (leaf) | P with `bounded(fuel)` (leaf) | P | P |
@@ -111,12 +111,12 @@ SPIR-V, Metal and WGSL accept [a smaller language](skills/mallow/references/targ
 | SIMD and float arithmetic results match the source | T | T | T | T | T |
 | A violated `requires` traps | P (eligible) / T | T | T | **—** | **—** |
 
-**14 audits cover 22,848 distinct environment theorems** (24,362 across individual audits before subtracting shared-module overlaps, plus 80 `LeanSpecDemo` theorems), with zero `sorry` and zero axioms beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`) and 247 unique closed native `bv_decide` checks (10 of 14 audits use zero `bv_decide`). The source has **1,665** `theorem` declarations (**1,414** plain `theorem` lines).
+**14 audits cover 23,303 distinct environment theorems** (24,817 across individual audits before subtracting shared-module overlaps, plus 80 `LeanSpecDemo` theorems), with zero `sorry` and zero axioms beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`) and 247 unique closed native `bv_decide` checks (10 of 14 audits use zero `bv_decide`). The source has **1,676** `theorem` declarations (**1,419** plain `theorem` lines).
 
 | Audit | Theorems | Audit | Theorems | Audit | Theorems |
 | --- | ---: | --- | ---: | --- | ---: |
 | [x86-64](lean/MallowCert/Audit.lean) | 9,563 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,034 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 |
-| [ARM64](lean/MallowCert/Arm64Audit.lean) | 4,451 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,015 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 284 |
+| [ARM64](lean/MallowCert/Arm64Audit.lean) | 4,906 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,015 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 284 |
 | [PTX](lean/MallowCert/PtxAudit.lean) | 2,646 | [Syscall & GPU guards](lean/MallowCert/GuardAudit.lean) | 730 | [Metal](lean/MallowCert/Metal/Audit.lean) | 220 |
 | [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,651 | [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 724 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 157 |
 | [Return values & specs](lean/MallowCert/TvAudit.lean) | 1,205 | [Language](lean/MallowCert/LangAudit.lean) | 396 | | |
@@ -129,7 +129,7 @@ Five Blood modules are generated directly from Lean (`mw-gen-blood --check` enfo
 - **GPU race boundaries.** All four GPU backends share [`Core/RaceFree.lean`](lean/MallowCert/Core/RaceFree.lean) proving global write-write, global read-write, and shared-memory barrier-epoch freedom for static disjointness (including bit-partitioned and 2D tiled indices, coherent immutable command reads, and up to 3 workgroups or any exact `--launch grid.ptl1` on PTX). Data-dependent store addresses without static separation and inter-dispatch ordering stay outside the static proof.
 - **GPU launches are trusted.** The host must pass true buffer sizes, separate writable buffers, 16-byte alignment and scalars that satisfy `requires`. [`Core/GpuLaunchGuard.lean`](lean/MallowCert/Core/GpuLaunchGuard.lean) proves launch-guard state-machine trace safety against certified policy bytes.
 - **`bounded(fuel)` scope.** Proves termination on x86-64 (including across non-recursive calls via `bounded_module_export_terminates`), ARM64 (leaf), and Wasm32 (leaf).
-- **Constant-time (`secret`) scope.** Proves control-flow, memory-address, and variable-latency-division noninterference on x86-64 and ARM64 (no calls or secret stack spills; ARM64 checks the whole object and supports `ptr<T>` stores). It does not model speculative microarchitecture (Spectre).
+- **Constant-time (`secret`) scope.** Proves control-flow, memory-address, and variable-latency-division noninterference on x86-64 and ARM64 (no calls or unwiped secret stack spills; ARM64 checks per-procedure `secret` masks across the object and supports indexed `ptr<T>` and `slice<T>` stores). It does not model speculative microarchitecture (Spectre).
 - **A bad call traps.** A violated `requires` on a safe export hits `ud2` on x86-64, `brk #1` on ARM64 and `unreachable` on Wasm32. C, Rust and Blood bindings also have checked wrappers.
 - **`--allow-unsafe` certifies only the safe part.** It works on x86-64 and ARM64, Mach-O included. Lean must still accept every safe procedure, the build lists the ones it did not check, and `mallow verify` refuses the result.
 - **You still have a contract.** Pass valid memory and true lengths in elements, keep writable regions separate from every other region (unless marked `volatile`), and use a CPU with the declared features.

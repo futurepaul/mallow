@@ -266,21 +266,8 @@ priv fn is_inline_math(idx: mallow.ir.ModuleIndex, callee: str) -> bool {
     mallow.ir.float_builtin(callee) || callee == "mulhi" || callee == "min" || callee == "min_u64" || callee == "max" || callee == "max_u64"
 }
 
-priv fn bitset_get(bs: Vec<u64>, idx: u32) -> bool {
-    let w = (idx >> 6).to_u64()
-    if w >= bs.len() { return false }
-    (bs[w] & (1u64 << (idx & 63).to_u64())) != 0
-}
-
-priv fn bitset_set(mut bs: Vec<u64>, idx: u32) {
-    let w = (idx >> 6).to_u64()
-    if w < bs.len() {
-        bs[w] = bs[w] | (1u64 << (idx & 63).to_u64())
-    }
-}
-
-priv fn ctz_u64(v: u64) -> u32 {
-    std.u64.trailing_zeros(v).to_u32()
+priv fn x86_call_clobbers(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp) -> bool {
+    op is .GpuSubmit { .. } | .GpuWait || (op is .Call { callee, .. } && !is_inline_math(idx, callee))
 }
 
 priv fn x86_op_def(op: mallow.ir.IrOp) -> Option<u32> {
@@ -538,7 +525,7 @@ priv fn X86Bank.enter(mut b: X86Bank, v: u32, home: ValHome, raw: bool) {
 
 priv fn X86Bank.record(mut b: X86Bank, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp,
     fp: bool, folded: Vec<Option<(u32, u64)>>, store_only: Vec<bool>, block_params: Vec<bool>, condition: Option<Vec<u32>>) {
-    let call = op is .GpuSubmit { .. } | .GpuWait || (op is .Call { callee, .. } && !is_inline_math(idx, callee))
+    let call = x86_call_clobbers(idx, op)
     b.flow.op(call)
     let dst = op.dst_val()
     let result: Option<u32> = if dst is .Some(v) { b.word[v.to_u64()] } else { .None }
@@ -1165,16 +1152,12 @@ priv fn lower_proc_x86(
     let loop_depths = compute_block_loop_depths(pr)
 
     // Explicit SIMD operands reserve their registers in the scalar FP bank.
-    let vec_args = match allocate_vec_regs(idx, pr, out_edges, val_block, def_op) {
-        .Ok(args) => args
-        .Err(message) => fail X86LowerError { message }
-    }
+    let vec_args = x86_vec_args(idx, pr, loop_depths)?
     let reserved: u64 = 0
     let written: u64 = 0
     for oi in 0..vec_args.len() {
         let row = vec_args[oi]
-        if !row.is_empty() && (pr.ops[oi] is .SimdLoad { .. } | .SimdFromGpr { .. }
-            || (pr.ops[oi] is .SimdPure { mnemonic, .. } && mnemonic != "vptest")) {
+        if !row.is_empty() && x86_vec_access(pr.ops[oi]) is .Write | .ReadWrite {
             written |= 1u64 << row[0].reg.to_u64()
         }
         for a in row {
@@ -2302,7 +2285,7 @@ priv fn emit_call(mut b: X86ProcBuilder, name: str, io: bool, move args: Vec<mal
 }
 
 priv fn xmm(n: u8) -> mallow.isa.MachVecOperand fails { X86LowerError } {
-    vec_operand(VecArg { local: .None, reg: n, w: .W128, imm: .None })?
+    vec_operand(VecArg { vreg: n.to_u32(), reg: n, w: .W128 })?
 }
 
 priv fn read_float(mut b: X86ProcBuilder, id: u32, scratch: u64) -> mallow.isa.MachVecOperand {
@@ -3679,109 +3662,92 @@ priv fn xmm_bytes(w: mallow.isa.MachVecWidth, bytes: u32) -> u32 fails { X86Lowe
     bytes
 }
 
-// SIMD operands in MwIr retain their source spelling. Bind them at the
-// original instruction, before hot-first scheduling changes block order.
+// IR lowering gives each lease a unique lexical key. All its views name
+// one virtual register. Numbers 0..31 stand for explicit machine registers.
 @derive(Copy)
 priv struct VecArg {
-    local: Option<u32>
+    vreg: u32
     reg: u8
     w: mallow.isa.MachVecWidth
-    imm: Option<u8>
+    imm: Option<u8> = .None
 }
 
-priv fn vec_dominators(pr: mallow.ir.IrProc) -> Vec<Vec<u64>> {
-    let nb = pr.blocks.len()
-    let words = (nb + 63) / 64
-    let dom = Vec.filled(nb, Vec.filled(words, std.u64.MAX))
-    let preds: Vec<Vec<u32>> = Vec.filled(nb, [])
-    for e in pr.edges { preds[e.to.idx.to_u64()].push(e.from.idx) }
-    let changed = true
-    while changed {
-        changed = false
-        for bi in 0..nb {
-            // Unreachable code, such as the exit of an endless `loop`, starts from
-            // every block. It must not remove a dominator where it joins live code.
-            let row = Vec.filled(words, if bi == 0 { 0u64 } else { std.u64.MAX })
-            for pred in preds[bi] {
-                for wi in 0..words { row[wi] &= dom[pred.to_u64()][wi] }
-            }
-            bitset_set(mut row, bi.to_u32())
-            if row != dom[bi] { dom[bi] = row; changed = true }
-        }
-    }
-    dom
-}
-
-priv fn resolve_vec_reg(
-    idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, raw: str, oi: u64,
-    dom: Vec<u64>, val_block: Vec<u64>, def_op: Map<u32, u64>
-) -> Option<VecArg> {
+priv fn resolve_vec_reg(idx: mallow.ir.ModuleIndex, locals: Map<str, VecArg>, raw: str) -> Option<VecArg> {
     let s = raw.trim()
-    if s.is_empty() { return .None }
-    let view_width: Option<mallow.isa.MachVecWidth> = .None
-    let name = s.clone()
-    if s.ends_with(")") && (try s.find("(")) is .Ok(i) {
-        let wrapper = s[0..i].trim()
-        if wrapper == "xmm" || wrapper == "ymm" {
-            name = s[(i + 1)..(s.len() - 1)].trim()
-            view_width = .Some(if wrapper == "ymm" { .W256 } else { .W128 })
-        }
-    }
-    // The nearest preceding dominating declaration wins. In particular
-    // neither arm of a conditional can see its sibling's declaration.
-    let vi = pr.vals.len()
-    while vi > 0 {
-        vi -= 1
-        let vm = pr.vals[vi]
-        if vm.name != name || !(vm.ty is .Prim(.V128 | .V256 | .V512)) { continue }
-        if def_op.get_cloned(vm.id.idx) is .Some(at) {
-            if at >= oi || !bitset_get(dom, val_block[vi].to_u32()) { continue }
-        }
-        let w: mallow.isa.MachVecWidth = if vm.ty is .Prim(.V512) { .W512 }
-            else if vm.ty is .Prim(.V256) { .W256 } else { .W128 }
-        return .Some(VecArg { local: .Some(vm.id.idx), reg: 0, w: view_width ?? w, imm: .None })
+    let name = mallow.ir.simd_vector_base(s)
+    let view_width: Option<mallow.isa.MachVecWidth> = if name == s { .None }
+        else if s.starts_with("ymm") { .Some(.W256) } else { .Some(.W128) }
+    if locals.get_cloned(name) is .Some(arg) {
+        return .Some(VecArg { vreg: arg.vreg, reg: 0, w: view_width ?? arg.w })
     }
     if mallow.ir.physical_vector_bytes(name) is .Some(bytes) {
         let parsed: Option<u8> = try std.num.parse_u8(name[3..])
         if parsed is .Some(n) {
             let w: mallow.isa.MachVecWidth = if bytes == 64 { .W512 } else if bytes == 32 { .W256 } else { .W128 }
-            return .Some(VecArg { local: .None, reg: n, w: view_width ?? w, imm: .None })
+            return .Some(VecArg { vreg: n.to_u32(), reg: n, w: view_width ?? w })
         }
     }
     let n = if idx.consts.get_cloned(s) is .Some(cv) { cv.to_u64() }
         else if mallow.syntax.parse_int_lit(s) is .Some(v) { v }
         else { return .None }
     if n > 255 { return .None }
-    .Some(VecArg { local: .None, reg: 0, w: .W128, imm: .Some(n.to_u8()) })
+    .Some(VecArg { vreg: 0, reg: 0, w: .W128, imm: .Some(n.to_u8()) })
 }
 
-priv fn vec_interfere(mut conflicts: Vec<Vec<u32>>, id: u32, live: Vec<u32>) {
-    for v in live {
-        if v == id || conflicts[id.to_u64()].contains(v) { continue }
-        conflicts[id.to_u64()].push(v)
-        conflicts[v.to_u64()].push(id)
+// Memory and GPR transfers keep only their vector operands in the row.
+priv fn x86_vec_access(op: mallow.ir.IrOp) -> mallow.isa.X86OperandAccess {
+    match op {
+        .SimdPure { mnemonic, .. } => if mallow.isa.x86_insn_metadata(mnemonic) is .Some(spec) { spec.op0 } else { .None }
+        .SimdLoad { mnemonic, mask, zeroing, .. } => if (mask.is_some() && !zeroing) || mallow.isa.reads_vec_dst(mnemonic) {
+            .ReadWrite
+        } else { .Write }
+        .SimdFromGpr { .. } => .Write
+        .SimdStore { .. } | .SimdToGpr { .. } => .Read
+        _ => .None
     }
 }
 
-priv fn allocate_vec_regs(
-    idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, out_edges: Vec<Vec<u64>>,
-    val_block: Vec<u64>, def_op: Map<u32, u64>
-) -> Result<Vec<Vec<VecArg>>, str> {
-    if !pr.ops.any({ op => op is .SimdLoad { .. } | .SimdStore { .. } | .SimdFromGpr { .. }
-        | .SimdToGpr { .. } | .SimdPure { .. } }) { return .Ok([]) }
-    let dom = vec_dominators(pr)
+priv struct X86VecBank {
+    args: Vec<Vec<VecArg>>
+    flow: RegFlow
+    live: RegLiveness
+    spec: RegAllocSpec
+}
+
+priv fn x86_vec_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, depths: Vec<u32>)
+    -> X86VecBank fails { X86LowerError } {
     let args: Vec<Vec<VecArg>> = Vec.filled(pr.ops.len(), [])
+    let locals: Map<str, VecArg> = Map.new()
+    for vm in pr.vals {
+        if !(vm.ty is .Prim(.V128 | .V256 | .V512)) { continue }
+        let w: mallow.isa.MachVecWidth = if vm.ty is .Prim(.V512) { .W512 }
+            else if vm.ty is .Prim(.V256) { .W256 } else { .W128 }
+        let vreg = 32 + locals.len().to_u32()
+        locals.insert(vm.name.clone(), VecArg { vreg, reg: 0, w })
+    }
+    let flow = RegFlow.new(32 + locals.len().to_u32())
+    flow.loop_depths = depths.clone()
+    let masks = Vec.filled(flow.vregs.to_u64(), 0xffffffffu64)
     let order: Vec<u32> = []
-    let low: Set<u32> = Set.new()
-    let pinned_xmm0: Set<u32> = Set.new()
-    let fixed: u64 = 0
+    let seen = Vec.filled(flow.vregs.to_u64(), false)
+    let declarations: Vec<(u64, u32)> = []
+    let reserved = 0u64
     for p in pr.abi_params {
-        if p.ty is .Prim(.F32 | .F64) && p.loc is .Reg(i) { fixed |= 1u64 << i.to_u64() }
+        if p.ty is .Prim(.F32 | .F64) && p.loc is .Reg(i) { reserved |= 1u64 << i.to_u64() }
     }
     for blk in pr.blocks {
-        let start = blk.op_start.to_u64()
-        for oi in start..(start + blk.op_len.to_u64()) {
+        flow.block([])
+        for oi in blk.op_start.to_u64()..(blk.op_start + blk.op_len).to_u64() {
             let op = pr.ops[oi]
+            if x86_call_clobbers(idx, op) { flow.op(true); continue }
+            if op is .Const { dst, ty: .Prim(.V128 | .V256 | .V512), .. } {
+                let .Some(arg) = locals.get_cloned(pr.vals[dst.idx.to_u64()].name)
+                    else { fail X86LowerError { message: "missing x86 vector declaration" } }
+                flow.op()
+                declarations.push((flow.refs.len(), arg.vreg))
+                flow.refs.push(.Dropped)
+                continue
+            }
             // A hint has an address but no vector operand.
             if op is .SimdLoad { mnemonic: "prefetcht0", .. } { continue }
             let raw: Vec<str> = if op is .SimdLoad { dst_vec, lhs_vec: .Some(lhs), .. } {
@@ -3791,116 +3757,113 @@ priv fn allocate_vec_regs(
                 else if op is .SimdPure { operands, .. } { operands.clone() }
                 else { continue }
             for operand in raw {
-                let .Some(arg) = resolve_vec_reg(idx, pr, operand, oi, dom[blk.id.idx.to_u64()], val_block, def_op)
-                    else { return .Err("unresolved x86 vector operand '$operand'") }
-                if arg.local is .Some(id) {
-                    if op is .SimdPure { mnemonic: "sha256rnds2", .. } && args[oi].len() == 2 {
-                        let _ = pinned_xmm0.insert(id)
-                        fixed |= 1
-                    }
-                    let vl = if op is .SimdPure { mnemonic, .. } | .SimdLoad { mnemonic, .. } | .SimdStore { mnemonic, .. } {
-                        idx.has_feature("avx512f") && idx.has_feature("avx512vl") && mallow.isa.evex_vl_op(mnemonic)
-                            && (!mallow.isa.evex_bw_op(mnemonic) || idx.has_feature("avx512bw"))
-                    } else { false }
-                    if !(arg.w is .W512) && !vl { let _ = low.insert(id) }
-                    if !order.contains(id) { order.push(id) }
-                } else if arg.imm.is_none() { fixed |= 1u64 << arg.reg.to_u64() }
+                let .Some(arg) = resolve_vec_reg(idx, locals, operand)
+                    else { fail X86LowerError { message: "unresolved x86 vector operand '$operand'" } }
                 args[oi].push(arg)
             }
+            // EVEX also encodes the narrow operand of a ZMM instruction.
+            let vl = op is .SimdPure { mnemonic, .. } | .SimdLoad { mnemonic, .. } | .SimdStore { mnemonic, .. }
+                && idx.has_feature("avx512f") && idx.has_feature("avx512vl") && mallow.isa.evex_vl_op(mnemonic)
+                && (!mallow.isa.evex_bw_op(mnemonic) || idx.has_feature("avx512bw"))
+            let evex = vl || args[oi].any({ a => a.w is .W512 })
+            let constant = op is .SimdPure { mnemonic, operands } && operands.len() == 3 && operands[1] == operands[2]
+                && (mnemonic == "vpxor" || mnemonic == "vpxord" || mnemonic.starts_with("vpcmpeq"))
+            let access = x86_vec_access(op)
+            flow.op()
+            for i in 0..args[oi].len() {
+                let arg = args[oi][i]
+                if arg.imm.is_some() { continue }
+                let v = arg.vreg
+                if v < 32 { reserved |= 1u64 << v.to_u64() }
+                else if !seen[v.to_u64()] { seen[v.to_u64()] = true; order.push(v) }
+                if !evex { masks[v.to_u64()] &= 0xffff }
+                if i == 2 && op is .SimdPure { mnemonic: "sha256rnds2", .. } {
+                    masks[v.to_u64()] = 1
+                    reserved |= 1
+                }
+                if i == 0 && access is .Write | .ReadWrite { flow.write(v) }
+                if !constant && (i != 0 || access is .Read | .ReadWrite) { flow.read(v) }
+            }
         }
     }
+    for e in pr.edges { flow.edge(e.from.idx.to_u64(), e.to.idx.to_u64(), []) }
+    // A declaration emits no write. Only guarded initialization can leave a
+    // lease live at entry (the source verifier checks the matching guards).
+    // Seed those names at their declarations without creating false conflicts
+    // for leases declared before an earlier value's last use.
+    let live = reg_liveness(flow)
+    let seeded = false
+    for (at, v) in declarations {
+        let (w, bit) = reg_bit(0, v)
+        if live.live_in[w] & bit != 0 {
+            flow.refs[at] = .Def(v)
+            seeded = true
+        }
+    }
+    if seeded { live = reg_liveness(flow) }
+    for v in order {
+        let (w, bit) = reg_bit(0, v)
+        if live.live_in[w] & bit != 0 { fail X86LowerError { message: "x86 vector input has no reaching declaration" } }
+    }
+    let fixed: Map<u32, u8> = Map.new()
+    let caller: Vec<u8> = []
+    for r in 0..32u8 {
+        if masks[r.to_u64()] & (1u64 << r.to_u64()) == 0 {
+            fail X86LowerError { message: "invalid x86 vector register for instruction" }
+        }
+        if live.across_calls.contains(r.to_u32()) { fail X86LowerError { message: "physical vector register live across call" } }
+        fixed.insert(r.to_u32(), r)
+        caller.push(r)
+    }
+    // Prefer distinct homes in first-use order when they fit. Under pressure
+    // keep just the first preference and let the graph reuse dead registers.
+    // VEX-only leases get first choice of low numbers.
+    let narrow = order.filter { v => masks[v.to_u64()] == 0xffff }
+    let wide = order.filter { v => masks[v.to_u64()] == 0xffffffff }
+    let free = caller.filter { r => reserved & (1u64 << r.to_u64()) == 0 }
+    let fits = narrow.len() <= free.count({ r => r < 16 }) && narrow.len() + wide.len() <= free.len()
+    let hints: Vec<(u32, u32)> = []
+    for group in [narrow, wide] {
+        for v in group {
+            masks[v.to_u64()] &= ~reserved
+            if hints.len() < free.len() && (fits || hints.is_empty()) { hints.push((v, free[hints.len()].to_u32())) }
+        }
+    }
+    let spec = RegAllocSpec { caller_saved: move caller, callee_saved: [],
+        fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: move hints, reg_masks: move masks,
+        call_clobbered_live: live.across_calls.clone() }
+    X86VecBank { args, flow, live, spec }
+}
 
-    // Color leases with a VEX-only use first. EVEX-capable leases share the full bank.
-    if !low.is_empty() && low.len() < order.len() {
-        let wide = order.filter { id => !low.contains(id) }
-        order = order.filter { id => low.contains(id) }
-        for id in wide { order.push(id) }
-    }
-
-    // XMM, YMM and ZMM share one bank. Vector instructions mutate their first
-    // operand, so compute liveness from the actual reads and writes, including
-    // loop backedges. A dead destination still clobbers every live register.
-    let live_in: Vec<Vec<u32>> = Vec.filled(pr.blocks.len(), [])
-    let conflicts: Vec<Vec<u32>> = Vec.filled(pr.vals.len(), [])
-    // Preserve distinct registers and the existing instruction layout
-    // when the entire procedure fits without sharing.
-    let share = !pinned_xmm0.is_empty() || low.len() + std.u64.popcount(fixed & 0xffff) > 16
-        || order.len() + std.u64.popcount(fixed) > 32
-    let changed = share
-    while changed {
-        changed = false
-        let bi = pr.blocks.len()
-        while bi > 0 {
-            bi -= 1
-            let live: Vec<u32> = []
-            for ei in out_edges[bi] {
-                for v in live_in[pr.edges[ei].to.idx.to_u64()] {
-                    if !live.contains(v) { live.push(v) }
-                }
+priv fn x86_vec_args(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, depths: Vec<u32>)
+    -> Vec<Vec<VecArg>> fails { X86LowerError } {
+    if !pr.ops.any({ op => op is .SimdLoad { .. } | .SimdStore { .. } | .SimdFromGpr { .. }
+        | .SimdToGpr { .. } | .SimdPure { .. } }) { return [] }
+    let b = x86_vec_bank(idx, pr, depths)?
+    let alloc = allocate_registers(b.flow, b.live, b.spec)
+    for row in mut b.args {
+        for i in 0..row.len() {
+            let arg = row[i]
+            if arg.imm.is_some() { continue }
+            let home = alloc.homes[arg.vreg.to_u64()]
+            // A name used only for identical inputs to a constant-producing
+            // instruction has no live range. Both can use its destination.
+            if home is .Absent && i != 0 && row.len() == 3 && row[1].vreg == row[2].vreg {
+                row[i].reg = row[0].reg
+                continue
             }
-            let blk = pr.blocks[bi]
-            let start = blk.op_start.to_u64()
-            let oi = start + blk.op_len.to_u64()
-            while oi > start {
-                oi -= 1
-                // A lease starts out empty, so its register is free before it.
-                if pr.ops[oi] is .Const { dst, .. } { live = live.filter { v => v != dst.idx } }
-                if args[oi].is_empty() { continue }
-                let writes = if pr.ops[oi] is .SimdPure { mnemonic, .. } { mnemonic != "vptest" }
-                    else { pr.ops[oi] is .SimdLoad { .. } | .SimdFromGpr { .. } }
-                if writes && args[oi][0].local is .Some(d) {
-                    vec_interfere(mut conflicts, d, live)
-                    live = live.filter { v => v != d }
-                }
-                // A self-XOR produces zero independently of the old bits.
-                if pr.ops[oi] is .SimdPure { mnemonic, operands } && (mnemonic == "vpxor" || mnemonic == "vpxord")
-                    && operands.len() == 3 && operands[1] == operands[2] { continue }
-                for i in 0..args[oi].len() {
-                    // Destructive instructions also read the old destination.
-                    if writes && i == 0 && !(pr.ops[oi] is .SimdLoad { mask: .Some(_), zeroing: false, .. })
-                        && !(pr.ops[oi] is .SimdPure { mnemonic, .. } | .SimdLoad { mnemonic, .. }
-                        && mallow.isa.reads_vec_dst(mnemonic)) { continue }
-                    if args[oi][i].local is .Some(v) && !live.contains(v) {
-                        // Include simultaneous inputs even for live-in values
-                        // without a preceding SIMD write in this procedure.
-                        vec_interfere(mut conflicts, v, live)
-                        live.push(v)
-                    }
-                }
+            let .Reg(r) = home else {
+                // SysV has no preserved vector registers or implicit vector spills.
+                if b.live.across_calls.contains(arg.vreg) { fail X86LowerError { message: "vector value live across call" } }
+                let mask = b.spec.reg_masks[arg.vreg.to_u64()]
+                if mask == 1 { fail X86LowerError { message: "overlapping sha256rnds2 inputs require xmm0" } }
+                let capacity: u32 = if mask <= 0xffff { 16 } else { 32 }
+                fail X86LowerError { message: "x86 vector register pressure exceeds $capacity registers" }
             }
-            for v in live {
-                if !live_in[bi].contains(v) { live_in[bi].push(v); changed = true }
-            }
+            row[i].reg = r
         }
     }
-    let colors: Vec<Option<u8>> = Vec.filled(pr.vals.len(), .None)
-    for id in order {
-        let used = fixed
-        for v in conflicts[id.to_u64()] {
-            if colors[v.to_u64()] is .Some(r) { used |= 1u64 << r.to_u64() }
-        }
-        if pinned_xmm0.contains(id) {
-            if conflicts[id.to_u64()].any({ v => pinned_xmm0.contains(v) }) {
-                return .Err("overlapping sha256rnds2 inputs require xmm0")
-            }
-            colors[id.to_u64()] = .Some(0)
-            continue
-        }
-        let r = ctz_u64(~used)
-        let capacity: u64 = if low.contains(id) { 16 } else { 32 }
-        if r >= capacity { return .Err("x86 vector register pressure exceeds $capacity registers") }
-        colors[id.to_u64()] = .Some(r.to_u8())
-        if !share { fixed |= 1u64 << r.to_u64() }
-    }
-    for row in mut args {
-        for arg in mut row {
-            if arg.local is .Some(v) {
-                let .Some(reg) = colors[v.to_u64()] else { return .Err("unallocated x86 vector register") }
-                arg.reg = reg
-            }
-        }
-    }
-    .Ok(args)
+    b.args
 }
 
 // Fixed-region proofs need an interval for the entire scaled offset. For

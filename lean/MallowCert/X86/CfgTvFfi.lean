@@ -226,6 +226,14 @@ private def memory (ts : Array UInt8) (hs : Array (Option H)) (tag : UInt8) (bas
   let mut stride := (← u32).toNat
   let off := (← u32).toNat
   guard ([1,2,4,8].contains size && stride > 0)
+  -- A rematerialized index can remove the SIB even for a large stride.
+  -- The hint selects the shape only. The IR still supplies the index.
+  if tag == x86OpLoadLayout && fp ts[d]! then
+    if let some (.imm k) := hs[j]?.join then
+      let disp := k.toInt * stride + off
+      if -2147483648 ≤ disp && disp ≤ 2147483647 then
+        guard (size == fpBytes ts[d]!)
+        return foldedLayoutLoad n a j size stride off ++ spill hs d
   if ![1,2,4,8].contains stride then
     if tag ≥ x86OpLoadLayout && stride != 2^stride.log2 then
       -- Binary expansion of a layout stride. The high bit represents the
@@ -427,7 +435,7 @@ private def mapEdges (f : Edge → Option Edge) : Exit → Option Exit
 /-- Inlined returns can leave an empty unreachable join. Project the CFG
     from the entry, following *both* successors independent of the machine
     code. An `.unreachable` terminator on a live path still fails. -/
-private def reachable (ir : Proc) (pcs : Array Nat) (zeroId : Nat) : Option (Proc × Array Nat) := do
+private def reachable (ir : Proc) (pcs : Array Nat) (empty : Array Bool) (zeroId : Nat) : Option (Proc × Array Nat) := do
   -- Validate arity and order even for arguments that will be discarded.
   for b in ir.blocks do
     for e in edges b.exit do
@@ -437,7 +445,9 @@ private def reachable (ir : Proc) (pcs : Array Nat) (zeroId : Nat) : Option (Pro
   -- on both sides emits no comparison. Inspect the source edge and its
   -- substitution as well as the PC, since equal PCs alone prove nothing.
   let forwards := fun (e f : Edge) => Id.run do
-    if !e.moves.isEmpty || pcs[e.target]? != pcs[f.target]? then return false
+    -- A coalesced XMM copy has no scalar events but still requires
+    -- the original branch. Only a source block with no ops can forward.
+    if empty[e.target]? != some true || !e.moves.isEmpty || pcs[e.target]? != pcs[f.target]? then return false
     let some b := ir.blocks[e.target]? | return false
     let [.const d 0] := b.ops | return false
     let .br g := b.exit | return false
@@ -609,6 +619,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
   let nb ← count 8192
   guard (nb > 0)
   let mut pcs := #[]
+  let mut empty := #[]
   let mut blocks := #[]
   let mut extra : Array (Nat × Block Op) := #[]
   for bi in [:nb] do
@@ -627,7 +638,9 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
     let mut sizes : Std.HashMap Nat Nat := {}
     let mut budget := 4194304
     let mut prev := pc
-    for _ in [:(← count 8192)] do
+    let opCount ← count 8192
+    empty := empty.push (opCount == 0 && ps.isEmpty)
+    for _ in [:opCount] do
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
       prev := atPC
@@ -684,7 +697,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
     let pureOps := header.ops.filter fun op => !(op matches .record ..)
     blocks := blocks.push {header with ops := pureOps}
     pcs := pcs.push pc
-  let some (ir,starts) := reachable ⟨args,blocks⟩ pcs n | failure
+  let some (ir,starts) := reachable ⟨args,blocks⟩ pcs empty n | failure
   let some ir := pruneRenames ir | failure
   let some live := imports ir | failure
   let some ir := project ir live | failure

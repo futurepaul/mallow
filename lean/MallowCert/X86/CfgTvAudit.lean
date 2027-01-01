@@ -91,6 +91,55 @@ theorem float_guard : floatGuard true .gtU = true := by decide +kernel
 theorem rejects_float_precision : floatGuard false .gtU = false := by decide +kernel
 theorem rejects_float_condition : floatGuard true .geU = false := by decide +kernel
 
+-- As in the audio clamp, two paths can have the same scalar imports
+-- even though one of them executes an XMM copy before the join.
+def floatArm (cc : Cond) :=
+  let ir : Proc := ⟨[],#[
+    ⟨[],[.call (some 0) (compareTag false) [],.const 1 1,.const 2 0,
+      .unop 3 (.fpCond .gtU) 0,.select 4 (.choose .w32) 3 1 2],.condBr 4 ⟨1,[]⟩ ⟨2,[]⟩⟩,
+    ⟨[],[],.br ⟨2,[]⟩⟩,⟨[],[],.ret none⟩]⟩
+  checkX86CfgTv ir #[.ucomis false 0 1,.movImm .w32 .rax 0,.movImm .w32 .r10 1,
+    .cmovReg cc .w32 .rax .r10,.testReg .w64 .rax .rax,.jcc .ne 7,.vecPure,.ret]
+    ⟨0,8,#[⟨0,[]⟩,⟨7,[]⟩,⟨7,[]⟩],#[]⟩
+
+theorem accepts_float_arm : floatArm .gtU = true := by decide +kernel
+theorem rejects_float_arm_guard : floatArm .geU = false := by decide +kernel
+
+-- Both false paths must enter the same reload stub after the last Jcc.
+def shortCircuit (pc : Nat) :=
+  let ir : Proc := ⟨[0,1],#[
+    ⟨[],[.call (some 2) (outputTag 8) [],.binop 3 .andThen 0 1],.condBr 3 ⟨1,[]⟩ ⟨2,[]⟩⟩,
+    ⟨[],[],.ret none⟩,⟨[],[.call none inputTag [2]],.br ⟨1,[]⟩⟩]⟩
+  checkX86CfgTv ir #[.vecToGpr .rax .w64 .w64,.stackStore .rax 0 false,
+    .cmpImm .w64 .rdi 0,.jcc .eq 6,.cmpImm .w64 .rsi 0,.jcc .ne 8,
+    .stackLoad .rax 0 false,.gprToVec .rax,.ret]
+    ⟨0,9,#[⟨0,[(0,.reg .rdi),(1,.reg .rsi)]⟩,⟨8,[]⟩,⟨pc,[(2,.frameSlot 0)]⟩],#[]⟩
+
+theorem accepts_float_join : shortCircuit 6 = true := by decide +kernel
+theorem rejects_early_cut : shortCircuit 4 = false := by decide +kernel
+
+-- A spilled return word and a cycle-breaking scratch word are distinct
+-- replies. Each must re-enter the XMM bank in the requested order.
+def shuffle (first second : Reg) :=
+  let ir : Proc := ⟨[],#[⟨[],[.call none "f" [],.call (some 0) (outputTag 8) [],
+    .call (some 1) (outputTag 8) [],.call none inputTag [0],.call none inputTag [1]],.ret none⟩]⟩
+  checkX86CfgTv ir #[.callSafe "f" false [] false,.vecToGpr .rax .w64 .w64,
+    .stackStore .rax 0 false,.vecToGpr .r10 .w64 .w64,.vecPure,.stackLoad .rax 0 false,
+    .gprToVec first,.gprToVec second,.ret] ⟨0,9,#[⟨0,[]⟩],#[]⟩
+
+theorem accepts_shuffle : shuffle .rax .r10 = true := by decide +kernel
+theorem rejects_swapped_replies : shuffle .r10 .rax = false := by decide +kernel
+theorem rejects_lost_scratch : shuffle .rax .rax = false := by decide +kernel
+
+def layoutLoad (disp : Int) :=
+  let ops := [.const 1 13,.const 2 0] ++ foldedLayoutLoad 2 0 1 8 8 16
+  let mem : VecMem := ⟨{base := some .rdi,disp},.narrow .w64⟩
+  checkX86CfgTv ⟨[0],#[⟨[],ops,.ret none⟩]⟩ #[.vecLoad false mem,.ret]
+    ⟨0,2,#[⟨0,[(0,.reg .rdi)]⟩],#[]⟩
+
+theorem accepts_layout_load : layoutLoad 120 = true := by decide +kernel
+theorem rejects_lost_offset : layoutLoad 104 = false := by decide +kernel
+
 end MallowCert.X86.Cfg.Audit
 
 #print axioms MallowCert.x86_checkObject_cfg_tv_sound

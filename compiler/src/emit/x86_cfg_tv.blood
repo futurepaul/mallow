@@ -35,6 +35,37 @@ priv fn x86_cfg_values(pr: mallow.ir.IrProc, vals: Vec<mallow.ir.ValId>) -> Vec<
     cfg_values(pr, vals.filter { v => !pr.vals[v.idx.to_u64()].ty.is_float() })
 }
 
+// Schedule the FP bank's simultaneous assignment in dependency order.
+// The integer bank has disjoint homes. In a cycle the emitter saves the
+// first destination in R10, then consumes that exact word on the last
+// move. Use the consumer's spare ID for the opaque MOVQ reply.
+priv fn x86_cfg_fp_moves(move moves: Vec<(ValHome, ValHome, u32, u32)>) -> Vec<(bool, u32)> {
+    let transfers: Vec<(bool, u32)> = []
+    while !moves.is_empty() {
+        let ready: Option<u64> = .None
+        for i in 0..moves.len() {
+            let dst = moves[i].1
+            if !moves.any({ m => m.0 == dst }) { ready = .Some(i); break }
+        }
+        if ready is .Some(i) {
+            let (src, dst, id, spare) = moves[i]
+            if src is .Xmm(_) && !(dst is .Xmm(_)) { transfers.push((true, spare)) }
+            if !(src is .Xmm(_)) && dst is .Xmm(_) { transfers.push((false, id)) }
+            moves = moves.filter { m => m.3 != spare }
+        } else {
+            let saved = moves[0].1
+            for i in 0..moves.len() {
+                let (src, dst, id, spare) = moves[i]
+                if src != saved { continue }
+                let fp = src is .Xmm(_)
+                if fp { transfers.push((true, spare)) }
+                moves[i] = (.Reg(.R10), dst, if fp { spare } else { id }, spare)
+            }
+        }
+    }
+    transfers
+}
+
 // An FP edge may transport a private spill word. Give a crossing its
 // own block so a conditional edge observes the transfer only when taken.
 // The PC is a cut hint. Core checks arrival and both edge substitutions.
@@ -46,20 +77,22 @@ priv fn x86_cfg_edge(mut out: Vec<u8>, b: X86ProcBuilder, e: mallow.ir.IrEdge,
     let ps = x86_cfg_values(pr, params)
     let args = x86_cfg_values(pr, e.args)
     require_encoding(params.len() == e.args.len() && ps.len() == args.len(), "x86 CFG-TV edge arity in '${pr.name}'")?
-    let transfers: Vec<(bool, u32)> = []
+    let moves: Vec<(ValHome, ValHome, u32, u32)> = []
     for i in 0..params.len() {
         let d = params[i].idx
         let a = e.args[i].idx
         if !pr.vals[d.to_u64()].ty.is_float() { continue }
-        let src_slot = b.homes[a.to_u64()].primary is .FrameSlot(_)
-        if b.homes[d.to_u64()].primary is .FrameSlot(_) {
+        let src = b.homes[a.to_u64()].primary
+        let dst = b.homes[d.to_u64()].primary
+        if src != dst { moves.push((src, dst, a * 2, d * 2 + 1)) }
+        if dst is .FrameSlot(_) {
             ps.push(d * 2)
             // The unused auxiliary ID receives the MOVQ reply, avoiding
             // any overwrite of a source argument during parallel moves.
-            args.push(if src_slot { a * 2 } else { d * 2 + 1 })
-            if !src_slot { transfers.push((true, d * 2 + 1)) }
-        } else if src_slot { transfers.push((false, a * 2)) }
+            args.push(if src is .FrameSlot(_) { a * 2 } else { d * 2 + 1 })
+        }
     }
+    let transfers = x86_cfg_fp_moves(move moves)
     let edge: Vec<u8> = []
     edge.push_u32_le(e.to.idx)
     edge.push_u32_le(ps.len().to_u32())
@@ -73,9 +106,13 @@ priv fn x86_cfg_edge(mut out: Vec<u8>, b: X86ProcBuilder, e: mallow.ir.IrEdge,
         else { b.op_end_pc[(block.op_start + block.op_len - 1).to_u64()] }
     if e.kind is .CondTrue(_) | .CondFalse(_) {
         for k in pc.to_u64()..b.insns.len() {
-            if (after_true && b.insns[k] is .Jmp { .. }) || (!after_true && b.insns[k] is .Jcc { .. }) {
-                pc = k.to_u32() + 1
-                break
+            // A short-circuit condition can contain several Jccs.
+            // The fallthrough moves begin only after the final test.
+            if after_true {
+                if b.insns[k] is .Jmp { .. } { pc = k.to_u32() + 1; break }
+            } else {
+                if b.insns[k] is .Jcc { .. } { pc = k.to_u32() + 1 }
+                if b.insns[k] is .GprToVec { .. } | .VecToGpr { .. } { break }
             }
         }
     }
@@ -236,6 +273,17 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
                 out.push_u32_le(src.idx * 2)
             } else { out.push(CFG_TV_OP_NOP) }
         }
+        .Copy { dst, src } => {
+            // The shared vector projection drops copies. Scalar floats
+            // may cross into or out of a private eight-byte spill slot.
+            if !b.pr.vals[dst.idx.to_u64()].ty.is_float() {
+                cfg_op(mut out, b.index, b.pr, op, .None, 0)?
+                return
+            }
+            out.push(CFG_TV_OP_COPY)
+            out.push_u32_le(dst.idx * 2)
+            out.push_u32_le(src.idx * 2)
+        }
         .Cast { dst, src, .. } => {
             // Store-only truncation is performed by the narrow store.
             out.push(if b.store_only_cast[dst.idx.to_u64()] { CFG_TV_OP_RAW_COPY } else { CFG_TV_OP_CAST })
@@ -317,8 +365,8 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
             } else {
                 let reloads = x86_cfg_fp_args(b, args)
                 if reloads.is_empty() { out.push(CFG_TV_OP_CALL) } else { out.push(CFG_TV_X86_OP_CALL_RELOAD); cfg_ids(mut out, reloads) }
-                out.push_u32_le(if dst is .Some(v) && !cfg_vector(b.pr, v)
-                    && (!b.pr.vals[v.idx.to_u64()].ty.is_float() || b.homes[v.idx.to_u64()].primary is .FrameSlot(_)) { v.idx * 2 } else { CFG_TV_NO_RESULT })
+                out.push_u32_le(if dst is .Some(v) && (!cfg_vector(b.pr, v)
+                    || (b.pr.vals[v.idx.to_u64()].ty.is_float() && b.homes[v.idx.to_u64()].primary is .FrameSlot(_))) { v.idx * 2 } else { CFG_TV_NO_RESULT })
                 cfg_name(mut out, callee)
                 cfg_ids(mut out, words)
             }
@@ -366,7 +414,9 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
         for oi in block.op_start.to_u64()..(block.op_start + block.op_len).to_u64() {
             out.push_u32_le(if tramp[bi].to_u64() == bi { b.op_end_pc[oi] } else { pc })
             let op = pr.ops[oi]
-            x86_cfg_op(mut out, b, op)?
+            if dead[oi] && op is .Copy { dst, .. } && pr.vals[dst.idx.to_u64()].ty.is_float() {
+                out.push(CFG_TV_OP_NOP)
+            } else { x86_cfg_op(mut out, b, op)? }
             if op is .Return { value } { returned = .Some(value) }
         }
         if returned is .Some(ret) {

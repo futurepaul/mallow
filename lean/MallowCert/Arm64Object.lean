@@ -287,26 +287,30 @@ def policies (p : Arm64Policy) (o : ObjectSpec) : List Arm64Policy :=
   let linked := {p with targets}
   targets.map linked.forProc
 
+def checkModuleProc (q : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
+  checkArm64ModuleFuel q code && zeroedPrologue q code && checkProc (safetyPolicy q) cert code
+
 def arm64_checkObject (f : Format) (p : Arm64Policy) (cert : Arm64Cert)
     (o : ObjectSpec) (bytes : ByteArray) : Bool :=
   entrySymbol p o && verifyObject f o bytes && o.code.all checkedEncoding &&
-    (policies p o).all (fun q => checkProc q cert o.code)
+    (policies p o).all (fun q => checkModuleProc q cert o.code)
 
-theorem module_checked {p o cert} (ok : (policies p o).all (fun q => checkProc q cert o.code) = true)
-    {q} (hq : q ∈ policies p o) : arm64_certify q cert o.code = true := by
-  simp only [List.all_eq_true] at ok
-  refine Bool.and_eq_true_iff.mpr ⟨ok q hq,List.all_eq_true.mpr ?_⟩
+theorem module_checked {p o cert} (ok : (policies p o).all (fun q => checkModuleProc q cert o.code) = true)
+    {q} (hq : q ∈ policies p o) : arm64_certify (safetyPolicy q) cert o.code = true := by
+  simp only [checkModuleProc,List.all_eq_true,Bool.and_eq_true] at ok
+  refine Bool.and_eq_true_iff.mpr ⟨(ok q hq).2,List.all_eq_true.mpr ?_⟩
   unfold policies at hq ok
   split at hq
   · rename_i emp
     simp at hq
     subst q
-    simp [List.isEmpty_iff.mp emp]
+    simp [safetyPolicy,List.isEmpty_iff.mp emp]
   · rename_i ne
     simp only [ne, Bool.false_eq_true,ite_false] at ok
     obtain ⟨t,_,rfl⟩ := List.mem_map.mp hq
     intro r hr
-    exact ok _ (List.mem_map.mpr ⟨r,hr,rfl⟩)
+    obtain ⟨a,ha,rfl⟩ := List.mem_map.mp hr
+    exact (ok _ (List.mem_map.mpr ⟨a,ha,rfl⟩)).2
 
 /-- Applies to every entry (including local helpers) on ELF64 and Mach-O.
     The loader supplies the aligned base, resolved symbols and physical regions. -/
@@ -321,7 +325,7 @@ theorem arm64_checkObject_sound {f p cert o bytes}
   obtain ⟨canonicalFile,parsed⟩ := verifyObject_sound file
   refine ⟨entry,canonicalFile,parsed,?_⟩
   intro q hq im e code wf layout he
-  exact arm64_certify_sound (cert := cert) (code ▸ module_checked safety hq) wf layout he
+  exact arm64_certify_sound (cert := cert) (code ▸ module_checked safety hq) wf layout he.safetyPolicy
 
 /-- Recover the instruction for every PC from the actual four text bytes
     and the relocation used by the canonical ELF/Mach-O writer. This covers
@@ -344,6 +348,12 @@ theorem arm64_encodeProc_sound {f p cert o bytes}
   exact ⟨_,words pc,rfl,checked,(checkedEncoding_sound checked).2,
     fun _ hj hw ht => arm64_encode_eq_imp_step_eq hj checked hw ht⟩
 
+theorem arm64_bounded_object_acyclic {f p cert o bytes}
+    (ok : arm64_checkObject f p cert o bytes = true) {q} (hq : q ∈ policies p o)
+    {r : R} (fuel : q.fuelReg = some r) : WellFounded (Fuel.Callee q o.code) := by
+  have checks := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 q hq
+  exact arm64_bounded_calls_acyclic (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checks).1).1 fuel
+
 /-- The exact words of either object format execute at most the stated
     number of instructions, counting the clean return. Applies to all
     checked symbols, including bounded exports at nonzero text offsets. -/
@@ -352,12 +362,13 @@ theorem arm64_bounded_export_terminates {f p cert o bytes}
     {r : R} (fuel : q.fuelReg = some r) {im : Image} {e : State}
     (code : im.code = o.code) (wf : MemWF im) (layout : Layout im) (he : Entry q im e) :
     canonical f o = some bytes ∧ (∃ parsed, parse f bytes = some parsed ∧ WordMatch bytes parsed o) ∧
-    ReturnsWithin im e (((e.read r).toNat + 1) * o.code.size) e := by
-  obtain ⟨_,file,⟨parsed,hp,_,_,hw⟩,_⟩ := arm64_checkObject_sound ok
-  have certified : arm64_certify q cert im.code = true := code ▸ module_checked (Bool.and_eq_true_iff.mp ok).2 hq
+    ReturnsWithin im e (((e.read r).toNat + 1) * moduleStepBound q o.code.size) e := by
+  obtain ⟨_,file,⟨parsed,hp,_,_,hw⟩,safe⟩ := arm64_checkObject_sound ok
+  have checks := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 q hq
   refine ⟨file,⟨parsed,hp,hw⟩,?_⟩
   rw [← code]
-  exact arm64_bounded_fuel_terminates certified fuel wf layout he
+  exact arm64_bounded_module_terminates (safe q hq im e code wf layout he)
+    (code ▸ (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checks).1).1) fuel layout he
 
 /-- Arbitrary byte replacement before every instruction of the exported
     procedure and its callees, with sharing fixed by the root ABI. -/
@@ -368,8 +379,8 @@ theorem arm64_export_safe_concurrent {f p cert o bytes}
     canonical f o = some bytes ∧ (∃ parsed, parse f bytes = some parsed ∧ WordMatch bytes parsed o) ∧
     Arm64ConcurrentSafe im e (q.shared e) := by
   obtain ⟨_,file,⟨parsed,hp,_,_,hw⟩,_⟩ := arm64_checkObject_sound ok
-  have certified : arm64_certify q cert im.code = true := code ▸ module_checked (Bool.and_eq_true_iff.mp ok).2 hq
-  exact ⟨file,⟨parsed,hp,hw⟩,arm64_certify_concurrent certified wf layout he (he.private_stack wf)⟩
+  have certified : arm64_certify (safetyPolicy q) cert im.code = true := code ▸ module_checked (Bool.and_eq_true_iff.mp ok).2 hq
+  exact ⟨file,⟨parsed,hp,hw⟩,arm64_certify_concurrent certified wf layout he.safetyPolicy (he.private_stack wf)⟩
 
 /-- Opt-in proof for the exact text and symbol extents in either container.
     The same decoded array supplies the safety and timing invariants. -/
@@ -381,11 +392,27 @@ theorem arm64_checkObject_const_time_sound {f p cert o bytes}
     canonical f o = some bytes ∧ (∃ parsed, parse f bytes = some parsed ∧ WordMatch bytes parsed o) ∧
     Ct.Noninterference q im s t := by
   obtain ⟨_,file,⟨parsed,hp,_,_,hw⟩,_⟩ := arm64_checkObject_sound ok
-  have certified : arm64_certify q cert im.code = true := by
+  have certified : arm64_certify (safetyPolicy q) cert im.code = true := by
     rw [code]
     exact module_checked (Bool.and_eq_true_iff.mp ok).2 hq
   have checked := (Bool.and_eq_true_iff.mp certified).1
-  simp only [checkProc,ct,Bool.not_true,Bool.false_or,Bool.and_eq_true] at checked
-  exact ⟨file,⟨parsed,hp,hw⟩,arm64_const_time_sound certified checked.1.2 wf layout hs ht agree⟩
+  have ct' : (safetyPolicy q).requiresCT = true := ct
+  simp only [checkProc,ct',Bool.not_true,Bool.false_or,Bool.and_eq_true] at checked
+  have inputs : Ct.PublicInputs (safetyPolicy q) im s t :=
+    ⟨agree.sp,agree.gpr,agree.vec,agree.flags,agree.init,agree.bytes⟩
+  have result := arm64_const_time_sound certified checked.1.2 wf layout hs.safetyPolicy ht.safetyPolicy inputs
+  have same : Ct.update (safetyPolicy q) = Ct.update q := by
+    funext a i
+    cases i <;> rfl
+  have next : Ct.successors (safetyPolicy q) = Ct.successors q := by
+    funext pc a i
+    simp only [Ct.successors,same]
+  have inspect : Ct.inspect (safetyPolicy q) = Ct.inspect q := by
+    funext code n
+    simp only [Ct.inspect,next]
+    rfl
+  unfold Ct.Noninterference Ct.inferGraph at result ⊢
+  simp only [inspect] at result
+  exact ⟨file,⟨parsed,hp,hw⟩,result⟩
 
 end MallowCert.Arm64

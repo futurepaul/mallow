@@ -304,7 +304,7 @@ theorem checkArm64ObjectStatus_guarantees {policy cert bytes f p o c}
     {q} (hq : q ∈ policies p o) {im : Image} {e : State}
     (code : im.code = o.code) (wf : MemWF im) (layout : Layout im) (he : Entry q im e) :
     Arm64ConcurrentSafe im e (q.shared e) ∧
-    ∀ r, q.fuelReg = some r → ReturnsWithin im e (((e.read r).toNat + 1) * o.code.size) e := by
+    ∀ r, q.fuelReg = some r → ReturnsWithin im e (((e.read r).toNat + 1) * moduleStepBound q o.code.size) e := by
   simp only [checkArm64ObjectStatus,hp,hc] at ok
   split at ok
   · rename_i accepted
@@ -350,8 +350,9 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
       if bytes[i]? != object[i]? then return s!"arm64 object '{p.name}' differs at byte {i}"
     return "arm64 object parse or instruction correspondence failed"
   for p in policies p o do
-    if !checkArm64Fuel p o.code then return s!"arm64 proc '{p.name}': bounded fuel check failed"
+    if !checkArm64ModuleFuel p o.code then return s!"arm64 proc '{p.name}': bounded fuel check failed"
     if !zeroedPrologue p o.code then return s!"arm64 proc '{p.name}': missing array zero initialization"
+    let p := safetyPolicy p
     if checkProc p c o.code then continue
     if p.requiresCT && !checkArm64ConstTime p o.code (inferGraph p c o.code) then
       return s!"arm64 proc '{p.name}': constant-time flow or spill erasure not proven"

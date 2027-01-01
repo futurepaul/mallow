@@ -2989,9 +2989,92 @@ test "arm64 bounded fuel rejects missing increasing bypassed or clobbered debits
     }
 }
 
-test "arm64 bounded fuel refuses calls unsafe contracts and trapping checks" {
+test "arm64 bounded fuel direct and chained calls certify ELF64 and Mach-O and run in both QEMU ABIs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_bounded_calls_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let obj = arm_run_both(tmp.path(), """
+            target arm64;
+            proc inc(x:u64) -> u64 { return x + 1; }
+            proc twice(x:u64) -> u64 {
+                if x > 100 { return x; }
+                return inc(inc(x));
+            }
+            export bounded(f) proc direct(f:u64, x:u64) -> u64 { return inc(x); }
+            export bounded(f) proc chained(f:u64, n:u64) -> u64 {
+                lease x:u64 = 7;
+                for i in 0..n { x = twice(x); }
+                return x;
+            }
+            """, """
+            typedef unsigned long U;
+            extern U direct(U, U), chained(U, U);
+            int check(void) {
+                if (direct(0, 41) != 42 || direct(7, ~0UL) != 0) return 1;
+                if (chained(0, 0) != 7 || chained(0, 1) || chained(4, 5)) return 2;
+                if (chained(50, 50) != 101) return 3;
+                return chained(5, 5) == 17 && chained(10, 5) == 17 ? 0 : 4;
+            }
+            """)?
+        assert obj.fixes.filter({ fix => fix.kind is .Call }).len() == 4
+    }
+}
+
+// Rebuild the certificate and both containers, including their relocation
+// tables. These mutations bypass IR diagnostics and exercise Lean directly.
+test "arm64 bounded fuel ELF64 and Mach-O reject looping trapping recursive external and X15-writing helpers" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            proc leaf() {}
+            proc middle() { leaf(); }
+            export bounded(f) proc root(f:u64) { middle(); }
+            """, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let policy = emit_arm64_policy_from_ir(c.ir, fmt)?
+            let cases: Vec<mallow.isa.Arm64Insn> = [
+                .Mov { w: .W64, d: .X1, n: .X0 }, .B { delta: 0 }, .Brk { k: 1 },
+                .Bl { symbol: "leaf" }, .Bl { symbol: "middle" }, .Bl { symbol: "outside" },
+                .Mov { w: .W32, d: .X15, n: .X0 }
+            ]
+            for k in 0..cases.len() {
+                let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
+                    ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
+                arm_append(mut obj, [cases[k].clone(), .Ret,
+                    .Stp { a: .X29, b: .X30 }, .Bl { symbol: "leaf" }, .Ldp { a: .X29, b: .X30 }, .Ret,
+                    .Mov { w: .W64, d: .X15, n: .X0 }, .Stp { a: .X29, b: .X30 },
+                    .Bl { symbol: "middle" }, .Ldp { a: .X29, b: .X30 }, .Ret])?
+                arm_finish(mut obj, [
+                    ElfSymbol { name: "leaf", exported: false, section: 1, value: 0, size: 8 },
+                    ElfSymbol { name: "middle", exported: false, section: 1, value: 8, size: 16 },
+                    ElfSymbol { name: "root", exported: true, section: 1, value: 24, size: 20 }
+                ])?
+                let bytes = arm_image(obj, fmt)?
+                if cases[k] is .Bl { symbol: "outside" } {
+                    // A6C1 cannot even represent the undefined target.
+                    let forbidden: Option<Vec<u8>> = try arm_certificate(obj)
+                    assert forbidden.is_none()
+                    continue
+                }
+                let status = mallow.verify.check_arm64_object_inproc(policy, arm_certificate(obj)?, bytes)
+                if k == 0 { assert status is .Ok } else { assert status is .Rejected }
+            }
+        }
+    }
+}
+
+test "arm64 bounded fuel refuses unsafe calls recursion contracts and trapping checks" {
     for decl in [
         "proc wait() { loop {} } export bounded(f) proc bad(f:u64) { wait(); }",
+        "proc spin() { loop {} } proc mid() { spin(); } export bounded(f) proc bad(f:u64) { mid(); }",
+        "proc trap(x:u64) { check x > 0; } proc mid(x:u64) { trap(x); } export bounded(f) proc bad(f:u64) { mid(f); }",
+        "proc raw() { unsafe { nop; } } export bounded(f) proc bad(f:u64) { raw(); }",
+        "bounded(g) proc inner(g:u64) {} export bounded(f) proc bad(f:u64) { inner(f); }",
+        "extern proc ext(); export bounded(f) proc bad(f:u64) { ext(); }",
+        "extern proc ext(); proc mid() { ext(); } export bounded(f) proc bad(f:u64) { mid(); }",
+        "proc recur() { recur(); } export bounded(f) proc bad(f:u64) { recur(); }",
+        "proc a() { b(); } proc b() { a(); } export bounded(f) proc bad(f:u64) { a(); }",
         "export bounded(f) proc bad(f:u64) { unsafe { nop; } }",
         "export bounded(f) proc bad(f:u64) requires f > 0 {}",
         "export bounded(f) proc bad(f:u64) -> u64 ensures ret == 1 { return 1; }",
@@ -2999,7 +3082,10 @@ test "arm64 bounded fuel refuses calls unsafe contracts and trapping checks" {
         "bounded(f) proc bad(f:u64) requires f > 0 {} export proc main() {}"
     ] {
         let c = mallow.ir.compile_to_ir("target arm64; $decl", .None)
-        if !c.diags.is_empty() { continue }
+        if !c.diags.is_empty() {
+            assert c.diags.any({ d => d.code == "E0370" || d.code == "E0356" })
+            continue
+        }
         for fmt in [Arm64Format.Elf64, .MachO64] {
             let bad: Option<ArmObject> = try arm_object(c.ir, fmt)
             assert bad.is_none()

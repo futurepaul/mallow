@@ -22,8 +22,6 @@ pub fn X86CfgReport.wire(r: X86CfgReport) -> Vec<u8> {
 priv struct X86CfgSource {
     reason: u8
     line: u32 = 0
-    has_vectors: bool = false
-    has_floats: bool = false
     data: Vec<u8> = []
     callees: Vec<str> = []
     first_global: Option<u32> = .None
@@ -35,12 +33,14 @@ priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> u8 {
     if pr.fuel_reg().is_some() { return 2 }
     if pr.is_export && !pr.requires_preds.is_empty() { return 3 }
     if !pr.slots.is_empty() || !pr.views.is_empty() { return 4 }
-    if pr.vals.any({ v => v.ty.is_float() || v.ty is .Prim(.V128 | .V256 | .V512 | .F32x4 | .U32x4) }) { return 5 }
+    if pr.vals.any({ v => v.ty.is_float() || v.ty is .Prim(.U32x4) }) { return 5 }
     if cfg_values(pr, pr.abi_params.map { p => p.val }).len() > 256 { return 6 }
     for oi in 0..pr.ops.len() {
         match pr.ops[oi] {
             .Call { args, .. } => if cfg_values(pr, args).len() > 256 { return 6 }
             .CheckAssert { is_static, .. } => if !is_static && !dead[oi] { return 3 }
+            .SimdLoad { .. } | .SimdStore { .. } | .SimdPure { .. }
+            | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } => {}
             .InlineAsm { .. } => return 7
             .ScalarBitOp { op, .. } => if !(op == "bswap" || op == "lzcnt" || op == "clz" || op == "tzcnt" || op == "popcnt") { return 8 }
             .LoadPoolField { byte_index, .. } | .StorePoolField { byte_index, .. } => if byte_index.is_some() { return 9 }
@@ -81,7 +81,8 @@ priv fn x86_cfg_global(mut out: Vec<u8>, store: bool, d: u32, gid: u32, signed: 
 
 priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fails { ElfEmitError } {
     match op {
-        .CheckAssert { .. } => out.push(0)
+        // PREFETCHT0 projects to NOP in the concrete machine.
+        .CheckAssert { .. } | .SimdLoad { mnemonic: "prefetcht0", .. } => out.push(0)
         .Cast { dst, src, .. } => {
             // Store-only truncation is performed by the narrow store.
             out.push(if b.store_only_cast[dst.idx.to_u64()] { 18 } else { 3 })
@@ -138,7 +139,7 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
                 for w in words { out.push_u32_le(w) }
             } else {
                 out.push(9)
-                out.push_u32_le(if dst is .Some(v) { v.idx * 2 } else { std.u32.MAX })
+                out.push_u32_le(if dst is .Some(v) && !cfg_vector(b.pr, v) { v.idx * 2 } else { std.u32.MAX })
                 cfg_name(mut out, callee)
                 cfg_ids(mut out, words)
             }
@@ -150,14 +151,12 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
 priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X86CfgSource fails { ElfEmitError } {
     let reason = x86_cfg_reason(b, dead)
     let pr = b.pr
-    let has_vectors = pr.vals.any({ v => v.ty is .Prim(.V128 | .V256 | .V512 | .F32x4 | .U32x4) })
-    let has_floats = pr.vals.any({ v => v.ty.is_float() })
-    if reason != 0 { return X86CfgSource { reason, line: pr.span.line, has_vectors, has_floats } }
+    if reason != 0 { return X86CfgSource { reason, line: pr.span.line } }
     let out: Vec<u8> = []
     out.push_u32_le(pr.vals.len().to_u32() * 2)
     for i in 0..pr.vals.len() {
         out.push(cfg_type(pr.vals[i].ty))
-        let deferred = b.lazy_cond_vals.contains(i.to_u32()) || b.slice_idx_fold[i].is_some() || pr.vals[i].ty is .Prim(.Void)
+        let deferred = b.lazy_cond_vals.contains(i.to_u32()) || b.slice_idx_fold[i].is_some() || pr.vals[i].ty is .Prim(.Void | .V128 | .V256 | .V512)
         x86_cfg_home(mut out, if deferred { .None } else { .Some(b.homes[i].primary) })
         out.push(0)
         x86_cfg_home(mut out, b.homes[i].aux)
@@ -180,7 +179,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             if op is .Return { value } { returned = .Some(value) }
         }
         if returned is .Some(ret) {
-            if ret is .Some(v) { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
+            if ret is .Some(v) && !cfg_vector(pr, v) { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
         } else if exits[bi].len() == 1 {
             out.push(2)
             cfg_edge(mut out, pr, pr.edges[exits[bi][0]])?
@@ -197,7 +196,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
     }
     out.push_u32_le(b.rotations.len().to_u32())
     for (body, pc) in b.rotations { out.push_u32_le(body); out.push_u32_le(pc) }
-    X86CfgSource { reason, line: pr.span.line, has_vectors, has_floats, data: move out, callees: b.callee_symbols.clone(), first_global: b.used_globals.get_cloned(0) }
+    X86CfgSource { reason, line: pr.span.line, data: move out, callees: b.callee_symbols.clone(), first_global: b.used_globals.get_cloned(0) }
 }
 
 pub fn x86_cfg_report(xm: X86Module) -> X86CfgReport fails { CertError } {
@@ -209,12 +208,8 @@ pub fn x86_cfg_report(xm: X86Module) -> X86CfgReport fails { CertError } {
         report.records.push(src.reason)
         if src.reason != 0 {
             let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
-                "floating point or vector", "over 256 ABI words", "inline assembly", "instruction intrinsic", "extended IR", "guarded end"]
-            let why = if src.reason == 5 {
-                if src.has_vectors && !src.has_floats { "vector instructions" }
-                else if !src.has_vectors && src.has_floats { "floating point" }
-                else { "floating point or vector" }
-            } else { reasons[src.reason.to_u64()].clone() }
+                "floating point", "over 256 ABI words", "inline assembly", "instruction intrinsic", "extended IR", "guarded end"]
+            let why = reasons[src.reason.to_u64()].clone()
             report.skipped_procs += 1
             report.coverage.skip(p.name, src.line, why)
             report.skipped.push((p.name.clone(), why))

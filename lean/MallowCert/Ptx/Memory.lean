@@ -110,7 +110,7 @@ def upper (m : PtxModule) (path : Path) : Term → Option Nat
     let b := upper m path y
     let both := fun f : Nat → Nat → Nat => a.bind fun i => b.map (f i)
     let bound := match op,y with
-      | .add32,_ | .add64,_ => both (· + ·)
+      | .add32,_ | .add64,_ | .bor,_ => both (· + ·)
       | .mul32,_ | .mul64,_ | .wide,_ => both (· * ·)
       | .band,_ | .min32,_ => lesser a b
       | .shl,.num k => a.map (· * 2^(min 32 k))
@@ -151,6 +151,8 @@ theorem upper_sound {m p u path} (v : Valid m p u) (h : Holds u path) (x : Term)
       exact Nat.le_trans (Nat.mod_le ..) (Nat.add_le_add hi hj)
     · obtain ⟨i,j,hi,hj,rfl⟩ := both e
       exact Nat.le_trans (Nat.mod_le ..) (Nat.add_le_add hi hj)
+    · obtain ⟨i,j,hi,hj,rfl⟩ := both e
+      exact or32_le hi hj
     · obtain ⟨i,j,hi,hj,rfl⟩ := both e
       exact Nat.le_trans (Nat.mod_le ..) (Nat.mul_le_mul hi hj)
     · obtain ⟨i,j,hi,hj,rfl⟩ := both e

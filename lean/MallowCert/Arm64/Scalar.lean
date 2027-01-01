@@ -22,7 +22,9 @@ def excludes (p : Arm64Policy) (es : List DiffEdge) (v : Value) (w : Arm64Width)
   (k &&& ~~~tn.mask) != clip w tn.val ||
     (iv.hi ≤ (width w).mask64 && (k < iv.lo || iv.hi < k)) ||
     (k == 0 && match v with
-      | .ref i => 0 < lower es i && (w == .w64 || upper es i < 2^32)
+      -- learn omits redundant edges. A chain 0 < w < s can therefore
+      -- discharge the test even when lower (direct edges only) returns 0.
+      | .ref i => prove es (constId 0) i 1 && (w == .w64 || upper es i < 2^32)
       | _ => false)
 
 private theorem clip_small {w : Arm64Width} {x : X} (h : w = .w64 ∨ x.toNat < 2^32) : clip w x = x := by
@@ -91,12 +93,11 @@ theorem exclude_sound (he : Entry p im e) (h : Holds im e ν a s) {v : Value} {x
     simp only [Bool.and_eq_true,Bool.or_eq_true,decide_eq_true_eq,beq_iff_eq] at ok zero
     rw [Value.den] at hv
     subst x
-    have lo := lower_sound h.edges i
+    have lo := prove_sound h.edges ok.1
     have hi := upper_sound h.edges i
     rw [clip_small (ok.2.imp_right fun lt => by omega)] at zero
     rw [zero] at lo
     simp at lo
-    omega
 
 def minInt (w : Arm64Width) : X := 1 <<< (w.bits - 1)
 
@@ -244,6 +245,9 @@ def aluVal (op : Alu) (w : Arm64Width) (x y : Value) : Value :=
   | .udiv,.w64 => match x,y with
     | .ref i,.ref j => .derived .quotient i j
     | _,_ => .top
+  | .orr,.w64 => match x,y with
+    | _,.lit k | .lit k,_ => .bits ⟨k,BitVec.allOnes 64⟩ .unknown
+    | _,_ => .top
   | .and,_ => match x,y with
     | _,.lit k => below (clip w k)
     | .lit k,_ => below (clip w k)
@@ -294,6 +298,18 @@ theorem alu_sound {v z : Value} {x y : X}
     · split
       · subst w; exact mask _
       · trivial
+  by_cases disj : op = .orr ∧ w = .w64
+  · obtain ⟨rfl,rfl⟩ := disj
+    have top : (x ||| y).toNat ≤ (BitVec.allOnes 64).toNat := by
+      exact Nat.le_sub_one_of_lt (x ||| y).isLt
+    have unk : Tnum.unknown.contains (x ||| y) := by
+      change (x ||| y) &&& ~~~(BitVec.allOnes 64) = 0
+      simp
+    simp only [aluVal]
+    split
+    · cases hz; exact ⟨⟨by rw [BitVec.le_def]; exact Nat.right_le_or,top⟩,unk⟩
+    · cases hv; exact ⟨⟨by rw [BitVec.le_def]; exact Nat.left_le_or,top⟩,unk⟩
+    · trivial
   by_cases div : op = .udiv ∧ w = .w64
   · obtain ⟨rfl,rfl⟩ := div
     simp only [aluVal]
@@ -545,9 +561,9 @@ def assume (p : Arm64Policy) (a : Abs) (cmp : Option (Nat × X × Nat)) (c : Arm
     else if c = .ne then
       if prove a.edges i l 0 then learn a ⟨i,l,1⟩ else if prove a.edges l i 0 then learn a ⟨l,i,1⟩ else a
     else if c = .lt ∨ c = .le then
-      if upper a.edges i < 2^63 then learn (learn a ⟨i,l,if c = .lt then 1 else 0⟩) ⟨l,constId (2^63-1),0⟩ else a
+      if upper a.edges i < 2^63 then learn (learn a ⟨i,l,if c = .lt then 1 else 0⟩) ⟨l,constId (nonnegCap l),0⟩ else a
     else if c = .gt ∨ c = .ge then
-      if upper a.edges l < 2^63 then learn (learn a ⟨l,i,if c = .gt then 1 else 0⟩) ⟨i,constId (2^63-1),0⟩ else a
+      if upper a.edges l < 2^63 then learn (learn a ⟨l,i,if c = .gt then 1 else 0⟩) ⟨i,constId (nonnegCap i),0⟩ else a
     else a
 
 theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
@@ -591,8 +607,10 @@ theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
       have := prove_sound h.edges le
       exact learn_sound h (by simp only [DiffEdge.holds]; omega)
     · exact h
-  have cap {y : X} (hy : y.toNat < 2^63) : y.toNat + 0 ≤ (env e ν (constId (2^63-1))).toNat := by
-    rw [env_const,BitVec.toNat_ofNat]; omega
+  have cap {j : Nat} (hy : (env e ν j).toNat < 2^63) :
+      (env e ν j).toNat + 0 ≤ (env e ν (constId (nonnegCap j))).toNat := by
+    rw [env_const,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by unfold nonnegCap; split <;> omega)]
+    exact nonnegCap_sound hy
   split
   · rename_i lt
     split

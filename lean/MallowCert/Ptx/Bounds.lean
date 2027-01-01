@@ -4,6 +4,12 @@ import MallowCert.Ptx.State
 
 namespace MallowCert.Ptx
 
+/-- OR never exceeds the sum, even for overlapping fields. Truncating
+    the PTX result to 32 bits can only decrease this unsigned bound. -/
+theorem or32_le {x y a b : Nat} (hx : x ≤ a) (hy : y ≤ b) :
+    (x ||| y) % 2^32 ≤ a + b :=
+  Nat.le_trans (Nat.mod_le ..) (Nat.le_trans Nat.or_le_add (Nat.add_le_add hx hy))
+
 /-- A loop-carried aligned index leaves space for the next guard. -/
 def IndexOK (i : Nat) := i + 4 < 2^32 ∧ i % 4 = 0
 

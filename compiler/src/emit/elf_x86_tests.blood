@@ -4140,3 +4140,49 @@ test "x86 rodata bound to slice lease certifies CFG-TV and rejects mut or elemen
         }
     }
 }
+
+test "x86 CFG-TV rejects changed AVX2 addresses and AVX-512 length tests with fresh safety" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let avx2 = """
+            target x86_64(+avx2);
+            export proc add_bytes(d: mut slice<u8>) {
+                if d.len >= 64 {
+                    lease v: v256;
+                    vmovdqu v, [d.ptr];
+                    vpaddb v, v, [d.ptr + 32];
+                    vmovdqu [d.ptr], v;
+                }
+                vzeroupper;
+            }
+            """
+        for src in [avx2.clone(), std.sys.Fs.read_text("../examples/hello_add_bytes.mlw")?] {
+            let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+            assert c.diags.is_empty()
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let policy = mallow.verify.public_policy_wire(c.ir)
+            let good = certify_with_policy(c.ir, xm, policy)?
+            assert good.cfg.checked_procs == 1 && good.cfg.skipped_procs == 0
+            let .Some(original) = good.verified_elf else { assert false; return }
+            let .Safe(body) = xm.procs[0].body.clone() else { assert false; return }
+            let changed = false
+            for i in 0..body.len() {
+                if src == avx2 && body[i].clone() is .VecStore { op, aligned, src: v, mem: original_mem } {
+                    let mem = original_mem
+                    mem.addr.disp = 32
+                    body[i] = .VecStore { op, aligned, src: v, mem }
+                } else if src != avx2 && body[i] is .CmpImm { w, lhs, imm: 64 } {
+                    body[i] = .CmpImm { w, lhs, imm: 65 }
+                } else { continue }
+                changed = true
+                break
+            }
+            assert changed
+            xm.procs[0].body = .Safe(move body)
+            let elf = deterministic_object(xm)?
+            assert elf != original
+            let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+            assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
+        }
+    }
+}

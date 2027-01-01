@@ -2070,3 +2070,23 @@ test "PTX packed tiles recover the group and lane under immutable reads" {
         let _ = llm_checked(src.replace("a[j] = x;", "a[j] = x; a[0] = x;"), false)
     }
 }
+
+test "PTX checks the full nine-bit OR index against the shared table extent" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target ptx;
+            gpu proc table(out: mut buffer<u32>, q: u32, h: u32) workgroup(256) {
+                shared grid: [u32; 512];
+                lease tid: u32 = local_id.x;
+                grid[tid] = tid;
+                grid[tid + 256] = tid;
+                barrier();
+                if u64(tid) < out.len { out[tid] = grid[(q & 255) | ((h & 1) << 8)]; }
+            }
+            """
+        let text = llm_checked(src, true)
+        assert text.contains("or.b32")
+        let _ = llm_checked(src.replace("<< 8", "<< 9"), false)
+        let _ = llm_checked(src.replace("h & 1", "h & 3"), false)
+    }
+}

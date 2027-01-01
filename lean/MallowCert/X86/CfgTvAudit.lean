@@ -43,6 +43,27 @@ theorem accepts_disjoint : spill 8 = true := by decide +kernel
 theorem rejects_overlap : spill 0 = false := by decide +kernel
 theorem rejects_partial_overlap : spill 1 = false := by decide +kernel
 
+def vectorTransfer (src dst : Reg) :=
+  let ir : Proc := ⟨[0,1],#[⟨[],[.call none inputTag [0],
+    .call (some 2) (outputTag 4) []],.ret (some 2)⟩]⟩
+  checkX86CfgTv ir #[.gprToVec src,.vecPure,.vecToGpr dst .w32 .w32,.ret]
+    ⟨0,4,#[⟨0,[(0,.reg .rdi),(1,.reg .rsi)]⟩],#[]⟩
+
+theorem vector_reply : vectorTransfer .rdi .rax = true := by decide +kernel
+theorem rejects_vector_input : vectorTransfer .rsi .rax = false := by decide +kernel
+theorem rejects_vector_output : vectorTransfer .rdi .rcx = false := by decide +kernel
+
+def vectorSpill (off : Int) :=
+  let mem : VecMem := ⟨{base := some .rsp, disp := off},.w128⟩
+  checkX86CfgTv ⟨[0],#[⟨[],[],.ret (some 0)⟩]⟩
+    #[.adjRsp (-32),.stackStore .rdi 8 false,.vecStore false mem,
+      .stackLoad .rax 8 false,.adjRsp 32,.ret]
+    ⟨0,6,#[⟨0,[(0,.reg .rdi)]⟩],#[]⟩
+
+theorem vector_spill_adjacent : vectorSpill 16 = true := by decide +kernel
+theorem vector_spill_overlap : vectorSpill 0 = false := by decide +kernel
+theorem vector_spill_partial : vectorSpill 15 = false := by decide +kernel
+
 end MallowCert.X86.Cfg.Audit
 
 #print axioms MallowCert.x86_checkObject_cfg_tv_sound

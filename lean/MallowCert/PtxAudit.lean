@@ -3,6 +3,9 @@ import MallowCert.PtxFfi
 
 namespace MallowCert.Ptx
 
+#print axioms or32_le
+#print axioms upper_sound
+
 /-- Small structured witnesses exercise both the instruction semantics and
     decoder. All test mutations must still be canonical PTX. -/
 private def witness (code : List PtxInsn) : PtxModule :=

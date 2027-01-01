@@ -8,6 +8,12 @@ namespace MallowCert.Arm64
 #print axioms Cfg.status_guarantees
 #print axioms Cfg.sourceAddress_ok
 #print axioms Cfg.apart_of_region
+#print axioms exclude_sound
+#print axioms nonnegCap_sound
+#print axioms select_sound
+#print axioms forgetRef_sound
+#print axioms alu_sound
+#print axioms Cfg.sxtw_small
 
 section CfgRegression
 open Core.CfgTv
@@ -67,6 +73,24 @@ private def overwrite (d : R) :=
 
 theorem rejects_overwritten_spill : overwrite .x1 = false := by decide +kernel
 example : overwrite .x0 = true := by decide +kernel
+
+private def qSpill (slot : BitVec 12) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[],.ret (some 0)⟩]⟩
+  checkArm64CfgTv ir #[.mem (.str .w64) .x0 .sp (.scaled 1),
+    .strQ .v0 .sp (.scaled slot),.mem (.ldr .w64) .x0 .sp (.scaled 1),.ret] oneSpill
+
+theorem q_spill_preserves_adjacent : qSpill 1 = true := by decide +kernel
+theorem q_spill_invalidates_high_half : qSpill 0 = false := by decide +kernel
+
+private def vectorTransfer (src dst : R) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[.call none (Cfg.toV .w64) [0],
+    .call (some 2) (Cfg.fromV .w64) []],.ret (some 2)⟩]⟩
+  checkArm64CfgTv ir #[.fp .w64 .v0 (.bits src),.neon .add .s4 .v0 .v0 .v0,
+    .fromF .w64 dst .v0,.ret] oneSpill
+
+theorem vector_reply : vectorTransfer .x0 .x0 = true := by decide +kernel
+theorem rejects_vector_input : vectorTransfer .x1 .x0 = false := by decide +kernel
+theorem rejects_vector_output : vectorTransfer .x0 .x1 = false := by decide +kernel
 
 end CfgRegression
 
@@ -306,6 +330,21 @@ run_cmd do
     throwError "accepted saved-register corruption"
   if check #[.cmp .w64 .x0 .x1, .bCond .eq 2, .ret, .mem .ldrb .x0 .x1 (.scaled 0), .ret] then
     throwError "accepted unsafe alternate branch"
+  let chain := fun (c : Arm64Cond) (w : Arm64Width) => check #[
+    .cmpImm .w64 .x1 0,.bCond c 5,.cmp .w64 .x2 .x1,.bCond .le 3,
+    .alu .sdiv w .x0 .x0 .x2,.ret,.ret]
+  -- A signed-positive X register can still have a zero low word.
+  unless chain .le .w64 && !chain .ge .w64 && !chain .le .w32 do
+    throwError "transitive signed division guard or width refinement is wrong"
+  let sign := fun (c : Arm64Cond) => check #[
+    .extend .sxtw .x1 .x1,.cmpImm .w64 .x1 0,.bCond c 2,.alu .sdiv .w32 .x0 .x0 .x1,.ret]
+  let pick := fun (c : Arm64Cond) => check #[
+    .extend .sxtw .x1 .x1,.movz .w64 .x2 1 0,.cmp .w64 .x1 .x2,
+    .csel .w64 .x1 .x1 .x2 c,.alu .sdiv .w32 .x0 .x0 .x1,.ret]
+  let odd := fun (op : Alu) => check #[
+    .movz .w64 .x2 1 0,.alu op .w64 .x1 .x1 .x2,.alu .udiv .w64 .x0 .x0 .x1,.ret]
+  unless sign .le && !sign .lt && !sign .ge && pick .gt && !pick .lt && odd .orr && !odd .eor do
+    throwError "signed word, conditional maximum or nonzero OR division guard is wrong"
   for w in [Arm64Width.w32,.w64] do
     let div : Array Arm64Insn := #[.alu .sdiv w .x0 .x0 .x1,.ret]
     let bounded := fun (iv : Interval) (tn : Tnum) =>

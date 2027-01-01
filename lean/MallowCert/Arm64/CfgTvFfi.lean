@@ -152,6 +152,26 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) : WireDecode (Lis
   let tag := (← byte).toNat
   let n := ts.size
   let val := idField n
+  if tag == 23 || tag == 24 then
+    let a ← val
+    let j := (← u32).toNat
+    let size ← byte
+    let stride := (← u32).toNat
+    let off := (← u32).toNat
+    let mask ← byte
+    let lane ← byte
+    guard (j ≤ n && size == 16 && stride > 0 && mask == 0 && lane == 0)
+    -- No scalar binding for the 128-bit payload.
+    if tag == 24 then return [.store 16 a j stride off n]
+    return [.load (n+1) 16 false a j stride off]
+  if tag == 25 then
+    let a ← val
+    return [.call none (toV (width ts[a]!)) [a]]
+  if tag == 26 then
+    let d ← val
+    let bytes ← byte
+    guard (bytes == 4 || bytes == 8)
+    return [.call (some d) (fromV (if bytes == 4 then .w32 else .w64)) []]
   if tag == 2 || tag == 3 then
     let d ← val
     let a ← val
@@ -198,7 +218,7 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) : WireDecode (Lis
       | 2 => pure [bits .rbit]
       | 3 => pure [bits .clz]
       | 4 => pure [bits .rbit,.unop d (.bitop .clz w) d]
-      | 5 => pure [if width == 32 then .cast d .narrow a else .copy d a,
+      | 5 => pure [.call none (toV w) [a],if width == 32 then .cast d .narrow a else .copy d a,
           .unop d (.lanes .cnt) d,.unop d (.lanes .addv) d,.cast d .narrow d]
       | _ => failure
     return if width == 32 && ts[d]! != 5 then ops ++ [normalize ts[d]! d d] else ops
@@ -329,7 +349,7 @@ private def imports (ir : Proc) (physical := false) : Option (Array (Std.HashSet
     let mut localDefs : Std.HashSet Nat := {}
     for op in b.ops do
       let (d,uses) := dependencies op
-      if !(physical && (op matches .call ..)) then
+      if !(physical && (match op with | .call _ f _ => !f.contains '\x00' | _ => false)) then
         for u in uses do
           if !localDefs.contains u then todo := todo.push (bi,u)
       if let some id := d then localDefs := localDefs.insert id
@@ -444,11 +464,23 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
     let mut hs := []
     if bi == 0 then hs := args.zip ((passed args.length).map Home.reg)
     else
-      for id in live[bi]!.toList do
+      let ids := live[bi]!.toList
+      -- A rematerialized constant can share its original register with a
+      -- later live word. Keep the literal obligation on every incoming
+      -- edge, but let the live word own the register. Any subsequent
+      -- register use must still match the actual machine computation.
+      let mut occupied : Std.HashSet UInt32 := {}
+      for id in ids do
+        if let some (.reg r) := homes[id]?.join then
+          if !known.contains id then occupied := occupied.insert r.code
+      for id in ids do
         let loc := homes[id]?.join
         let literal := known[id]?
         if let some h := loc then
-          if physical[bi]!.contains id || !(literal.any fun k => k.toNat ≤ 65535) ||
+          let reused := match h with
+            | .reg r => occupied.contains r.code
+            | _ => false
+          if (physical[bi]!.contains id && !reused) || !(literal.any fun k => k.toNat ≤ 65535) ||
               (h matches .imm _) then hs := (id,h) :: hs
         if let some k := literal then
           if !(loc matches some (.imm _)) then hs := (id,.imm k) :: hs

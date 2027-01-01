@@ -161,7 +161,8 @@ theorem mem_regs (r : R) : r ∈ regs := by cases r <;> decide
 /-! Symbols. An atom is an entry register 0..30, zero 32, the entry SP 33, the
     caller stack word at byte offset a-64 for 64 ≤ a < 1024, or a ghost bound
     by the checker. An ID packs an atom and a kind: 0 full, 1 u32, 2 byte,
-    3 u16, 4 the constant a, 5 the difference of two IDs, 6 the zero-extended W sum of two IDs. -/
+    3 u16, 4 the constant a, 5 the difference of two IDs, 6 the zero-extended W sum of two IDs,
+    7 the sign-extended W register. -/
 def ghost0 : Nat := 1024
 def diffBase : Nat := 2^32
 def constId (n : Nat) : Nat := 8*n+4
@@ -180,7 +181,8 @@ def kindMask (k : Nat) : X :=
   if k = 1 then 0xffffffff else if k = 2 then 255 else if k = 3 then 65535 else BitVec.allOnes 64
 
 def plain (e : State) (ν : Nat → X) (i : Nat) : X :=
-  if i%8 = 4 then BitVec.ofNat 64 (i/8) else atom e ν (i/8) &&& kindMask (i%8)
+  if i%8 = 4 then BitVec.ofNat 64 (i/8) else
+  if i%8 = 7 then extend (atom e ν (i/8)) .sxtw else atom e ν (i/8) &&& kindMask (i%8)
 
 def env (e : State) (ν : Nat → X) (i : Nat) : X :=
   if i%8 = 5 then plain e ν (i/8/diffBase) - plain e ν (i/8%diffBase) else
@@ -194,7 +196,29 @@ theorem env_kind (e : State) (ν : Nat → X) {i k : Nat} (hi : i%8 = 0) (hk : k
     env e ν (i+k) = env e ν i &&& kindMask k := by
   have all (x : X) : x &&& kindMask 0 = x := BitVec.and_allOnes
   simp [env,plain,show (i+k)%8 = k by omega,show (i+k)/8 = i/8 by omega,hi,all,
-    show k ≠ 4 by omega,show k ≠ 5 by omega,show k ≠ 6 by omega]
+    show k ≠ 4 by omega,show k ≠ 5 by omega,show k ≠ 6 by omega,show k ≠ 7 by omega]
+
+theorem env_sxtw (e : State) (ν : Nat → X) {i : Nat} (hi : i%8 = 0) :
+    env e ν (i+7) = extend (env e ν i) .sxtw := by
+  have all (x : X) : x &&& kindMask 0 = x := BitVec.and_allOnes
+  simp [env,plain,show (i+7)%8 = 7 by omega,show (i+7)/8 = i/8 by omega,hi,all]
+
+/-- A signed comparison that excludes negative results of SXTW also
+    bounds the low word. No such conclusion holds for an arbitrary X. -/
+def nonnegCap (i : Nat) := if i%8 = 7 then 2^31-1 else 2^63-1
+
+theorem nonnegCap_sound {e : State} {ν : Nat → X} {i : Nat}
+    (h : (env e ν i).toNat < 2^63) : (env e ν i).toNat ≤ nonnegCap i := by
+  unfold nonnegCap
+  split
+  · rename_i hi
+    let y := (atom e ν (i/8)).truncate 32
+    have eq : env e ν i = y.signExtend 64 := by simp [env,plain,hi]; rfl
+    rw [eq,BitVec.toNat_signExtend,BitVec.toNat_setWidth,BitVec.msb_eq_decide] at h ⊢
+    have := y.isLt
+    simp only [decide_eq_true_eq,Nat.mod_eq_of_lt (show y.toNat < 2^64 by omega)] at h ⊢
+    split at h <;> split <;> omega
+  · omega
 
 theorem env_const (e : State) (ν : Nat → X) (n : Nat) :
     env e ν (constId n) = BitVec.ofNat 64 n := by

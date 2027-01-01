@@ -265,10 +265,16 @@ def mkIte (c t f : SymExpr) : SymExpr :=
   · rename_i cc w a b
     cases cc <;> simp [positive, SymExpr.eval, truth, evalCond] <;> grind
 
-/-- Bound tree expansion during canonicalization so large switch tables stay fast. -/
-def iteNodes : SymExpr → Nat
-  | .ite _ t f => 1 + iteNodes t + iteNodes f
-  | _ => 0
+/-- Seven paired tests can already expand past 256 nodes under predicate
+    ordering. Charge both branches against one budget and stop counting as
+    soon as it runs out, including on shared trees with very large expansions. -/
+private def spendItes : SymExpr → Nat → Option Nat
+  | .ite _ _ _, 0 => none
+  | .ite _ t f, n+1 => (spendItes t n).bind (spendItes f)
+  | _, n => some n
+
+private def canReorder (t f : SymExpr) :=
+  ((spendItes t 1024).bind (spendItes f)).isSome
 
 /-- Canonicalize a decision tree by pulling the minimum top predicate of `t`/`f`
     above `c` and eliminating redundant tests (`ite p a a = a`). -/
@@ -289,7 +295,7 @@ def bddIte : Nat → SymExpr → SymExpr → SymExpr → SymExpr
         let t' := match t with | .ite q a _ => if q = c then a else t | _ => t
         let f' := match f with | .ite q _ b => if q = c then b else f | _ => f
         mkIte c t' f'
-      else if compare c p == Ordering.gt && iteNodes t + iteNodes f ≤ 256 then
+      else if compare c p == Ordering.gt && canReorder t f then
         let t1 := match t with | .ite q a _ => if q = p then a else t | _ => t
         let t2 := match t with | .ite q _ b => if q = p then b else t | _ => t
         let f1 := match f with | .ite q a _ => if q = p then a else f | _ => f

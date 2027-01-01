@@ -29,6 +29,10 @@ lean_lib WasmAudit where
   roots := #[`MallowCert.WasmAudit]
 
 @[default_target]
+lean_lib WasmCfgTvAudit where
+  roots := #[`MallowCert.Wasm.CfgTvAudit]
+
+@[default_target]
 lean_lib SpirvAudit where
   roots := #[`MallowCert.Spirv.Audit]
 

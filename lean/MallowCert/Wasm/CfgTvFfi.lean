@@ -1,0 +1,595 @@
+import MallowCert.Wasm.CfgTv
+import MallowCert.WasmFfi
+import MallowCert.WireReader
+
+namespace MallowCert.Wasm
+
+/-- The existing policy-aware Wasm object ABI. -/
+abbrev checkWasmObjectWithPolicy := checkWasmObjectStatus
+
+namespace Cfg
+open Core.CfgTv WireReader
+
+/- W3T1 uses LE u32 counts and IDs. Each IR value has a primary ID and
+an optional length ID. Only cuts and checkpoints consult local homes.
+The IR carries the source types, linked function IDs and static placement.
+Temporary IDs above the source range express ABI conversions and i32
+linear-memory arithmetic explicitly in the shared language. -/
+private def count (limit := 65536) : WireDecode Nat := do
+  let n := (← u32).toNat
+  guard (n ≤ limit && n ≤ (← get).remaining)
+  return n
+
+private def name : WireDecode String := do
+  let n ← count 65535
+  let s ← get
+  let some str := String.fromUTF8? (s.bytes.extract s.pos (s.pos+n)) | failure
+  guard (n > 0 && !str.contains '\x00')
+  set {s with pos := s.pos+n}
+  return str
+
+private def idField (n : Nat) : WireDecode Nat := do
+  let i := (← u32).toNat
+  guard (i < n)
+  return i
+
+private def ids (n : Nat) (limit := 65536) : WireDecode (List Nat) := do
+  let mut xs := []
+  for _ in [:(← count limit)] do xs := (← idField n) :: xs
+  return xs.reverse
+
+private def edge (n blocks : Nat) : WireDecode Edge := do
+  let dest ← idField blocks
+  let mut moves := []
+  for _ in [:(← count)] do moves := (← idField n,← idField n) :: moves
+  return ⟨dest,moves.reverse⟩
+
+private def exitField (n blocks : Nat) : WireDecode Exit := do
+  match ← WireReader.byte with
+  | 0 => return .ret none
+  | 1 => return .ret (some (← idField n))
+  | 2 => return .br (← edge n blocks)
+  | 3 => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
+  | 4 => return .unreachable
+  | _ => failure
+
+abbrev U := IrOp Op
+
+private def readType : WireDecode Nat := do
+  let t := (← WireReader.byte).toNat
+  guard (t ≤ 9)
+  return t
+
+private def width (t : Nat) : Width := if t == 0 || t == 8 then .w64 else .w32
+private def sign (t : Nat) := [2,4,6,8].contains t
+private def storage (t : Nat) :=
+  if t == 7 then 8 else if t == 0 || t == 8 then 64 else 8 * 2^((t-1)/2)
+
+private def coerce (fromW toW : Width) (signed : Bool) (d a : Nat) : List U :=
+  if fromW == toW then [.copy d a]
+  else [.cast d (.un (if toW == .w32 then .wrap else .extend signed)) a]
+
+private def asWord (ts : Array Nat) (a d : Nat) (w : Width) : List U :=
+  coerce (width ts[a]!) w (sign ts[a]!) d a
+
+private def narrow (t d n : Nat) : List U :=
+  match t with
+  | 1 | 3 => [.const (n+1) (if t == 1 then 255 else 65535),.binop d (.bin .w32 .and) d (n+1)]
+  | 2 | 4 => [.const (n+1) (if t == 2 then 24 else 16),.binop d (.bin .w32 .shl) d (n+1),
+              .binop d (.bin .w32 .shrS) d (n+1)]
+  | 7 => [.binop d (.cmp .w32 .ne) d n]
+  | _ => []
+
+private def truthOp (ts : Array Nat) (d a : Nat) : U := .binop d (.cmp (width ts[a]!) .ne) a ts.size
+
+private def binary (ts : Array Nat) (tag d a b : Nat) : Option (List U) := do
+  let n := ts.size
+  let x := n+2
+  let y := n+3
+  let t := ts[d]!
+  let dst := width t
+  let sx := sign ts[a]! || (sign ts[b]! && tag != 9)
+  if tag == 16 || tag == 17 then
+    return [truthOp ts x a,truthOp ts y b,.binop d (.bin .w32 (if tag == 16 then .and else .or)) x y] ++
+      coerce .w32 dst false d d
+  let w := if tag < 10 then dst else
+    if width ts[a]! == .w64 || width ts[b]! == .w64 then Wasm.Word.w64 else .w32
+  let setup := asWord ts a x w ++ asWord ts b y w
+  if tag ≥ 10 then
+    let cmp ← #[Cmp.eq,.ne,if sx then .ltS else .ltU,if sx then .leS else .leU,
+      if sx then .gtS else .gtU,if sx then .geS else .geU][tag-10]?
+    return setup ++ [.binop d (.cmp w cmp) x y] ++ coerce .w32 dst false d d
+  let op ← #[Op.bin w .add,.bin w .sub,.bin w .mul,.quot w (if sx then .divS else .divU) true,
+    .quot w (if sx then .remS else .remU) true,.bin w .and,.bin w .or,.bin w .xor,
+    .bin w .shl,.bin w (if sx then .shrS else .shrU)][tag]?
+  return setup ++ [.binop d op x y] ++ narrow t d n
+
+private def unaryOps (ts : Array Nat) (tag d a : Nat) : Option (List U) := do
+  let n := ts.size
+  let t := ts[d]!
+  let w := width t
+  let x := n+2
+  match tag with
+  | 0 => return coerce (width ts[a]!) w true x a ++ [.binop d (.bin w .sub) n x] ++ narrow t d n
+  | 1 => return [truthOp ts x a,.unop d (.un (.eqz .w32)) x] ++ coerce .w32 w false d d
+  | 2 =>
+    if t == 7 || ts[a]! == 7 then
+      return asWord ts a x .w32 ++ [.const (n+1) 1,.binop x (.bin .w32 .xor) x (n+1),
+        .binop d (.bin .w32 .and) x (n+1)] ++ coerce .w32 w false d d
+    return coerce (width ts[a]!) w false x a ++ [.const (n+1) (bits (word w (-1))),
+      .binop d (.bin w .xor) x (n+1)] ++ narrow t d n
+  | _ => failure
+
+private def swapLanes (n d a : Nat) (w : Width) (mask shift : W) : List U :=
+  [.const (n+1) mask,.const (n+2) shift,.binop (n+3) (.bin w .and) a (n+1),
+   .binop (n+3) (.bin w .shl) (n+3) (n+2),.binop (n+4) (.bin w .shrU) a (n+2),
+   .binop (n+4) (.bin w .and) (n+4) (n+1),.binop d (.bin w .or) (n+3) (n+4)]
+
+private def bitOps (ts : Array Nat) (tag size d a : Nat) : Option (List U) := do
+  guard (size == 32 || size == 64 || (size == 16 && tag == 0))
+  let n := ts.size
+  let w := if size == 64 then Wasm.Word.w64 else .w32
+  let mut ops := asWord ts a d w
+  if tag == 0 then
+    let mask : W := if size == 16 then 255 else if size == 32 then 0xff00ff else 0xff00ff00ff00ff
+    ops := ops ++ swapLanes n d d w mask 8
+    if size == 64 then ops := ops ++ swapLanes n d d w 0xffff0000ffff 16
+    if size != 16 then ops := ops ++ [.const (n+1) (if size == 64 then 32 else 16),
+      .binop d (.bin w .rotl) d (n+1)]
+  else
+    guard (tag ≥ 3)
+    let kind ← #[BitCount.clz,.ctz,.popcnt][tag-3]?
+    ops := ops ++ [.unop d (.un (.count w kind)) d]
+  return ops ++ coerce w (width ts[d]!) false d d ++ narrow ts[d]! d n
+
+abbrev Statics := Std.HashMap Nat Nat
+
+private def memory (ts : Array Nat) (statics : Statics) (tag : Nat) : WireDecode (List U) := do
+  let n := ts.size
+  let d ← idField n
+  let addr := n+2
+  let idx := n+3
+  let k := n+1
+  let mut setup : List U := []
+  let mut signed := sign ts[d]!
+  if tag == 15 || tag == 16 then
+    let some base := statics[(← u32).toNat]? | failure
+    setup := [.const addr (BitVec.ofNat 64 base)]
+    let flag ← WireReader.byte
+    guard (flag ≤ 1)
+    signed := flag == 1
+  else
+    let a ← idField n
+    setup := asWord ts a addr .w32
+  let j := (← u32).toNat
+  let size := (← WireReader.byte).toNat
+  let stride := (← u32).toNat
+  let off := (← u32).toNat
+  guard (j ≤ n && [1,2,4,8].contains size)
+  if j < n then
+    setup := setup ++ asWord ts j idx .w32
+    if stride > 1 then
+      setup := setup ++ [.const k (BitVec.ofNat 64 stride),.binop idx (.bin .w32 .mul) idx k]
+    setup := setup ++ [.binop addr (.bin .w32 .add) addr idx]
+  if off != 0 then
+    setup := setup ++ [.const k (BitVec.ofNat 64 off),.binop addr (.bin .w32 .add) addr k]
+  let w := if size == 8 then Wasm.Word.w64 else .w32
+  if tag == 8 || tag == 16 then
+    return setup ++ asWord ts d idx w ++ [.store size addr n 0 0 idx]
+  return setup ++ [.load d size (signed && size < 4) addr n 0 0] ++
+    coerce w (width ts[d]!) signed d d ++ (if ts[d]! == 7 then narrow 7 d n else [])
+
+private def readCall (ts : Array Nat) : WireDecode (List U) := do
+  let n := ts.size
+  let d := (← u32).toNat
+  guard (d == 0xffffffff || d < n)
+  let callee ← u32
+  let args ← ids n
+  let rt ← readType
+  let mut setup := #[]
+  let mut actuals := []
+  for a in args do
+    let t ← readType
+    let x := n+5+actuals.length
+    for op in asWord ts a x (width t) ++ narrow t x n do setup := setup.push op
+    actuals := x :: actuals
+  let dest := if d == 0xffffffff || rt == 9 then none else some d
+  let call : U := .call dest (toString callee.toNat) actuals.reverse
+  if dest.isNone then return setup.toList ++ [call]
+  return setup.toList ++ [call] ++ coerce (width rt) (width ts[d]!) (sign rt) d d
+
+private def readOp (ts : Array Nat) (statics : Statics) : WireDecode (List U) := do
+  let n := ts.size
+  let val := idField n
+  let tag := (← WireReader.byte).toNat
+  match tag with
+  | 0 => return []
+  | 1 =>
+    let d ← val
+    return [.const d (bits (word (width ts[d]!) (← u64).toNat))]
+  | 2 | 3 | 18 =>
+    let d ← val
+    let a ← val
+    let t := ts[d]!
+    let setup := asWord ts a d (width t)
+    if tag == 3 && t == 7 then return [truthOp ts d a]
+    if tag == 2 && t == 7 && ts[a]! != 7 then
+      return setup ++ [.const (n+1) 1,.binop d (.bin .w32 .and) d (n+1)]
+    if tag == 3 || (tag == 2 && storage t < storage ts[a]!) then return setup ++ narrow t d n
+    return setup
+  | 4 =>
+    let some ops := unaryOps ts (← WireReader.byte).toNat (← val) (← val) | failure
+    return ops
+  | 5 =>
+    let some ops := binary ts (← WireReader.byte).toNat (← val) (← val) (← val) | failure
+    return ops
+  | 6 =>
+    let d ← val
+    let c ← val
+    let x ← val
+    let y ← val
+    let w := width ts[d]!
+    return asWord ts c (n+1) .w32 ++ asWord ts x (n+2) w ++ asWord ts y (n+3) w ++
+      [.select d .select (n+1) (n+2) (n+3)]
+  | 7 | 8 | 15 | 16 => memory ts statics tag
+  | 9 => readCall ts
+  | 11 | 12 | 19 | 20 =>
+    let d ← val
+    let a ← val
+    let b ← val
+    let sx := tag < 19 && (sign ts[d]! || sign ts[a]! || sign ts[b]!)
+    let cmp := if tag == 11 || tag == 19 then (if sx then Cmp.ltS else .ltU)
+               else (if sx then Cmp.gtS else .gtU)
+    let w := if tag ≥ 19 then Wasm.Word.w64 else width ts[d]!
+    let x := n+2
+    let y := n+3
+    return asWord ts a x w ++ asWord ts b y w ++ [.binop (n+1) (.cmp w cmp) x y,
+      .select d .select (n+1) x y] ++ coerce w (width ts[d]!) sx d d ++
+      (if tag ≥ 19 then narrow ts[d]! d n else [])
+  | 13 =>
+    let d ← val
+    let a ← val
+    guard (d%2 == 0 && a%2 == 0 && d+1 < n && a+1 < n)
+    return [.copy d a,.copy (d+1) (a+1)]
+  | 14 =>
+    let d ← val
+    let some base := statics[(← u32).toNat]? | failure
+    return [.const d (BitVec.ofNat 64 base)] ++ coerce .w32 (width ts[d]!) false d d
+  | 17 =>
+    let some ops := bitOps ts (← WireReader.byte).toNat (← WireReader.byte).toNat (← val) (← val) | failure
+    return ops
+  | _ => failure
+
+-- Edge conversions are simultaneous. Keep the true and false arms'
+-- temporaries separate even when they have the same destination.
+private def convertEdge (ts : Array Nat) (base : Nat) (e : Edge) : List U × Edge := Id.run do
+  let mut ops := []
+  let mut moves := []
+  for (d,a) in e.moves do
+    if width ts[d]! == width ts[a]! then moves := (d,a) :: moves
+    else
+      let temp := base+d
+      ops := asWord ts a temp (width ts[d]!) ++ ops
+      moves := (d,temp) :: moves
+  return (ops,{e with moves := moves.reverse})
+
+private def finish (ts : Array Nat) (rt : Nat) (e : Exit) : Option (List U × Exit) := do
+  let n := ts.size
+  match e with
+  | .ret (some x) =>
+    guard (rt != 9)
+    return (asWord ts x (n+2) (width rt) ++ narrow rt (n+2) n,.ret (some (n+2)))
+  | .ret none => guard (rt == 9); return ([],e)
+  | .br edge =>
+    let (ops,j) := convertEdge ts (n+5) edge
+    return (ops,.br j)
+  | .condBr x a b =>
+    let (left,y) := convertEdge ts (n+5) a
+    let (right,z) := convertEdge ts (2*n+5) b
+    return (truthOp ts (n+2) x :: left ++ right,.condBr (n+2) y z)
+  | .unreachable => return ([],e)
+
+private def dependencies : U → Option Nat × List Nat
+  | .record d _ => (none,[d])
+  | .const d _ | .reloc d .. => (some d,[])
+  | .copy d a | .unop d _ a | .cast d _ a => (some d,[a])
+  | .binop d _ a b => (some d,[a,b])
+  | .select d _ a b c => (some d,[a,b,c])
+  | .load d _ _ a b .. => (some d,[a,b])
+  | .store _ a b _ _ c => (none,[a,b,c])
+  | .call d _ xs => (d,xs)
+
+private def edges : Exit → List Edge
+  | .br e => [e]
+  | .condBr _ t f => [t,f]
+  | _ => []
+
+private def mapEdges (f : Edge → Option Edge) : Exit → Option Exit
+  | .br e => do pure (.br (← f e))
+  | .condBr c t n => do pure (.condBr c (← f t) (← f n))
+  | other => some other
+
+/-- Inlined returns can leave an empty unreachable join. Project the CFG
+    from the entry, following *both* successors independent of the machine
+    code. An `.unreachable` terminator on a live path still fails. -/
+private def reachable (ir : Proc) (pcs : Array Nat) : Option (Proc × Array Nat) := do
+  -- Validate the original substitution before any block renumbering.
+  for b in ir.blocks do
+    for e in edges b.exit do
+      let target ← ir.blocks[e.target]?
+      guard (e.moves.map Prod.fst == target.params)
+  let mut seen : Std.HashSet Nat := {}
+  let mut todo := #[0]
+  -- Each visited block adds at most two successors.
+  for _ in [:2 * ir.blocks.size + 1] do
+    let some i := todo.back? | break
+    todo := todo.pop
+    if seen.contains i then continue
+    seen := seen.insert i
+    let b ← ir.blocks[i]?
+    for e in edges b.exit do todo := todo.push e.target
+  guard todo.isEmpty
+  let order := (Array.range ir.blocks.size).filter seen.contains
+  let mut ren : Std.HashMap Nat Nat := {}
+  let mut starts := #[]
+  for i in order do
+    ren := ren.insert i starts.size
+    starts := starts.push (← pcs[i]?)
+  let edge := fun (e : Edge) => do pure {e with target := ← ren[e.target]?}
+  let mut blocks := #[]
+  for i in order do
+    let b ← ir.blocks[i]?
+    let tail ← mapEdges edge b.exit
+    blocks := blocks.push {b with exit := tail}
+  return ({ir with blocks},starts)
+
+/-- Infer imports independently of the allocator. Each (block,value) is
+    propagated once. A missing hint supplies no fact: a demanded operand
+    then makes the symbolic summary or an incoming edge fail. -/
+private def imports (ir : Proc) : Option (Array (Std.HashSet Nat)) := do
+  let n := ir.blocks.size
+  let mut defs : Array (Std.HashSet Nat) := #[]
+  let mut pred : Array (List (Nat × Edge)) := Array.replicate n []
+  let mut seen : Array (Std.HashSet Nat) := Array.replicate n {}
+  let mut todo := #[]
+  for bi in [:n] do
+    let some b := ir.blocks[bi]? | continue
+    -- Wasm pushes the entire parallel copy, including parameters that
+    -- are unused after the jump. Check every input to that copy.
+    for id in b.params do todo := todo.push (bi,id)
+    let mut localDefs : Std.HashSet Nat := {}
+    for op in b.ops do
+      let (d,uses) := dependencies op
+      for u in uses do
+        if !localDefs.contains u then todo := todo.push (bi,u)
+      if let some id := d then localDefs := localDefs.insert id
+    defs := defs.push localDefs
+    match b.exit with
+    | .ret (some x) => todo := todo.push (bi,x)
+    | .condBr x .. => todo := todo.push (bi,x)
+    | _ => pure ()
+    for e in edges b.exit do pred := pred.modify e.target ((bi,e) :: ·)
+  -- Bound total work even for adversarial graphs. Exhaustion rejects the
+  -- witness instead of accepting a partially propagated set of imports.
+  for _ in [:4194304] do
+    let some (bi,u) := todo.back? | break
+    todo := todo.pop
+    if bi == 0 || seen[bi]!.contains u || defs[bi]!.contains u then continue
+    seen := seen.modify bi (·.insert u)
+    for (fromBlock,e) in pred[bi]! do
+      let arg := e.moves.lookup u
+      todo := todo.push (fromBlock,arg.getD u)
+  guard todo.isEmpty
+  return seen
+
+structure Witness where
+  name : String
+  index : Nat
+  ir : Proc
+  cert : Cert
+
+private def offsets (f : Func) : Std.HashMap Nat Nat := Id.run do
+  let mut pos := 0
+  let mut pcs : Std.HashMap Nat Nat := {}
+  let fp := f.fp
+  for i in f.code do
+    pcs := pcs.insert pos pcs.size
+    pos := pos + (encodeInsn fp i).length
+  return pcs.insert pos pcs.size
+
+private def readPC (pcs : Std.HashMap Nat Nat) : WireDecode Nat := do
+  let some pc := pcs[(← u32).toNat]? | failure
+  return pc
+
+private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract) : WireDecode Witness := do
+  guard (f.fuel?.isNone && contract.frame == 0)
+  let mut statics : Statics := {}
+  for _ in [:(← count)] do
+    let gid := (← u32).toNat
+    let addr := (← u32).toNat
+    guard (!statics.contains gid && contract.grants.any (fun g => match g.region with
+      | .static base _ => base == addr
+      | _ => false))
+    statics := statics.insert gid addr
+  let rt ← readType
+  guard (f.sig.result == if rt == 9 then none else some (width rt).ty)
+  let n ← count
+  guard (n % 2 == 0)
+  let mut ts := #[]
+  let mut homes : Array (Option H) := #[]
+  let fp := f.fp
+  for _ in [:n] do
+    ts := ts.push (← readType)
+    let k := (← u32).toNat
+    guard (k == 0xffffffff || k < fp)
+    homes := homes.push (if k == 0xffffffff then none else some (.reg k))
+  let args ← ids n
+  guard (args.Nodup && args.map (fun a => (width ts[a]!).ty) == f.sig.args)
+  let nb ← count 8192
+  guard (nb > 0)
+  let table := offsets f
+  let mut pcs := #[]
+  let mut blocks := #[]
+  let mut extra : Array (Nat × Block Op) := #[]
+  for bi in [:nb] do
+    let pc ← readPC table
+    guard (bi != 0 || pc == 0)
+    pcs := pcs.push pc
+    let ps ← ids n
+    guard (ps.length == (Std.HashSet.ofList ps).size)
+    let mut ops : List U := [.const n 0]
+    if bi == 0 then
+      for a in args do ops := (narrow ts[a]! a n).reverse ++ ops
+    let mut start := pc
+    let mut first := true
+    let mut prev := pc
+    let mut sizes : Std.HashMap Nat Nat := {}
+    let mut budget := 0
+    for _ in [:(← count 8192)] do
+      let atPC ← readPC table
+      guard (prev ≤ atPC)
+      prev := atPC
+      let seq ← readOp ts statics
+      for op in seq do
+        let (d,uses) := dependencies op
+        let size := uses.foldl (fun k id => k + sizes.getD id 1) 1
+        budget := budget + size
+        guard (budget ≤ 4194304)
+        if let some id := d then
+          let leaf := op matches .load .. | .call ..
+          sizes := sizes.insert id (if leaf then 1 else size)
+        ops := op :: ops
+      if let [.copy d _, .copy _ _] := seq then ops := .record d atPC :: ops
+      if let some op := seq.getLast? then
+        if let some d := (dependencies op).1 then
+          guard (d < n)
+          ops := .record d atPC :: ops
+          -- Bound tree equality work on shared DAGs by cutting only after
+          -- a checked assignment. Every live import is re-established.
+          if budget > 32768 && start < atPC then
+            let next := nb + extra.size + (if first then 0 else 1)
+            let piece := Block.mk (if first then ps else []) ops.reverse (.br ⟨next,[]⟩)
+            if first then blocks := blocks.push piece else extra := extra.push (start,piece)
+            first := false
+            start := atPC
+            ops := [.const n 0]
+            sizes := {}
+            budget := 0
+    let some (endOps,tail) := finish ts rt (← exitField n nb) | failure
+    let piece := Block.mk (if first then ps else []) (ops.reverse ++ endOps) tail
+    if first then blocks := blocks.push piece else extra := extra.push (start,piece)
+  guard (blocks.size + extra.size ≤ 8192)
+  for (pc,b) in extra do
+    pcs := pcs.push pc
+    blocks := blocks.push b
+  let some (ir,starts) := reachable ⟨args,blocks⟩ pcs | failure
+  let some live := imports ir | failure
+  let mut cuts := #[]
+  for bi in [:ir.blocks.size] do
+    let mut hs := []
+    if bi == 0 then hs := abi args
+    else
+      for id in live[bi]!.toList do
+        let some loc := homes[id]?.join | failure
+        hs := (id,loc) :: hs
+    cuts := cuts.push (Core.CfgTv.Cut.mk starts[bi]! hs)
+  return ⟨nm,index,ir,⟨0,f.code.length,cuts,homes⟩⟩
+
+private def readModule (p : WasmPolicy) (m : WasmModule) : WireDecode (List Witness) := do
+  guard ((← u32) == 0x31543357 && (← count) == m.funcs.length && p.funcs.length == m.funcs.length)
+  let mut checked := []
+  for f in m.funcs, contract in p.funcs, k in [:m.funcs.length] do
+    let nm ← name
+    guard (m.exports.all fun row => row.2 != k || row.1 == nm)
+    let reason ← WireReader.byte
+    guard (reason ≤ 9)
+    if reason == 0 then checked := (← readProc nm k f contract) :: checked
+  guard ((← get).remaining == 0)
+  return checked.reverse
+
+def decode (tv : ByteArray) (p : WasmPolicy) (m : WasmModule) : Option (List Witness) :=
+  ((readModule p m).run ⟨tv,0⟩).map Prod.fst
+
+def valid (m : WasmModule) (w : Witness) : Bool :=
+  match m.funcs[w.index]? with
+  | some f => checkWasmCfgTv m f w.ir w.cert
+  | none => false
+
+@[export mw_lean_check_wasm_cfg_tv]
+def status (tv policy cert wasm : ByteArray) : UInt32 :=
+  match decodeWasmPolicy policy with
+  | none => 2
+  | some p =>
+    match decodeWasmCert p cert with
+    | none => 2
+    | some m =>
+      match decode tv p m with
+      | none => 2
+      | some ws => if checkWasmObject p m wasm && ws.all (valid m) then 0 else 1
+
+theorem status_sound {tv policy cert wasm} (ok : status tv policy cert wasm = 0) :
+    checkWasmObjectWithPolicy policy cert wasm = 0 ∧
+    ∃ p m ws, decodeWasmPolicy policy = some p ∧ decodeWasmCert p cert = some m ∧
+      decode tv p m = some ws ∧ checkWasmObject p m wasm = true ∧
+      ∀ w ∈ ws, ∃ f, m.funcs[w.index]? = some f ∧ checkWasmCfgTv m f w.ir w.cert = true := by
+  unfold status at ok
+  split at ok
+  · contradiction
+  rename_i p hp
+  split at ok
+  · contradiction
+  rename_i m hm
+  split at ok
+  · contradiction
+  rename_i ws hw
+  split at ok
+  · rename_i yes
+    obtain ⟨obj,all⟩ := Bool.and_eq_true_iff.mp yes
+    refine ⟨by simp [checkWasmObjectWithPolicy,checkWasmObjectStatus,hp,hm,obj],p,m,ws,hp,hm,hw,obj,?_⟩
+    intro w mem
+    have chk := List.all_eq_true.mp all w mem
+    unfold valid at chk
+    split at chk
+    · exact ⟨_,by assumption,chk⟩
+    · contradiction
+  · contradiction
+
+@[export mw_lean_explain_wasm_cfg_tv]
+def explain (tv policy cert wasm : ByteArray) : String := Id.run do
+  if checkWasmObjectStatus policy cert wasm != 0 then return explainWasmObject policy cert wasm
+  let some p := decodeWasmPolicy policy | return "wasm32 CFG-TV malformed policy"
+  let some m := decodeWasmCert p cert | return "wasm32 CFG-TV malformed certificate"
+  let some ws := decode tv p m | return "wasm32 CFG-TV malformed W3T1 or function mismatch"
+  for w in ws do
+    if valid m w then continue
+    let some f := m.funcs[w.index]? | return "wasm32 CFG-TV missing function"
+    let mach := model m (context f)
+    for bi in [:w.ir.blocks.size] do
+      if !checkBlock mach w.ir f.code.toArray w.cert bi then
+        let pc := (w.cert.cuts[bi]?.map (·.pc)).getD 0
+        return s!"wasm32 CFG-TV '{w.name}' block {bi}, PC {pc}: value, effect or edge mismatch"
+    return s!"wasm32 CFG-TV '{w.name}': invalid entry or block table"
+  return "wasm32 CFG-TV rejected"
+
+end Cfg
+open Core.CfgTv Cfg
+
+/-- The very same module is recovered by parsing the object and by
+decoding the certificate. Every comparison is for its indexed body. -/
+theorem wasm_checkObject_cfg_tv_sound {tv policy cert wasm}
+    (ok : Cfg.status tv policy cert wasm = 0) :
+    checkWasmObjectWithPolicy policy cert wasm = 0 ∧
+    ∃ p m ws, decodeWasmPolicy policy = some p ∧ decodeWasmCert p cert = some m ∧
+      parse p wasm = some m ∧ Cfg.decode tv p m = some ws ∧
+      ∀ w ∈ ws, ∃ f, m.funcs[w.index]? = some f ∧
+        ∀ n v (s : WasmMachine), s.todo = f.code → s.labels = [] →
+          (∀ arg ∈ abi w.ir.params, value s arg.2 = v arg.1) →
+          Simulates (model m (context f)) w.ir f.code.toArray w.cert n 0 v s := by
+  obtain ⟨safe,p,m,ws,hp,hm,hw,obj,all⟩ := Cfg.status_sound ok
+  simp only [checkWasmObject,Bool.and_eq_true,decide_eq_true_eq] at obj
+  refine ⟨safe,p,m,ws,hp,hm,obj.1.1.2,hw,?_⟩
+  intro w mem
+  obtain ⟨f,hf,checked⟩ := all w mem
+  exact ⟨f,hf,wasm_entry_simulation checked⟩
+
+end MallowCert.Wasm

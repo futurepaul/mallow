@@ -451,7 +451,7 @@ test "CLI says which procs Lean compared with their source and can require it" {
         std.sys.write_text(mix, "target x86_64, arm64, wasm32;\nexport proc add(a: u64, b: u64) -> u64 { return a + b; }\nexport proc half(x: f32) -> f32 { return x * 0.5; }\n")?
         let plain = "$dir/plain.mlw"
         std.sys.write_text(plain, """
-            target x86_64, arm64;
+            target x86_64, arm64, wasm32;
             proc step(x: u64, y: u64) -> u64 { return x + y; }
             export proc sum(s: slice<u64>) -> u64 {
                 lease acc: u64 = 0;
@@ -460,12 +460,13 @@ test "CLI says which procs Lean compared with their source and can require it" {
             }
             """)?
         let empty = "$dir/only_const.mlw"
-        std.sys.write_text(empty, "target x86_64, arm64; const LIMIT: u32 = 16; inline proc bump(x: u32) -> u32 { return x + LIMIT; }")?
+        std.sys.write_text(empty, "target x86_64, arm64, wasm32; const LIMIT: u32 = 16; inline proc bump(x: u32) -> u32 { return x + LIMIT; }")?
 
         for (target, format, class, reason) in [
             ("arm64", "macho", "floating point", "floating point")
             ("arm64", "elf", "floating point", "floating point")
             ("x86_64", "elf", "floating point", "floating point")
+            ("wasm32", "wasm", "floating point", "floating point")
         ] {
             let summary = "tv: compared 1/2 procs (skipped: 1 — $class: 1)\n"
             let skipped = "  tv skipped: proc 'half', line 3: $reason\n"
@@ -491,9 +492,10 @@ test "CLI says which procs Lean compared with their source and can require it" {
             }
             let built = isolated_build(bin, ["--emit", format.clone(), "-o", dest.clone(), "--tv-report", "--require-tv", "add", "--target", target.clone(), mix.clone()], 0)?
             assert built.stderr.contains("$summary$skipped") && std.sys.Fs.exists(dest)?
+            let _ = run_cli(bin, ["verify", dest.clone(), "--against", mix.clone()], 0)?
         }
 
-        for target in ["arm64", "x86_64"] {
+        for target in ["arm64", "x86_64", "wasm32"] {
             let full = run_cli(bin, ["check", "--require-tv-all", "--assumptions", "--target", target.clone(), plain.clone()], 0)?
             assert full.stdout.contains("tv: compared 2/2 procs\n") && !full.stdout.contains("uncompared-tv") && full.stdout.contains("assumptions: none")
             let unrun = run_cli(bin, ["check", "--assumptions", "--target", target.clone(), plain.clone()], 0)?
@@ -502,8 +504,8 @@ test "CLI says which procs Lean compared with their source and can require it" {
             assert skipped_mod.stdout.contains("CERTIFY SKIPPED (no safe $target procs)")
             assert run_cli(bin, ["check", "--require-tv-all", "--target", target.clone(), empty.clone()], 1)?.stderr.contains("holds no safe procedure")
         }
-        // Wasm has no comparison yet, so nothing there can meet a requirement.
-        assert run_cli(bin, ["check", "--require-tv", "add", "--target", "wasm32", mix.clone()], 1)?.stderr.contains("no comparison for wasm32 yet")
+        let gpu = "../tests/corpus/gpu_swiglu_f32x4.mlw"
+        assert run_cli(bin, ["check", "--require-tv-all", "--target", "ptx", gpu], 1)?.stderr.contains("no comparison for ptx yet")
     }
 }
 

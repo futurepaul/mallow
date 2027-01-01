@@ -7,6 +7,7 @@ import MallowCert.Object
 import MallowCert.Arm64Ffi
 import MallowCert.Arm64.CfgTvFfi
 import MallowCert.WasmFfi
+import MallowCert.Wasm.CfgTvFfi
 import MallowCert.PtxFfi
 import MallowCert.TvFfi
 -- X86.CfgTvAudit is built separately to keep the elaborator out of libmwlean.

@@ -10,9 +10,9 @@ if [[ $version != "Lean (version ${toolchain##*:v},"* ]]; then
 fi
 
 # Lake's static.export facet uses the pinned llvm-ar and the library's
-# native objects only. The generator and all fourteen audits belong to separate targets.
+# native objects only. The generator and all fifteen audits belong to separate targets.
 export LEAN_NUM_THREADS=2
-lake build MallowCert MallowCert.Arm64.CfgTvFfi MallowCert.X86.CfgTvFfi X86CfgTvAudit Audit Arm64Audit WasmAudit PtxAudit LangAudit TvAudit ProtocolAudit CoreAudit SpirvAudit MetalAudit WgslAudit SeccompAudit GuardAudit mw-gen-blood
+lake build MallowCert MallowCert.Arm64.CfgTvFfi MallowCert.X86.CfgTvFfi X86CfgTvAudit MallowCert.Wasm.CfgTvFfi WasmCfgTvAudit Audit Arm64Audit WasmAudit PtxAudit LangAudit TvAudit ProtocolAudit CoreAudit SpirvAudit MetalAudit WgslAudit SeccompAudit GuardAudit mw-gen-blood
 lake env lean --run MallowCert/LangAudit.lean
 lake exe mw-gen-blood --check
 echo "mw-gen-blood --check passed"

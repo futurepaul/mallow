@@ -146,7 +146,7 @@ priv fn usage_text() -> str {
         x86_64 export computes, which Lean has checked. Exports that it cannot represent are listed
         with the line and the construct. --only takes one procedure, exported or not.
 
-        On x86_64 and arm64, Lean also compares procedures with their source by value, where it
+        On x86_64, arm64 and wasm32, Lean compares procedures with their source by value where it
         can. check --certify-inproc and build print how many: `tv: compared 74/78 procs`. The
         others are still memory safe, but nothing proves that they compute what the source says.
         --tv-report lists every procedure, with the reason Lean skipped it.
@@ -188,7 +188,7 @@ priv fn print_assumptions(trust: Vec<str>, uncompared: Vec<str>, launch: Vec<str
 priv fn uncompared_line(path: str, target: mallow.syntax.TargetArch, tv: mallow.verify.TvCoverageReport, certified: bool) -> str {
     let count = "${tv.skipped.len()}/${tv.total()} procs in $path"
     if !certified {
-        if target is .X86_64 | .Arm64 { return "$count: Lean did not run; pass --certify-inproc to compare the object with the source" }
+        if target is .X86_64 | .Arm64 | .Wasm32 { return "$count: Lean did not run; pass --certify-inproc to compare the object with the source" }
         return "$count: Lean did not run, and has no comparison for ${target.name()} yet"
     }
     "$count (${tv.reasons()}): Lean proved memory safety, not that they compute what the source says"
@@ -225,8 +225,7 @@ priv fn TvFlags.requires(f: TvFlags) -> bool { f.all || !f.required.is_empty() }
 /// procedure that it did not compare. Call this before anything is written.
 priv fn TvFlags.settle(f: TvFlags, path: str, target: mallow.syntax.TargetArch, tv: mallow.verify.TvCoverageReport, listing: bool) -> bool
     needs { std.sys.Stdio } {
-    // Lean has a comparison only for the two CPU targets.
-    if tv.total() > 0 && (f.report || target is .X86_64 | .Arm64) {
+    if tv.total() > 0 && (f.report || target is .X86_64 | .Arm64 | .Wasm32) {
         let lines: Vec<str> = [tv.summary()]
         if f.report { lines.append_move(tv.details()) }
         // `build` may be writing assembly to stdout.
@@ -675,9 +674,9 @@ priv fn verify_target_artifact(modules: Vec<mallow.ir.IrModule>, macho: bool) ->
                 .Ok(data) => data
                 .Err(message) => return .Err(message)
             }
-            let status = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+            let status = mallow.verify.check_wasm_cfg_tv_inproc(a.cfg.wire(), a.policy, a.cert, a.wasm)
             if !(status is .Ok) { return .Err(mallow.verify.mach_check_error(status)) }
-            .Ok((.Binary(move a.wasm), none))
+            .Ok((.Binary(move a.wasm), move a.cfg.coverage))
         }
         .Ptx => {
             let a = match mallow.emit.emit_ptx_artifact(ir) {

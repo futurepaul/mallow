@@ -1,0 +1,189 @@
+namespace mallow.emit
+
+/// W3T1 has one row for each linked Wasm function, including every skip.
+/// Source IDs, operators and substitutions use the same tags as A6T1.
+/// The only instruction locations are byte offsets within the function's
+/// expression. Lean resolves them against the independently decoded body.
+pub struct WasmCfgReport {
+    pub checked_procs: u32 = 0
+    pub skipped_procs: u32 = 0
+    pub skipped: Vec<(str, str)> = []
+    pub coverage: mallow.verify.TvCoverageReport = mallow.verify.TvCoverageReport {}
+    records: Vec<u8> = []
+}
+
+pub fn WasmCfgReport.wire(r: WasmCfgReport) -> Vec<u8> {
+    let out: Vec<u8> = [87, 51, 84, 49]
+    out.push_u32_le(r.checked_procs + r.skipped_procs)
+    for b in r.records { out.push(b) }
+    out
+}
+
+priv fn wasm_cfg_type(ty: mallow.ir.IrType) -> u8 {
+    if ty is .Prim(.Void) { return 9 }
+    if mallow.ir.scalar_prim(ty).is_none() { return 5 } // linear-memory address
+    cfg_type(ty)
+}
+
+priv fn wasm_cfg_reason(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>) -> u8 {
+    if pr.kind is .Unsafe || pr.has_unsafe_block { return 1 }
+    if pr.fuel_reg().is_some() { return 2 }
+    if pr.is_export && !pr.requires_preds.is_empty() { return 3 }
+    if !pr.slots.is_empty() || !pr.views.is_empty() { return 4 }
+    if pr.vals.any({ v => v.ty is .Prim(.V128 | .V256 | .V512 | .F32x4 | .U32x4) }) { return 6 }
+    if pr.ret_ty.is_float() || pr.vals.any({ v => v.ty.is_float() }) { return 5 }
+    for oi in 0..pr.ops.len() {
+        match pr.ops[oi] {
+            .CheckAssert { is_static, .. } => if !is_static && !elided.contains(oi) { return 3 }
+            .Call { callee, .. } => {
+                if is_inline_math(idx, callee) && !(callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64") { return 7 }
+            }
+            .LoadPoolField { byte_index, .. } | .StorePoolField { byte_index, .. } => if byte_index.is_some() { return 8 }
+            .Const { .. } | .UnOp { .. } | .BinOp { .. } | .ScalarBitOp { .. } | .Select { .. }
+            | .Cast { .. } | .Copy { .. } | .PoolTagCast { .. } | .Return { .. }
+            | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. }
+            | .LoadLayoutField { .. } | .StoreLayoutField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
+            | .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
+            | .LoadGlobalField { .. } | .StoreGlobalField { .. } => {}
+            _ => return 9
+        }
+    }
+    0
+}
+
+priv fn wasm_cfg_op(mut out: Vec<u8>, ctx: WasmProcCtx, op: mallow.ir.IrOp) fails { ElfEmitError } {
+    match op {
+        .CheckAssert { .. } => out.push(0)
+        .PoolTagCast { dst, src, .. } => {
+            out.push(18)
+            out.push_u32_le(dst.idx * 2)
+            out.push_u32_le(src.idx * 2)
+        }
+        .Call { dst, callee, args } => {
+            // Handle delegation uses the immutable source ABI pair, even
+            // when a Copy of that handle crossed an intervening CFG cut.
+            // roots is an SSA-to-SSA map built only from MwIr Copy nodes.
+            let actuals = args.map { a => mallow.ir.ValId { idx: ctx.roots.get_cloned(a.idx) ?? a.idx } }
+            let words = cfg_values(ctx.pr, actuals)
+            if is_inline_math(ctx.index, callee) {
+                let .Some(d) = dst else { fail ElfEmitError { message: "wasm32 CFG-TV missing intrinsic result" } }
+                require_encoding(words.len() == 2, "wasm32 CFG-TV invalid intrinsic '$callee'")?
+                out.push(match callee { "min" => 11, "max" => 12, "min_u64" => 19, _ => 20 })
+                out.push_u32_le(d.idx * 2)
+                for w in words { out.push_u32_le(w) }
+            } else {
+                let .Some(id) = ctx.proc_indices.get_cloned(callee) else { fail ElfEmitError { message: "wasm32 CFG-TV unknown callee '$callee'" } }
+                let .Some(pi) = ctx.index.proc_by_name.get_cloned(callee) else { fail ElfEmitError { message: "wasm32 CFG-TV missing signature for '$callee'" } }
+                let sig = ctx.index.procs[pi]
+                out.push(9)
+                out.push_u32_le(if dst is .Some(v) { v.idx * 2 } else { std.u32.MAX })
+                out.push_u32_le(id)
+                cfg_ids(mut out, words)
+                out.push(wasm_cfg_type(sig.ret_ty))
+                for p in sig.params {
+                    out.push(wasm_cfg_type(p.ty))
+                    if p.ty.is_fat_handle() { out.push(5) }
+                }
+            }
+        }
+        .GlobalAddr { dst, gid, .. } => {
+            out.push(14)
+            out.push_u32_le(dst.idx * 2)
+            out.push_u32_le(gid)
+        }
+        .LoadGlobal { dst, gid, index, elem_size, signed, .. } => {
+            let bytes = std.num.max(elem_size, 1u32)
+            x86_cfg_global(mut out, false, dst.idx, gid, signed, index.idx, bytes, bytes, 0)
+        }
+        .StoreGlobal { val, gid, index, elem_size, .. } => {
+            let bytes = std.num.max(elem_size, 1u32)
+            x86_cfg_global(mut out, true, val.idx, gid, false, index.idx, bytes, bytes, 0)
+        }
+        .LoadGlobalField { dst, gid, index, stride, field_offset, field_size, signed, .. } => {
+            x86_cfg_global(mut out, false, dst.idx, gid, signed, index.idx,
+                if field_size == 0 { 4 } else { field_size }, stride, field_offset)
+        }
+        .StoreGlobalField { val, gid, index, stride, field_offset, field_size, .. } => {
+            x86_cfg_global(mut out, true, val.idx, gid, false, index.idx,
+                if field_size == 0 { 4 } else { field_size }, stride, field_offset)
+        }
+        _ => cfg_op(mut out, ctx.index, ctx.pr, op, .None, 0)?
+    }
+}
+
+priv fn wasm_cfg_proc(mut report: WasmCfgReport, ctx: WasmProcCtx, mi: u64, elided: Set<u64>) fails { ElfEmitError } {
+    let pr = ctx.pr
+    let name = if mi == 0 || pr.is_export { pr.name.clone() } else { "m$mi.${pr.name}" }
+    let reason = wasm_cfg_reason(ctx.index, pr, elided)
+    cfg_name(mut report.records, name)
+    report.records.push(reason)
+    if reason != 0 {
+        let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
+            "floating point", "vector instructions", "instruction intrinsic", "indexed pool field", "extended IR"]
+        let why = reasons[reason.to_u64()]
+        report.skipped_procs += 1
+        report.skipped.push((name.clone(), why.clone()))
+        report.coverage.skip(name, pr.span.line, why)
+        return
+    }
+    report.checked_procs += 1
+    report.coverage.compared(name)
+    let out: Vec<u8> = []
+    // Module-local global IDs stay distinct from the linker's placement.
+    let ids: Set<u32> = Set.new()
+    for op in pr.ops {
+        match op {
+            .GlobalAddr { gid, .. } | .LoadGlobal { gid, .. } | .StoreGlobal { gid, .. }
+            | .LoadGlobalField { gid, .. } | .StoreGlobalField { gid, .. } => { let _ = ids.insert(gid) }
+            _ => {}
+        }
+    }
+    out.push_u32_le(ids.len().to_u32())
+    for g in ctx.index.globals {
+        if !ids.contains(g.id) { continue }
+        let .Some(addr) = ctx.global_addrs.get_cloned(g.id) else { fail ElfEmitError { message: "wasm32 CFG-TV missing global placement" } }
+        out.push_u32_le(g.id)
+        out.push_u32_le(addr)
+    }
+    out.push(wasm_cfg_type(pr.ret_ty))
+    out.push_u32_le(pr.vals.len().to_u32() * 2)
+    for i in 0..pr.vals.len() {
+        out.push(wasm_cfg_type(pr.vals[i].ty))
+        out.push_u32_le(ctx.locals[i].idx)
+        out.push(5) // Wasm32 length word
+        out.push_u32_le(ctx.locals[i].aux_idx ?? std.u32.MAX)
+    }
+    cfg_ids(mut out, cfg_values(pr, pr.abi_params.map { p => p.val }))
+    out.push_u32_le(pr.blocks.len().to_u32())
+    let exits: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
+    for i in 0..pr.edges.len() { exits[pr.edges[i].from.idx.to_u64()].push(i) }
+    for bi in 0..pr.blocks.len() {
+        let b = pr.blocks[bi]
+        out.push_u32_le(if bi == 0 { 0u32 } else { ctx.block_offsets[bi] })
+        cfg_ids(mut out, cfg_values(pr, b.params))
+        out.push_u32_le(b.op_len)
+        let returned: Option<Option<mallow.ir.ValId>> = .None
+        for oi in b.op_start.to_u64()..(b.op_start + b.op_len).to_u64() {
+            out.push_u32_le(ctx.op_ends[oi])
+            let op = pr.ops[oi]
+            wasm_cfg_op(mut out, ctx, op)?
+            if op is .Return { value } { returned = .Some(value) }
+        }
+        if returned is .Some(ret) {
+            if ret is .Some(v) { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
+        } else if exits[bi].len() == 1 {
+            out.push(2)
+            cfg_edge(mut out, pr, pr.edges[exits[bi][0]])?
+        } else if exits[bi].len() == 2 {
+            let x = exits[bi][0]
+            let y = exits[bi][1]
+            let (t, f) = if pr.edges[x].kind is .CondTrue(_) { (x, y) } else { (y, x) }
+            let .CondTrue(c) = pr.edges[t].kind else { fail ElfEmitError { message: "wasm32 CFG-TV missing condition" } }
+            out.push(3)
+            out.push_u32_le(c.idx * 2)
+            cfg_edge(mut out, pr, pr.edges[t])?
+            cfg_edge(mut out, pr, pr.edges[f])?
+        } else { out.push(4) }
+    }
+    report.records.append_move(move out)
+}

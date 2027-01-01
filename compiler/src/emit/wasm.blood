@@ -43,13 +43,16 @@ priv struct WasmProcCtx {
     ret_ty: Option<mallow.isa.WasmValType>
     error: str = ""
     body: Vec<u8>
+    block_offsets: Vec<u32>
+    op_ends: Vec<u32>
 }
 
-/// The three independent inputs to mw_lean_check_wasm_object(policy, cert, wasm).
+/// The object checker inputs and the source comparison for the same linked bodies.
 pub struct WasmArtifact {
     pub policy: Vec<u8>
     pub cert: Vec<u8>
     pub wasm: Vec<u8>
+    pub cfg: WasmCfgReport
 }
 
 priv fn write_wasm_signature(mut out: Vec<u8>, pr: mallow.ir.IrProc) {
@@ -366,13 +369,14 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
         }
         global_addrs.push(move addrs)
     }
+    let cfg = WasmCfgReport {}
     let code_sec: Vec<u8> = []
     write_uleb128(mut code_sec, link.funcs.len().to_u32())
     for f in link.funcs {
         let pr = f.pr
         let mi = f.module
         let elided = elisions[mi].get_cloned(pr.name) ?? Set.new()
-        let body = match emit_wasm_proc_body(modules[mi].index, pr, link.calls[mi], global_addrs[mi], stack_limit, elided) {
+        let body = match emit_wasm_proc_body(modules[mi].index, pr, link.calls[mi], global_addrs[mi], stack_limit, elided, mi, mut cfg) {
             .Ok(bytes) => bytes
             .Err(reason) => return .Err("wasm32 emit (${pr.name}): $reason")
         }
@@ -400,7 +404,7 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
         write_wasm_section(mut out, 11, data_sec)
     }
 
-    .Ok(WasmArtifact { policy, cert, wasm: out })
+    .Ok(WasmArtifact { policy, cert, wasm: out, cfg })
 }
 
 priv fn emit_wasm_proc_body(
@@ -409,7 +413,9 @@ priv fn emit_wasm_proc_body(
     proc_indices: Map<str, u32>,
     global_addrs: Map<u32, u32>,
     stack_limit: u32,
-    elided: Set<u64>
+    elided: Set<u64>,
+    module_id: u64,
+    mut cfg: WasmCfgReport
 ) -> Result<Vec<u8>, str> {
     let n_vals = pr.vals.len()
     let locals: Vec<WasmLocalSlot> = Vec.filled(n_vals, WasmLocalSlot { idx: 0, ty: .I32, aux_idx: .None })
@@ -520,6 +526,8 @@ priv fn emit_wasm_proc_body(
         slot_offsets
         ret_ty: mallow.isa.wasm_scalar_type(pr.ret_ty)
         body: []
+        block_offsets: Vec.filled(pr.blocks.len(), 0u32)
+        op_ends: Vec.filled(pr.ops.len(), 0u32)
     }
 
     if pr.fuel_reg() is .Some(param) {
@@ -639,6 +647,7 @@ priv fn emit_wasm_proc_body(
     ctx.body.push(0x0Bu8) // end func
 
     if !ctx.error.is_empty() { return .Err(ctx.error) }
+    wasm_cfg_proc(mut cfg, ctx, module_id, elided) catch { e => return .Err(e.message) }
     // Assemble function body: local decls + instructions
     let full: Vec<u8> = []
     write_uleb128(mut full, ctx.extra_locals.len().to_u32())
@@ -994,13 +1003,16 @@ priv fn emit_wasm_store(mut ctx: WasmProcCtx, val_vid: u32, bytes: u32) {
 }
 
 priv fn emit_wasm_block_ops(mut ctx: WasmProcCtx, bi: u64, elided: Set<u64>) {
+    ctx.block_offsets[bi] = ctx.body.len().to_u32()
     let blk = ctx.pr.blocks[bi]
     let s = blk.op_start.to_u64()
     let e = s + blk.op_len.to_u64()
     for oi in s..e {
-        if elided.contains(oi) { continue }
-        let op = ctx.pr.ops[oi].clone()
-        emit_wasm_op(mut ctx, op)
+        if !elided.contains(oi) {
+            let op = ctx.pr.ops[oi].clone()
+            emit_wasm_op(mut ctx, op)
+        }
+        ctx.op_ends[oi] = ctx.body.len().to_u32()
     }
 }
 

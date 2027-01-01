@@ -493,6 +493,18 @@ priv fn wasm_object_node() -> str {
     """
 }
 
+priv fn wasm_cfg_check(name: str, a: WasmArtifact) needs { std.sys.Stdio, mallow.verify.MwCert } {
+    let report = a.cfg
+    assert report.checked_procs.to_u64() == report.coverage.checked.len()
+    assert report.skipped_procs.to_u64() == report.coverage.skipped.len()
+    assert report.skipped.len() == report.coverage.skipped.len()
+    assert report.coverage.total() == decode_wasm_summary(a.wasm).func_count.to_u64()
+    let status = mallow.verify.check_wasm_cfg_tv_inproc(report.wire(), a.policy, a.cert, a.wasm)
+    std.sys.Stdio.eprintln("wasm32 CFG-TV $name: ${report.coverage.summary()}")
+    if !(status is .Ok) { std.sys.Stdio.eprintln("$name: ${mallow.verify.mach_check_error(status)}") }
+    assert status is .Ok
+}
+
 @timeout(ms: 120000)
 test "wasm32 source policy, certificate, guarded memory and division, exact bytes and live V8" {
     provide { std.sys.Host, mallow.verify.MwCert } {
@@ -541,6 +553,16 @@ test "wasm32 source policy, certificate, guarded memory and division, exact byte
             let verified = mallow.verify.check_wasm_object_inproc(artifact.policy, artifact.cert, bytes)
             if !(verified is .Ok) { std.sys.Stdio.eprintln("${pair.0}: ${mallow.verify.mach_check_error(verified)}") }
             assert verified is .Ok
+            wasm_cfg_check(pair.0, artifact)
+            let cfg = artifact.cfg
+            if pair.0 == "suite" {
+                assert cfg.checked_procs == 9 && cfg.skipped_procs == 4
+                for proc_name in ["sum_window", "read_word", "scalar", "choose", "quotient", "remainder", "lookup", "copy_word", "call_scalar"] {
+                    assert cfg.coverage.checked.contains(proc_name)
+                }
+            }
+            if pair.0 == "simd" { assert cfg.skipped == [("twice", "vector instructions")] }
+            if pair.0 == "floats" { assert cfg.checked_procs == 0 && cfg.skipped.all({ e => e.1 == "floating point" }) }
             if pair.0 == "find_byte" {
                 let changed = bytes.clone()
                 changed[0] ^= 1
@@ -573,7 +595,13 @@ test "wasm32 source policy, certificate, guarded memory and division, exact byte
             let status = mallow.verify.check_wasm_object_inproc(artifact.policy, artifact.cert, artifact.wasm)
             if !(status is .Ok) { std.sys.Stdio.eprintln("$name: ${mallow.verify.mach_check_error(status)}") }
             assert status is .Ok
+            wasm_cfg_check(name, artifact)
+            if name == "bits" { assert artifact.cfg.checked_procs == 18 && artifact.cfg.skipped_procs == 0 }
             if name == "linked" {
+                assert artifact.cfg.checked_procs == 13 && artifact.cfg.skipped == [("lay_contrib", "local storage or view")]
+                for proc_name in ["block_intrinsic", "css_keyframes_next", "css_s", "own", "seen", "scaled"] {
+                    assert artifact.cfg.coverage.checked.contains(proc_name)
+                }
                 let summary = decode_wasm_summary(artifact.wasm)
                 // Eight root procs, css_g, css_s, lay_contrib, seen, scaled and
                 // the second helper. css_unused is dropped.
@@ -702,6 +730,106 @@ test "source policy bytes for linked Wasm and x86 modules equal the former extra
         } else {
             assert wire_digest(mallow.verify.encode_x86_policy(source), 12) == "290:17980064734790601573"
             assert wire_digest(mallow.verify.public_policy_wire(modules[1]), 12) == "130:18064352478584597850"
+        }
+    }
+}
+
+// MWC and the code section carry the same sized bodies. Change the same
+// instruction in both while leaving the source witness and policy intact.
+priv fn wasm_cfg_patch(mut bytes: Vec<u8>, pattern: Vec<u8>, index: u64, replacement: u8) {
+    for i in 0..(bytes.len() - pattern.len() + 1) {
+        if bytes.slice(i, i + pattern.len()) == pattern {
+            assert bytes[i + index] != replacement
+            bytes[i + index] = replacement
+            return
+        }
+    }
+    assert false
+}
+
+test "wasm32 CFG-TV rejects safety-certified changes to scalar values, branches, stores and calls" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let add = "export proc probe(a:u32,b:u32)->u32 { return a + b; }"
+        let branch = "export proc probe(a:u32,b:u32)->u32 { if a < b { return a; } return b; }"
+        let store = "layout Cell { x:u32, } export proc probe(c:mut ptr<Cell>,a:u32,b:u32) { c.x = a; }"
+        let call = "proc id(a:u32)->u32 { return a; } proc other(a:u32)->u32 { return a + 1; } export proc probe(a:u32,b:u32)->u32 { return id(a); }"
+        let cases: Vec<(str, str, Vec<u8>, u64, u8)> = [
+            ("add to sub", add.clone(), [0x20,0,0x20,1,0x6a], 4, 0x6b)
+            ("local index", add.clone(), [0x20,0,0x20,1,0x6a], 3, 0)
+            ("inverted condition", branch.clone(), [0x41,0,0x47,0x04,0x40], 2, 0x46)
+            ("edge destination", branch.clone(), [0x41,1,0x21,3,0x0c,2], 1, 2)
+            ("global address", "global g:[u32;2]; export proc probe()->u32 { return g[0]; }", [0x41,0x80,0x08], 1, 0x84)
+            ("load address", "layout Cell { x:u32, } export proc probe(a:ptr<Cell>,b:ptr<Cell>)->u32 { return a.x; }", [0x20,0,0x01,0x22], 1, 1)
+            ("comparison", branch.clone(), [0x20,0,0x20,1,0x49], 4, 0x4f)
+            ("stored value", store, [0x20,0,0x20,1,0x01,0x21], 3, 2)
+            ("call argument", call.clone(), [0x20,0,0x10,0,0x21], 1, 1)
+            ("call target", call.clone(), [0x20,0,0x10,0,0x21], 3, 1)
+        ]
+        for (name, src, pattern, at, replacement) in cases {
+            let .Ok(a) = emit_wasm_artifact(link_module("target wasm32; $src")) else { assert false; return }
+            assert a.cfg.skipped_procs == 0 && a.cfg.coverage.checked.contains("probe")
+            wasm_cfg_check(name, a)
+            let tv = a.cfg.wire()
+            assert mallow.verify.check_wasm_cfg_tv_inproc(tv[..tv.len()-1], a.policy, a.cert, a.wasm) is .ParseError
+            let bytes = a.wasm.clone()
+            let cert = a.cert.clone()
+            wasm_cfg_patch(mut bytes, pattern, at, replacement)
+            wasm_cfg_patch(mut cert, pattern, at, replacement)
+            assert mallow.verify.check_wasm_object_inproc(a.policy, cert, bytes) is .Ok
+            let verdict = mallow.verify.check_wasm_cfg_tv_inproc(tv, a.policy, cert, bytes)
+            let why = mallow.verify.mach_check_error(verdict)
+            std.sys.Stdio.eprintln("$name: $why")
+            assert verdict is .Rejected && why.contains("wasm32 CFG-TV 'probe' block") && why.contains("mismatch")
+        }
+    }
+}
+
+test "wasm32 CFG-TV compares scalar ABI conversions, layout arrays and loop-carried values" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target wasm32;
+            layout Row { pad:u32, amount:i32, }
+            layout Table { entries:[Row;4], flags:[u16;4], }
+            global state:[Row;4];
+            proc flag(a:bool, b:i8)->bool { return !a || b < 0; }
+            proc read(t:ptr<Table>, s:slice<u32>)->u32 {
+                if s.len > 0 { return s[0] + u32(t.flags[0]); }
+                return 0;
+            }
+            export proc forward(t:ptr<Table>, s:slice<u32>, use_it:bool)->u32 {
+                lease alias:ptr<Table> = t;
+                lease values:slice<u32> = s;
+                if use_it { return read(alias, values); }
+                return 0;
+            }
+            export proc choose(a:u64, b:i8, c:u16)->u32 {
+                if flag(bool(a), b) { return u32(c); }
+                return u32(b);
+            }
+            export proc update(t:mut ptr<Table>, i:u32, x:i32)->i32 {
+                if i < 4 {
+                    t.entries[i].amount = x;
+                    t.flags[i] = u16(x);
+                    state[i].amount = t.entries[i].amount + i32(t.flags[i]);
+                    return state[i].amount;
+                }
+                return 0;
+            }
+            export proc rotate(a:u64, b:u64, n:u64)->u64 {
+                for i in 0..n { lease old:u64 = a; a = b; b = old + i; }
+                return a;
+            }
+            """
+        let ir = link_module(src)
+        assert mallow.verify.verify_module(ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let .Ok(a) = emit_wasm_artifact(ir) else { assert false; return }
+        wasm_cfg_check("scalar ABI and layout", a)
+        assert a.cfg.checked_procs == 6 && a.cfg.skipped_procs == 0
+        let tv = a.cfg.wire()
+        for off in [0u64, 4, 8, 12, 16] {
+            let bad = tv.clone()
+            bad[off] = 255
+            assert mallow.verify.check_wasm_cfg_tv_inproc(bad, a.policy, a.cert, a.wasm) is .ParseError
         }
     }
 }

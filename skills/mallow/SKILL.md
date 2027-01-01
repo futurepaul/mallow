@@ -69,10 +69,12 @@ A caller that breaks `requires` stops at a trap (`ud2`) before the body runs.
 ```sh
 mallow check --deny-unsafe f.mlw                          # front end only, instant
 mallow check --deny-unsafe --certify-inproc f.mlw         # plus Lean: the same verdict as build
+mallow check --deny-unsafe --certify-inproc --tv-report f.mlw   # list CFG-TV coverage per proc
 mallow check --assumptions f.mlw                          # what you still have to trust
 mallow fmt f.mlw && mallow lint f.mlw
 
 mallow build --deny-unsafe --emit elf f.mlw -o f.o        # x86-64 or ARM64 object
+mallow build --deny-unsafe --require-tv-all --emit elf f.mlw -o f.o  # fail if any proc skips CFG-TV
 mallow build --deny-unsafe --emit staticlib f.mlw -o libf.a
 mallow build --deny-unsafe --target arm64 --emit macho f.mlw -o f.o
 mallow build --deny-unsafe --emit wasm f.mlw -o f.wasm
@@ -83,6 +85,8 @@ mallow build --timings f.mlw -o f.o                       # where the millisecon
 
 mallow verify f.o --against f.mlw                         # check a file on disk again
 mallow verify f.ptx --against f.mlw --launch grid.ptl1    # one exact GPU launch is free of write races
+mallow export-lean f.mlw -o Impl.lean                     # export certified x86-64 ELF + Lean theorem hooks
+mallow diff-lean f.mlw --proc f --lean Spec.f --lean-file Spec.lean  # test against Lean spec before proving
 
 mallow bindgen --c f.mlw -o f.h --c-abi-asm f_abi.s       # also --rust and --blood
 mallow pack --name NAME --out-dir DIR --scalar-ns NS --vendor --tier SPEC [...]
@@ -96,8 +100,8 @@ mallow pack --name NAME --out-dir DIR --scalar-ns NS --vendor --tier SPEC [...]
 | --- | --- |
 | `export proc` | Has a C symbol. Its `requires` clauses trap when broken. |
 | `proc` | Private. The compiler proves `requires` at every call. |
-| `inline proc` | A typed macro: expands at the call, has no symbol, may take `const n: u32` and `mut acc: v256`. |
-| `export bounded(fuel) proc` | Lean proves it halts. Costs one unit of the `fuel: u64` parameter per loop iteration and returns 0 when that runs out. x86-64 leaf procs only. |
+| `inline proc` | A typed macro: expands at the call, has no symbol, may take `const n: u32`, `mut acc: v256`, `[T; N]` / `mut [T; N]` arrays, and a trailing `body: block(...)` parameter. |
+| `export bounded(fuel) proc` | Lean proves it halts. Costs one unit of the `fuel: u64` parameter per loop iteration and returns 0 when that runs out. Works on x86-64 (incl. non-recursive calls), ARM64 (leaf) and Wasm32 (leaf). |
 | `gpu proc … workgroup(64)` | A GPU kernel. |
 | `unsafe proc` | Raw instructions, not certified. Needs `--allow-unsafe`. |
 
@@ -122,7 +126,7 @@ Each builds offline as it stands. The commands are in its first lines.
 - **An uninitialised `lease x: u32;` is accepted** and holds whatever was in the register.
 - **Endless loops certify** unless the proc is `bounded(fuel)`.
 - **A missing `vzeroupper` at a return is not reported.** At a call it is (`E0324`).
-- **GPU write races are checked for PTX only.** SPIR-V, Metal and WGSL builds accept a kernel where every lane writes `out[0]`. Build with `--emit ptx` too, even if you don't ship it. No target compares loads with stores.
+- **GPU race checking covers all four formats** via shared `Core/RaceFree.lean` (global WW, global RW, and shared-memory barrier epochs). Data-dependent store addresses without static separation and separate dispatches stay outside the static proof.
 - **GPU launches are trusted.** Nothing traps when a host passes a wrong length. See [the launch contract](references/targets.md#what-the-host-must-do).
 - **`own<T>` and channels don't build yet.** The ownership checker knows them, the back ends don't (`E0301`).
 

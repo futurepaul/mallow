@@ -207,7 +207,7 @@ gpu proc last_wins(out: mut buffer<u32>) workgroup(64) {
 }
 ```
 
-Index by `global_id.x`, let one lane write (`if global_id.x == 0`), or use an atomic. **Only `--emit ptx` reports this.** The other three GPU formats accept the kernel above.
+Index by `global_id.x`, let one lane write (`if global_id.x == 0`), or use an atomic. All four GPU formats (`ptx`, `spv`, `metal`, `wgsl`) share `Core/RaceFree.lean` and reject global WW, global RW, and unsynchronized shared-memory races.
 
 ## E0701: unsafe code
 
@@ -267,3 +267,4 @@ If the code is clearly safe and still rejected, it is a prover gap. Reduce it to
 | `E0501` | File not found or unreadable | |
 | `E0701` | Lean or the object writer refused | See above. |
 | `W0602` (lint) | A SIMD kernel has no `equiv` law | Add one if the kernel is small, or test against a reference. |
+| `W0609` (lint) | A `lease` shadows a parameter name | Rename the `lease` to avoid silent shadowing. |

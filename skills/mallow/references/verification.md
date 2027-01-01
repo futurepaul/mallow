@@ -19,12 +19,12 @@ The certificate and the back end are not trusted. A codegen bug causes a rejecte
 
 | | |
 | --- | --- |
-| **Proved by Lean** about the artifact | Accesses in bounds, no writes to read-only memory, no division fault, stack and saved registers intact. On a GPU also termination and matching barriers. |
-| **Proved when it applies** | Integer return values on x86-64, termination with `bounded(fuel)`, no write races on PTX |
-| **Tested only** | SIMD, float and GPU results, which means every kernel you write for speed |
+| **Proved by Lean** about the artifact | Accesses in bounds, no writes to read-only memory, no division fault, stack and saved registers intact, x86-64 encoding determinism (`encode_eq_imp_step_eq`). On all four GPU formats also termination, matching barriers, and static global WW/RW + shared-epoch race freedom. |
+| **Proved when it applies** | IR-to-machine CFG correspondence across x86-64, ARM64 and Wasm32 (incl. scalar control/bounds/addresses inside SIMD procs on x86-64 & ARM64), x86-64 return values & struct stores (`MWT2` / `export-lean`), termination with `bounded(fuel)`, `volatile` concurrent safety, `secret` constant-time noninterference |
+| **Tested only** | SIMD lane arithmetic, float arithmetic and GPU numeric results, which means every kernel you write for speed |
 | **Assumed** | Callers pass valid, separate memory and true lengths. The CPU has the declared features. The front end understood your source. Lean's machine models match the hardware. |
 
-`mallow check --assumptions f.mlw` lists what your file adds: `unsafe` procs, unresolved `extern proc`s, `par for` executors, and GPU buffers that need 16-byte alignment. **"none" does not cover a GPU launch.** It still has to [meet the contract](targets.md#what-the-host-must-do).
+`mallow check --assumptions f.mlw` lists what your file adds: `unsafe` procs, unresolved `extern proc`s, `par for` executors, GPU buffers that need 16-byte alignment, and (with `--certify-inproc`) any `uncompared-tv:` procs skipped by CFG-TV. **"none" does not cover a GPU launch.** It still has to [meet the contract](targets.md#what-the-host-must-do).
 
 ## Which command proves it
 
@@ -45,11 +45,12 @@ PATH="" MALLOW_CERT_BIN=/bin/false /path/to/mallow build --deny-unsafe f.mlw -o 
 
 ## Return values
 
-On x86-64, `--emit elf` also proves that the machine code returns what the compiler's IR says, and that a broken `requires` traps ([`Tv.lean`](../../../lean/MallowCert/Tv.lean)).
+All three CPU/Wasm targets (`x86-64`, `ARM64`, and `Wasm32`) run lockstep CFG-level IR-to-machine translation validation (`Core/CfgTv.lean`, `cfgTv_simulation`):
 
-- It covers integer and `bool` procs with no loops, buffer accesses, calls, SIMD or floats.
-- Other procs are skipped **without a message**. Most real kernels are.
-- For those, write a [`law … equiv`](language.md#laws) where the kernel is small, and a differential test everywhere.
+- It compares scalar control flow, bounds, memory addresses, calls, spills, globals, and return values across loops, calls, and slices — including scalar control flow, bounds, and addresses inside x86-64 and ARM64 SIMD procedures (vector payloads remain opaque).
+- **No silent skipping:** every certified build prints `tv: compared N/M procs` with skip reasons. Use `--tv-report` to inspect every proc, or `--require-tv <proc>` / `--require-tv-all` to fail closed if a proc was not compared.
+- On x86-64, `--emit elf` also runs `Tv.lean` (`MWT2`) for pure and struct-mutating integer, `bool`, `rodata` LUT, `mulhi`, and constant-loop procs, proving return values, struct stores, and exact `requires` trapping, and connects to external Lean 4 specs via `mallow export-lean` and `mallow diff-lean`.
+- For SIMD and floating-point arithmetic, write a [`law … equiv`](language.md#laws) where the kernel is small, and a differential test everywhere.
 
 ## Hermetic guests
 
@@ -59,7 +60,7 @@ It does not limit time. Add `bounded(fuel)` for that. To run such a guest in a s
 
 ## Bounded execution
 
-For `export bounded(fuel) proc`, `bounded_export_terminates` proves that the export returns within `(fuel + 1) × instructions` steps, with no fault or trap, from any entry that respects the ABI. Without `bounded`, an endless loop certifies on every CPU target.
+For `export bounded(fuel) proc`, Lean proves that the export returns within its fuel step bound, with no fault or trap, from any entry that respects the ABI (`bounded_export_terminates` and cross-call `bounded_module_export_terminates` on x86-64; leaf `arm64_bounded_export_terminates` on ARM64; leaf `wasm_bounded_export_terminates` on Wasm32). Without `bounded`, an endless loop certifies on every CPU target.
 
 ## Checking files on disk
 
@@ -75,10 +76,9 @@ mallow verify f.o --against f.mlw --cert f.cert           # uses the saved one, 
 
 ## GPU launches
 
-- **PTX:** Lean compares non-atomic stores from different lanes. If the indices can't collide, the kernel is race-free for every legal launch of up to three workgroups. If they can, Lean only finds one launch that works, and yours may still race.
-- `verify --launch grid.ptl1` settles it for [one exact launch](targets.md#check-one-exact-launch).
-- Not covered: loads against stores, `shared` memory, indices loaded from memory, and separate dispatches.
-- **SPIR-V, Metal and WGSL:** no race checks at all.
+- **All four GPU formats (`PTX`, `SPIR-V`, `Metal`, `WGSL`)** share [`Core/RaceFree.lean`](../../../lean/MallowCert/Core/RaceFree.lean) and prove global write-write, global read-write, and shared-memory barrier-epoch race freedom for static disjointness (including bit-partitioned and 2D tiled indices, and coherent immutable command reads on PTX).
+- `verify --launch grid.ptl1` settles one exact PTX launch of any grid size ([format](targets.md#check-one-exact-launch)).
+- Not covered: unpartitioned indices loaded from memory (`out[ix[i]]`), and separate dispatches.
 
 Ownership tables for `own<T>` and channels are proved in [`Protocol.lean`](../../../lean/MallowCert/Protocol.lean). Code that uses them [does not build yet](language.md#ownership).
 

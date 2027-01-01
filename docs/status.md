@@ -1,54 +1,53 @@
 # Mallow Build Status & Roadmap
 
-Snapshot of what is shipped on `main` (Waves 1–10A complete, commit `8d36b37`), what is launching in Wave 10B, and what is queued next.
+Snapshot of what is shipped on `main` (Wave 11 Lockstep Core Hardening complete).
 
 ---
 
 ## 1. What We Have Built (Merged & Verified on `main`)
 
-### Formal Verification & Lean 4 Proof Stack (**13 Audits · 20,818 Audited Theorems · 1,449 Source Declarations · 7 Cascades**)
-- **20,818 audited Lean 4 environment theorems across 13 audits** (+ 75 `LeanSpecDemo` theorems, `0` `sorry`, `0` forbidden axioms; 9 of 13 audits allow ONLY `[propext, Classical.choice, Quot.sound]`):
-  - `Audit` (x86-64): **9,239** · `Arm64Audit`: **3,246** · `PtxAudit`: **2,206** · `WasmAudit`: **1,651** · `TvAudit`: **1,204** (+75 demo) · `Spirv.Audit`: **818** · `CoreAudit`: **740** · `GuardAudit`: **613** · `LangAudit`: **396** · `SeccompAudit`: **286** · `ProtocolAudit`: **218** · `Metal.Audit`: **132** · `Wgsl.Audit`: **69**
-- **Shared ISA-neutral `Core/` cascades (Principle #10 — eliminating every cross-target gap):**
-  - **`Core/RaceFree.lean`** cascaded across ALL 4 GPU targets (`PTX`, `SPIR-V`, `Metal`, `WGSL`): global WW + global RW + shared-memory barrier-epoch race freedom (including split-lane `(tid >> k, tid & (2^k - 1))` static `Linear.lean` separation; **58/58** `mallow-llm` kernels pass in 35 s).
-  - **`Core/ConstTime.lean`** cascaded across x86-64 (`x86_const_time_sound`) and ARM64 (`arm64_const_time_sound`), exposed via `secret` surface syntax (`mallow build` with zero extra flags).
-  - **Concurrent `volatile` shared-memory proofs** across ALL 3 CPU/Wasm targets (`export_safe_concurrent`, `arm64_export_safe_concurrent`, `wasm_export_safe_concurrent`), exposed via `volatile` surface syntax.
-  - **`bounded(fuel)` termination proofs** across ALL 3 CPU/Wasm targets (`bounded_export_terminates` on x86-64, `arm64_bounded_export_terminates` live on Apple M4 Pro & QEMU, `wasm_bounded_export_terminates` live on Node v26/V8).
-  - **CPU `par for` caller-bounds proof** (`checkObjectWithPolicy_par_for_sound` upgrading x86-64 `par for` from `F` to `P`).
-  - **12th Audit & 7th Cascade — `Core/SeccompBpf.lean` (`SeccompAudit`, 286 theorems):** generic classic BPF policy compiler generating `pkg/jit/src/seccomp_gen.blood`, proving `compilePolicy_wf`, `compilePolicy_exact`, `compilePolicy_allow_sound`, and `compilePolicy_no_prot_exec` over any policy table and runtime `selfPid` (including `browserPagePolicy` 55 rules / 198 insns & `pkg/jit` zero-exec 68 insns, live on Linux 7.3.6).
-  - **13th Audit — `Core/Guard.lean` + `X86/Guard.lean` (`GuardAudit`, 613 theorems):** private-`.bss` multi-call module invariant & audited 16-syscall Linux x86-64 effect table proving `guard_trace_safe` and `x86_guard_module_trace_safe` (Lock-before-Read + W^X across arbitrary host call sequences, instantiated on concrete x86-64 `pageStartGuard` & `slotPublishGuard`).
-- **Lean Spec → Assembly Bumper Cars (`Tv.lean` + `MallowCert.Spec` + `mallow export-lean`):**
-  - MWT2 translation validation for immutable `rodata` LUTs, fixed-size `ptr<Layout>` / `[u64; N]` structs, ordered stores, policy-proven disjoint accesses, unsigned `mulhi` (`mulhi_product`), void struct-mutating procs (`RunsFor.void_post`, `Spec.void_sound`), boolean `&`/`|`/`^`, constant-count unrolled loops, proved leaf-callee composition (`CalleeSpec.callSafe`), `ByteArray` fold/chunk bridges (`byteSlice_fold`, `byteSlice_chunks`), and generalized `orderIte` canonicalization (`is_nl`, `is_ws`, `cls` + all 4 `mallow-browser` CSS/Canvas roots verified!).
-  - Verified on both Lean 4.37.0 and `slean` 4.36.0 (`examples/lean_spec_demo/BumperCars.lean`).
+### Formal Verification & Lean 4 Proof Stack (**15 Audits · 23,307 Distinct Audited Theorems · 1,718 Source Declarations · 7 Cascades**)
+- **23,307 distinct audited Lean 4 environment theorems across 15 audits** (24,821 summed across individual audits before subtracting 1,514 shared-module overlaps, plus 80 `LeanSpecDemo` theorems; `0` `sorry`, `0` forbidden axioms; **11 of 15 audits** allow ONLY `[propext, Classical.choice, Quot.sound]` with zero `bv_decide`; 247 unique `bv_decide` checks total across the other four):
+  - `Audit` (x86-64): **9,927** · `Arm64Audit`: **4,367** · `PtxAudit`: **2,607** · `WasmAudit`: **1,651** · `TvAudit`: **1,205** (+80 demo) · `Spirv.Audit`: **1,034** · `CoreAudit`: **1,015** · `GuardAudit`: **730** · `X86.CfgTvAudit`: **724** · `LangAudit`: **396** · `SeccompAudit`: **286** · `Wasm.CfgTvAudit`: **284** · `Metal.Audit`: **220** · `ProtocolAudit`: **218** · `Wgsl.Audit`: **157**
+- **Full 3-Target Lockstep CFG-TV (`Core/CfgTv.lean`, `cfgTv_simulation`, 0 `bv_decide`):**
+  - **x86-64 (`X86/CfgTv.lean`, `X6T1`, 724 theorems):** proves scalar control flow, bounds, calls, spills, globals, and scalar guards/addresses inside opaque-vector AVX2/AVX-512 procedures against `MwIr`. Catches safety-preserving ELF mutations (`8/8` + SIMD mutations).
+  - **ARM64 (`Arm64/CfgTv.lean`, `A6T1`, ELF64 & Mach-O):** proves scalar control flow, bounds, calls, spills, globals, and scalar guards/addresses inside opaque-vector NEON procedures against `MwIr`. Catches real historical `80bff0a` Mach-O register-allocator bugs (`x0`, `x8`) and safety-preserving NEON mutations.
+  - **Wasm32 (`Wasm/CfgTv.lean`, `W3T1`, 284 theorems):** proves scalar control flow, bounds, calls, and values against `MwIr` on the same shared `Core/CfgTv.lean` engine (`10/10` safety-preserving Wasm mutations rejected).
+  - **Zero silent skips (`TvCoverageReport` CLI):** every certified `build`, `check --certify-inproc`, and `verify` prints `tv: compared N/M procs` with exact skip-reason breakdowns; `--tv-report`, `--require-tv <proc>`, `--require-tv-all`, and `--assumptions` (`uncompared-tv:`) enforce transparent coverage across all three targets.
+- **X86 Encoder TCB Closure (`X86/EncodeSound.lean` + `Object.lean`):**
+  - Checked inverse `checkedEncode` proving `encode_eq_imp_step_eq` and `encodeProc_sound` with only `[propext, Classical.choice, Quot.sound]`: any two checked instructions with identical bytes, fixups, branch targets, and annotations have identical `stepInsn` behavior.
+- **Shared ISA-neutral `Core/` cascades (Principle #10):**
+  - **`Core/RaceFree.lean`** cascaded across ALL 4 GPU targets (`PTX`, `SPIR-V`, `Metal`, `WGSL`): global WW + global RW + shared-memory barrier-epoch race freedom, bit-partitioned `(tid >> k, tid & (2^k - 1))` and 2D tiled disjointness, coherent immutable command reads, sound PTX diamond-merge path join, and bitwise-OR shared-memory bounds.
+  - **`Core/GpuLaunchGuard.lean`** (`GuardAudit`, 730 theorems): policy-bound GPU launch state-machine trace safety (`gpu_launch_guard_trace_safe`) alongside multi-call Linux x86-64 syscall guards (`guard_trace_safe`, `x86_guard_module_trace_safe`).
+  - **`Core/ConstTime.lean`** cascaded across x86-64 (`x86_const_time_sound`) and ARM64 (`arm64_const_time_sound`), exposed via `secret`.
+  - **Concurrent `volatile` shared-memory proofs** across ALL 3 CPU/Wasm targets (`export_safe_concurrent`, `arm64_export_safe_concurrent`, `wasm_export_safe_concurrent`).
+  - **`bounded(fuel)` termination proofs** across ALL 3 CPU/Wasm targets, including **cross-call non-recursive fuel on x86-64** (`bounded_module_export_terminates`), plus leaf termination on ARM64 & Wasm32.
+  - **CPU `par for` caller-bounds proof** (`checkObjectWithPolicy_par_for_sound`).
+  - **`Core/SeccompBpf.lean` (`SeccompAudit`, 286 theorems):** Lean-compiled classic BPF policy generator (`pkg/jit/src/seccomp_gen.blood`, proving `compilePolicy_wf`, `compilePolicy_exact`, `compilePolicy_allow_sound`, `compilePolicy_no_prot_exec`).
+- **Lean Spec → Assembly Bumper Cars (`Tv.lean` + `MallowCert.Spec` + `mallow export-lean` v2 + `mallow diff-lean`):**
+  - Full `MWT2` wire support for `rodata` LUTs, fixed-size structs, ordered stores, `mulhi`, void struct-mutating procs, boolean `&`/`|`/`^`, constant-count unrolled loops, bounded predicate reordering (`or-of-and-pairs`), `--only <name>`, internal procs, and counterexample-shrinking `mallow diff-lean` (verified on Lean 4.37.0 and `slean` 4.36.0).
 
-### Targets, Crypto ISA & Ergonomics
+### Targets, SIMD/Crypto ISA & Compiler Ergonomics
 - **x86-64 ELF64 & Static Archives (`.a`):**
-  - Hardware crypto ISA cascaded through `x86_mach_gen.blood`: `vaesenc`, `vaesenclast`, `vaeskeygenassist`, `vpclmulqdq`, `sha256rnds2`, `sha256msg1`, `sha256msg2` (`+aes`, `+pclmulqdq`, `+sha`) — **30,976/30,976** GNU `as` parity + live Zen 5 NIST AES-128, GHASH, and SHA-256 `"abc"`.
-  - All **40/40 safe H.264/VP9 video AVX2 instructions**, AVX-512 VNNI `{1to16}`, intra-`.text` PC32 call resolution (`0` relocations), `--hermetic`, `bounded(fuel)`, `secret`, `volatile`.
-  - `inline proc` library ergonomics (`pkg/nn` ready): vector scratch reuse by liveness, `mut` scalar/ptr params, `const` folding inside addresses, zero-copy `&table`, 10-insn bool `return g(..)`, and proper `&&`/`||` inline short-circuiting.
+  - Hardware crypto ISA (`vaesenc`, `vaesenclast`, `vaeskeygenassist`, `vpclmulqdq`, `sha256rnds2`, `sha256msg1`, `sha256msg2` — 30,976/30,976 GNU `as` parity), 40/40 video AVX2 ops, AVX-512 VNNI `{1to16}`, intra-`.text` PC32 call resolution, `--hermetic`, `bounded(fuel)` (incl. calls), `secret`, `volatile`.
 - **Apple Silicon & Linux ARM64 (ELF64 & Mach-O):**
   - Shared `regalloc.blood` + 1-to-1 rewrite (**3.0× fewer insns, 9.5× fewer spills**, up to **8.2× faster** live on M4 Pro).
-  - Hardware crypto & carry ISA: `aese`, `aesmc`, `pmull`, `pmull2`, `sha256h`, `sha256h2`, `sha256su0`, `sha256su1`, `adds`/`adcs`/`subs`/`sbcs` — **69/69** Apple Clang parity + live M4 Pro NIST AES-128 / GHASH / SHA-256 / 256-bit arithmetic.
-  - Browser Apple Silicon unblock: fixed `"arm64 value without a readable home"`, allowed `mut → ro` slice/ptr/pool borrows at `bl`, enabled uncertified `--emit asm`, widened signed/select/sum/loop bounds (**7 → 52 of 55** parseable browser ARM64 Mach-O roots certified; 48/48 live M4 Pro).
-  - Full `bounded(fuel)`, `volatile`, and `secret` surface syntax wired to `A6P1`.
-- **Wasm32:** `wasm_export_safe`, `wasm_bounded_export_terminates`, `wasm_export_safe_concurrent` + `volatile` surface syntax (live Node v26 / V8).
-- **All 4 GPU targets (PTX, SPIR-V, Metal, WGSL):** First-class `TargetArch` + `match target`, INT8 Tensor Cores on PTX, live Vulkan 1.4 (RTX 5070 Ti), live Apple M4 Pro Metal GPU, Naga-validated WGSL, unified `Core/RaceFree.lean` across all four.
+  - **NEON video & hot-path cascade:** bounds-checked `ldr`/`str` Q + 27 NEON ops + `udot`/`usdot` (`458/458` Clang word parity, verified live on Apple M4 Pro and QEMU) alongside hardware crypto (`aese`, `aesmc`, `pmull`, `sha256*`) and carry arithmetic (`adds`/`adcs`/`subs`/`sbcs`).
+  - Widened signed-word division guards (`SXTW -> CMP X -> SDIV W`, `csel`, odd divisors `(y|1)`, transitive `prove`, GCD loop rebinding).
+- **Wasm32:** `wasm_export_safe`, `wasm_checkObject_cfg_tv_sound`, `wasm_bounded_export_terminates`, `wasm_export_safe_concurrent` (live Node / V8).
+- **All 4 GPU targets (PTX, SPIR-V, Metal, WGSL):** First-class `TargetArch` + `match target`, INT8 Tensor Cores on PTX, live Vulkan 1.4, live Apple M4 Pro Metal GPU, Naga-validated WGSL, unified `Core/RaceFree.lean`, portable GPU selection phis / scalar inline returns / checked shifts & division.
+- **Language & Compiler Hardening:**
+  - Trailing block parameters (`body: block(...)`), read-only & writable array params (`tab: [T; N]`, `mut tab: [T; N]`), and `mut u32x4`/`f32x4` on `inline proc` (cut `mallow-llm`'s four decode kernels from 620 → 293 lines with identical bits).
+  - Eliminated exponential sub-slice call cloning (`6_subslice_every_path` & 24-deep diamond certify in milliseconds and ~25 MB RSS), fixed DBM fact-retention projection (`4_real_region`), fixed `rodata`-to-`slice` static `.len` folding across all targets, isolated imported private `const`/`inline proc`/`rodata` hygiene, added `W0609` parameter-shadowing lint, and fixed nested-loop back-edge widening.
 - **Stdlib & Sandboxing (`pkg/`):**
   - **`pkg/paint`** bit-exact 0-bit-diff across 26.6 MB on **all 9 CPU & GPU targets**.
-  - **`pkg/jit` v3 (0 C, 33/33 live Linux 7.3.6 tests dev/release/ASan):** Lean-generated zero-`PROT_EXEC` seccomp filter, `CallShape.ThreeSlices` (6 SysV regs, 0 stack args, all 512 shapes verified), `INT3` (`0xCC`) trap-filled empty slots (`SIGTRAP` verified), TOCTOU-hardened atomic `verify_and_publish`, and `SliceArg.from_raw` overlap protection.
-- **Full gate on `main`:** **13/13** Lean audits (`20,818` theorems), **723/723** uncached compiler tests (`0` lint findings), **43/43** workspace tests, **33/33** `pkg/jit` dev + release tests, `tests/smoke.sh` PASS (42 kernels, 7 guard suites), `skills/mallow/check.sh` PASS, `doc-test README.md` PASS, **4/4** `mallow-browser` CSS/Canvas roots certified.
+  - **`pkg/jit` v3 (0 C, 33/33 live Linux tests):** Lean-generated zero-`PROT_EXEC` seccomp filter, `CallShape.ThreeSlices`, `INT3` trap-filled slots, TOCTOU-hardened atomic `verify_and_publish`.
 
 ---
 
-## 2. Launching Next (Wave 10B)
+## 2. Queued Next (Post-Hardening Polish)
 
-1. **`lean-web` Bumper Cars CLI (`W10-2`):** Wire W10-1's `MWT2` wire additions (`mulhi`, void struct procs, bool `&`/`|`/`^`, constant-count unrolled loops) into `tv_wire.blood`, upgrade `mallow export-lean` (`--only NAME`, internal procs, skip-and-list with exact proc/line/construct diagnostics), implement **`mallow diff-lean`** ("run before prove" with `MallowCert.Spec`-aligned types and counterexample shrinking), and verify compatibility with `lean-web`'s `slean` toolchain.
-2. **`bounded(fuel)` Across Non-Recursive Calls (`W10-4`):** Extend `bounded_export_terminates` across `callSafe` on x86-64 so interpreter loops calling helper procedures get a single end-to-end termination proof (`docs/SAFETY.md` Item 4).
-
----
-
-## 3. Queued Next (Wave 11+)
-
-- **Wire `GuardAudit` (`Core/Guard.lean` / `X86/Guard.lean`) to Mallow CLI / browser page-start guard** so `mallow-browser` can replace `edge.confine` startup with a Lean-checked Mallow guard.
-- **Remaining polish from sibling swarms:** 3 remaining parseable `mallow-browser` ARM64 roots (`layout/engine`, `ui/tiles`, `css/serialize`), `Ptx/Linear.lean` modular power-of-two low-bit separation (`s1.mlw`), x86 `adc`/`sbb` carry arithmetic in `Tv.lean`, and unifying `x86.blood` onto shared `regalloc.blood`.
-- **Longer-term (`WISHLIST.md`):** Retire `lean_cert.blood` (~2,400 LOC) and `solver.blood` (~2,300 LOC) into Lean; scalar-to-SIMD equivalence in `Tv.lean`; Colab uncontended L4/A100/H100 benchmarks.
+1. **PTX CTA-uniform immutable-load early return** (`astra_batch_uniform.mlw`) and reporting the exact failing write site in `Ptx/RaceFree.lean` diagnostics.
+2. **Remaining ARM64 browser roots** (remaining memory-bound / unaligned multi-byte store-to-byte-slice patterns from `mallow-browser`).
+3. **Browser page-start guard adaptation** (`pageStartGuard` descriptor keep-list, socket receive, and shared-memory map before lock).
+4. **Longer-term (`WISHLIST.md`):** Extend `bounded(fuel)` cross-call termination to ARM64 & Wasm32; retire `lean_cert.blood` and `solver.blood` into Lean; scalar-to-SIMD equivalence in `Tv.lean`; Colab uncontended L4/A100/H100 benchmarks.

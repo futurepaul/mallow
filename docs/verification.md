@@ -2,9 +2,9 @@
 
 This is the ledger behind every safety claim in this repository. If another page says more than this one, this one wins.
 
-It describes the Wave 10 compiler on `main`. The counts and compiler behavior below were reproduced directly on this tree. Results from the live GPU, Apple and FFmpeg tests are quoted from the pages they link to.
+It describes the Wave 11 (Core Hardening) compiler on `main`. The counts and compiler behavior below were reproduced directly on this tree. Results from the live GPU, Apple and FFmpeg tests are quoted from the pages they link to.
 
-**In one paragraph.** `mallow build` runs a Lean-verified checker, inside the compiler, on the exact output it is about to write. That holds for `elf`, `staticlib`, `macho`, `wasm`, `ptx`, `spv`, `metal` and `wgsl`. If the check fails, nothing is written. Lean proves memory safety on every target, termination with `bounded(fuel)` on x86-64, ARM64 and Wasm32 (and unconditionally on all four GPU targets), concurrent-writer safety for `volatile` parameters on x86-64, ARM64 and Wasm32, constant-time noninterference for `secret` parameters on x86-64 and ARM64, global WW/RW and shared-memory barrier-epoch race freedom across all four GPU targets (and caller-bounded `par for` chunk disjointness on x86-64), value/struct-store equivalence for eligible x86-64 procedures (`MWT2` + `mallow export-lean`), classic BPF seccomp policy compilation, and multi-call Linux syscall guard trace safety. It does not prove that SIMD or floating-point results are right, that data-dependent GPU indices are race-free, or that the front end understood your source.
+**In one paragraph.** `mallow build` runs a Lean-verified checker, inside the compiler, on the exact output it is about to write. That holds for `elf`, `staticlib`, `macho`, `wasm`, `ptx`, `spv`, `metal` and `wgsl`. If the check fails, nothing is written. Lean proves memory safety on every target, x86-64 instruction-encoding determinism (`encode_eq_imp_step_eq`), lockstep IR-to-machine CFG translation validation (`Core/CfgTv.lean`) across x86-64, ARM64 and Wasm32 (covering loops, calls, slices, spills, globals, and scalar control flow / bounds / addresses inside x86-64 and ARM64 SIMD procedures, with transparent `tv: compared N/M procs` reporting), termination with `bounded(fuel)` on x86-64 (including across non-recursive calls), ARM64 and Wasm32 (and unconditionally on all four GPU targets), concurrent-writer safety for `volatile` parameters on x86-64, ARM64 and Wasm32, constant-time noninterference for `secret` parameters on x86-64 and ARM64, global WW/RW and shared-memory barrier-epoch race freedom across all four GPU targets (and caller-bounded `par for` chunk disjointness on x86-64), value/struct-store equivalence for eligible x86-64 procedures (`MWT2` + `mallow export-lean`), classic BPF seccomp policy compilation, and multi-call Linux syscall and GPU launch guard trace safety. It does not prove that SIMD lane values or floating-point arithmetic results are right, that unpartitioned data-dependent GPU store indices are race-free, or that the front end understood your source.
 
 ## Target × property
 
@@ -18,20 +18,21 @@ It describes the Wave 10 compiler on `main`. The counts and compiler behavior be
 
 | Property | x86-64 ELF | ARM64 ELF / Mach-O | Wasm32 | `--emit gas` x86-64 / ARM64 |
 | --- | :---: | :---: | :---: | :---: |
-| Output matches the checked code | P | P | P | —² |
+| Output matches the checked code | P (`encodeProc_sound`) | P | P | —² |
 | Loads and stores in bounds | P | P | R | F² |
 | No writes to read-only memory | P | P | P | F² |
 | No division fault | P | P | P / R | F² |
 | Return address and saved registers | P | P | n/a | F² |
 | Stack use is bounded | P | P | R | F² |
-| Terminates | P with `bounded(fuel)`, else —¹⁰ | P with `bounded(fuel)`, else —¹⁰ | P with `bounded(fuel)`, else —¹⁰ | — |
+| Terminates | P with `bounded(fuel)` (incl. non-rec calls), else —¹⁰ | P with `bounded(fuel)` (leaf), else —¹⁰ | P with `bounded(fuel)` (leaf), else —¹⁰ | — |
 | Concurrent memory (`volatile`) | P¹³ | P¹³ | P¹³ | — |
 | Constant-time (`secret`) | P¹⁴ | P¹⁴ | — | — |
 | No two threads write the same bytes | P⁵ (`par for` bounds) | n/a | n/a | F⁵ |
 | No thread reads what another writes | P⁵ (`par for` bounds) | n/a | n/a | F⁵ |
 | Buffer not reused during I/O | P⁷ | F | n/a | F |
-| Values & struct stores match the IR / Lean spec | P⁸ / T | T | T | T |
-| SIMD and float results match the source | T | T | T | T |
+| Scalar control flow, bounds, calls & values match IR (CFG-TV) | P¹⁵ / T | P¹⁵ / T | P¹⁵ / T | T |
+| Values & struct stores match Lean spec (`export-lean`) | P⁸ / T | T | T | T |
+| SIMD and float arithmetic results match the source | T | T | T | T |
 | A violated export `requires` traps | P⁸ / T | T | T | T |
 
 ### GPU
@@ -41,7 +42,7 @@ It describes the Wave 10 compiler on `main`. The counts and compiler behavior be
 | Output matches the checked code | P¹ (text) | P¹ (binary) | P¹ (text) | P¹ (text) |
 | Loads and stores in bounds | P³ | P³ | P³ | P³ |
 | No writes to read-only memory | P | P | P | P |
-| No division fault | P | n/a¹¹ | n/a¹¹ | n/a¹¹ |
+| No division fault | P | P¹¹ | P¹¹ | P¹¹ |
 | Terminates, with matching barriers | P⁴ | P⁴ | P⁴ | P⁴ |
 | No two invocations write the same bytes | P⁶ (global + shared epoch) | P⁶ (global + shared epoch) | P⁶ (global + shared epoch) | P⁶ (global + shared epoch) |
 | No invocation reads what another writes | P⁶ (global + shared epoch) | P⁶ (global + shared epoch) | P⁶ (global + shared epoch) | P⁶ (global + shared epoch) |
@@ -53,15 +54,16 @@ It describes the Wave 10 compiler on `main`. The counts and compiler behavior be
 3. This holds if the host meets the launch contract for [PTX](#ptx) or the [other formats](#spir-v-metal-and-wgsl).
 4. For each workgroup, for all lanes.
 5. `par for`, which only x86-64 has, proves in Lean (`checkObjectWithPolicy_par_for_sound`) that a worker given caller-supplied bounds `[lo, hi)` stays within its chunk; the host executor is trusted to launch disjoint chunks and join them.
-6. Shared across all four GPU formats via [`Core/RaceFree.lean`](../lean/MallowCert/Core/RaceFree.lean): proves global write-write, global read-write, and shared-memory barrier-epoch race freedom for static disjointness (and up to 3 workgroups or any exact `--launch grid.ptl1` on PTX). See [write races](#write-races) for excluded dynamic-index cases.
+6. Shared across all four GPU formats via [`Core/RaceFree.lean`](../lean/MallowCert/Core/RaceFree.lean): proves global write-write, global read-write, and shared-memory barrier-epoch race freedom for static disjointness (including bit-partitioned `(tid >> k, tid & (2^k - 1))` and 2D tiled indices, coherent immutable command reads on PTX, and up to 3 workgroups or any exact `--launch grid.ptl1` on PTX). See [write races](#write-and-read-write-races) for excluded dynamic-index cases.
 7. The Blood verifier decides which globals stay in flight. Completion of the I/O is assumed.
-8. For [eligible procedures](#return-values-on-x86-64) only (`MWT2` value, struct-store, `rodata` LUT, `mulhi`, and constant-loop graphs). Everything else is tested.
+8. For [eligible x86-64 procedures](#translation-validation-cfg-tv-and-return-values) (`MWT2` value, struct-store, `rodata` LUT, `mulhi`, void struct-mutating, and constant-loop graphs connected via `mallow export-lean` / `mallow diff-lean`). Everything else is tested.
 9. See [`requires` at the boundary](#requires-at-the-boundary).
-10. See [bounded execution](#bounded-and-hermetic-guests). Currently leaf-only (no calls).
-11. These formats refuse integer division.
+10. See [bounded execution](#bounded-and-hermetic-guests). Cross-call non-recursive fuel is proved on x86-64 (`bounded_module_export_terminates`); ARM64 and Wasm32 are currently leaf-only.
+11. Portable GPU formats (SPIR-V, Metal, WGSL) check shift bounds and guarded integer division.
 12. The WGSL text is validated by Naga; [`pkg/paint`](../pkg/paint/README.md) also translates its certified WGSL shader via Naga→SPIR-V and verifies 0-bit-diff execution on Vulkan 1.4 (RTX 5070 Ti). Browser WebGPU runtime execution is not yet automated.
 13. Marking a slice, pool or pointer parameter `volatile` proves memory safety when another thread or process concurrently overwrites its bytes between any two loads (`export_safe_concurrent`, `arm64_export_safe_concurrent`, `wasm_export_safe_concurrent`).
 14. Marking parameters `secret` proves architectural constant-time noninterference via shared [`Core/ConstTime.lean`](../lean/MallowCert/Core/ConstTime.lean) (`x86_const_time_sound`, `arm64_const_time_sound`): identical branch, memory-address, and division-operand traces for all confidential inputs (no calls or secret stack spills; ARM64 checks the whole object and supports `ptr<T>` stores). Speculative microarchitecture (Spectre) is not modeled.
+15. Shared across all three CPU/Wasm targets via [`Core/CfgTv.lean`](../lean/MallowCert/Core/CfgTv.lean) (`cfgTv_simulation`): proves scalar control flow, bounds, memory addresses, calls, spills, and return values match `MwIr` across loops, calls, and slices — including scalar control flow / bounds / addresses inside x86-64 and ARM64 SIMD procedures (vector payloads remain opaque). Every build prints `tv: compared N/M procs`; `--tv-report`, `--require-tv`, and `--require-tv-all` expose or enforce exact per-procedure coverage.
 
 Every cell assumes the caller passes valid, disjoint regions and the CPU has the declared features. `unsafe` code is outside every cell. "Terminates —" is literal: an infinite loop certifies on x86-64, ARM64 and Wasm32.
 
@@ -71,18 +73,19 @@ Static libraries hold the same checked object. The archive around it is not chec
 
 | Scope | Theorem | What acceptance means |
 | --- | --- | --- |
-| x86-64 ELF64 | `checkObjectWithPolicy_status_sound` and `ObjectCorrespondence.export_safe` in [`Object.lean`](../lean/MallowCert/Object.lean) | These bytes encode this module. From any entry state that meets the policy, every export stays safe for any number of steps and within its stack bound. |
+| x86-64 ELF64 & encoding determinism | `checkObjectWithPolicy_status_sound`, `ObjectCorrespondence.export_safe`, `encode_eq_imp_step_eq`, and `encodeProc_sound` in [`Object.lean`](../lean/MallowCert/Object.lean) and [`X86/EncodeSound.lean`](../lean/MallowCert/X86/EncodeSound.lean) | These bytes encode this module, any two checked instructions with identical encoded bytes/fixups/targets/annotations have identical `stepInsn` semantics, and from any entry state meeting the policy every export stays safe for any number of steps within its stack bound. |
+| Lockstep CPU/Wasm CFG translation validation | `cfgTv_simulation` ([`Core/CfgTv.lean`](../lean/MallowCert/Core/CfgTv.lean)), `x86_checkObject_cfg_tv_sound` ([`X86/CfgTv.lean`](../lean/MallowCert/X86/CfgTv.lean)), `arm64_checkObject_cfg_tv_sound` ([`Arm64/CfgTv.lean`](../lean/MallowCert/Arm64/CfgTv.lean)), `wasm_checkObject_cfg_tv_sound` ([`Wasm/CfgTvFfi.lean`](../lean/MallowCert/Wasm/CfgTvFfi.lean)) | Emitted x86-64 ELF, ARM64 ELF/Mach-O, and Wasm32 code simulates `MwIr` across loops, calls, slices, spills, globals, and (on x86-64 & ARM64) scalar control flow, bounds, and addresses inside opaque-vector SIMD procedures. |
 | x86-64 return values & specs | `tvCheckProc_sound`, `RunsFor.void_post`, `AuthenticatedProc.sound`, `CalleeSpec.callSafe`, `byteSlice_fold` in [`Tv.lean`](../lean/MallowCert/Tv.lean) and [`Spec.lean`](../lean/MallowCert/Spec.lean) | Emitted machine code matches the source `MWT2` graph (including struct stores, `rodata` LUTs, `mulhi`, void procs, and constant loops), returns only when `requires` hold, and links directly to external Lean 4 specifications. |
 | Return values in the ELF | `checkX86Tv_sound` in [`TvFfi.lean`](../lean/MallowCert/TvFfi.lean) | The code validated above is the exact code in the checked ELF object. |
-| Termination (`bounded(fuel)`) | `bounded_export_terminates` ([`Object.lean`](../lean/MallowCert/Object.lean)), `arm64_bounded_export_terminates` ([`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean)), `wasm_bounded_export_terminates` ([`WasmObject.lean`](../lean/MallowCert/WasmObject.lean)) | A leaf export marked `bounded(fuel)` halts cleanly within `(fuel + 1) × instructions` steps on x86-64, ARM64 (ELF & Mach-O) and Wasm32, with no fault or trap. |
+| Termination (`bounded(fuel)`) | `bounded_export_terminates` & `bounded_module_export_terminates` ([`Object.lean`](../lean/MallowCert/Object.lean)), `arm64_bounded_export_terminates` ([`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean)), `wasm_bounded_export_terminates` ([`WasmObject.lean`](../lean/MallowCert/WasmObject.lean)) | An export marked `bounded(fuel)` halts cleanly within its fuel step bound on x86-64 (including across non-recursive calls), ARM64 (leaf, ELF & Mach-O) and Wasm32 (leaf), with no fault or trap. |
 | Concurrent memory (`volatile`) | `export_safe_concurrent` ([`Object.lean`](../lean/MallowCert/Object.lean)), `arm64_export_safe_concurrent` ([`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean)), `wasm_export_safe_concurrent` ([`WasmObject.lean`](../lean/MallowCert/WasmObject.lean)) | Reads from `volatile` regions may observe arbitrary concurrent external mutations on every load without ever violating memory safety. |
 | Constant-time (`secret`) | `ct_trace_eq_of_low_equiv` ([`Core/ConstTime.lean`](../lean/MallowCert/Core/ConstTime.lean)), `x86_const_time_sound` ([`X86/CtSound.lean`](../lean/MallowCert/X86/CtSound.lean)), `arm64_const_time_sound` ([`Arm64/Sound.lean`](../lean/MallowCert/Arm64/Sound.lean)) | Branch directions, memory addresses and division operands are independent of `secret` inputs on x86-64 and ARM64. |
 | x86-64 `par for` & hermetic guests | `checkObjectWithPolicy_par_for_sound` and `hermetic_policy_sound` in [`Object.lean`](../lean/MallowCert/Object.lean) | `par for` workers stay inside caller-supplied chunk bounds `[lo, hi)`; `--hermetic` guests have no imports, I/O, unsafe code or writable globals. |
-| ARM64 ELF64 and Mach-O | `arm64_checkObject_sound` in [`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean) | Every reachable state, including nested calls (`mut` → read-only borrows allowed; `Safe.immutable_slice` takes an explicit read-only host-region hypothesis), can take a safe step or stops at an intended trap. Returns restore the frame. |
+| ARM64 ELF64 and Mach-O | `arm64_checkObject_sound` in [`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean) | Every reachable state, including bounds-checked NEON `ldr`/`str` Q and nested calls (`mut` → read-only borrows allowed; `Safe.immutable_slice` takes an explicit read-only host-region hypothesis), can take a safe step or stops at an intended trap. Returns restore the frame. |
 | Wasm32 | `checkWasmObject_sound` and `wasm_export_safe` in [`WasmObject.lean`](../lean/MallowCert/WasmObject.lean) | The bytes are canonical, every function is well typed, and whole-execution big-step safety holds across structured branches, nested calls, frame restoration, memory permissions, read-only byte preservation and explicit traps. |
-| GPU data-race freedom | `Core/RaceFree.lean` + `ptx_certify_sound` / `race_static_sound` / `checkPtxLaunch_sound` / `spirv_checkObject_sound` / `metal_checkObject_sound` / `wgsl_checkObject_sound` | Shared across PTX, SPIR-V, Metal and WGSL: proves global WW, global RW, and shared-memory barrier-epoch race freedom alongside bounds, read-only preservation, barrier uniformity and termination. |
+| GPU data-race freedom | `Core/RaceFree.lean` + `ptx_certify_sound` / `race_static_sound` / `checkPtxLaunch_sound` / `spirv_checkObject_sound` / `metal_checkObject_sound` / `wgsl_checkObject_sound` | Shared across PTX, SPIR-V, Metal and WGSL: proves global WW, global RW, and shared-memory barrier-epoch race freedom (including bit-partitioned, 2D tiled, and coherent immutable-command-read layouts) alongside bounds, read-only preservation, barrier uniformity and termination. |
 | Classic BPF seccomp policies | `compilePolicy_wf`, `compilePolicy_exact`, `compilePolicy_allow_sound`, `compilePolicy_no_prot_exec` in [`Core/SeccompBpf.lean`](../lean/MallowCert/Core/SeccompBpf.lean) | Any compiled policy (including `browserPagePolicy` and `pkg/jit`'s zero-exec filter, for any runtime `selfPid`) passes Linux cBPF bounds/DAG checks, matches the policy predicate exactly, and forbids `PROT_EXEC` on `mmap`/`mprotect`. |
-| Multi-call syscall guards | `guard_trace_safe` ([`Core/Guard.lean`](../lean/MallowCert/Core/Guard.lean)) and `x86_guard_module_trace_safe` ([`X86/Guard.lean`](../lean/MallowCert/X86/Guard.lean)) | Checked x86-64 guard exports (`0F 05` `syscall` against an audited 16-syscall Linux table) preserve private-`.bss` invariants, Lock-before-Read, and W^X across **any** arbitrary sequence of host calls. |
+| Multi-call syscall & GPU launch guards | `guard_trace_safe` ([`Core/Guard.lean`](../lean/MallowCert/Core/Guard.lean)), `gpu_launch_guard_trace_safe` ([`Core/GpuLaunchGuard.lean`](../lean/MallowCert/Core/GpuLaunchGuard.lean)), and `x86_guard_module_trace_safe` ([`X86/Guard.lean`](../lean/MallowCert/X86/Guard.lean)) | Checked x86-64 guard exports (`0F 05` `syscall` against an audited 16-syscall Linux table) preserve private-`.bss` invariants, Lock-before-Read, and W^X across **any** arbitrary sequence of host calls; `Core/GpuLaunchGuard` proves policy-bound GPU launch state-machine traces. |
 | Ownership tables and traces | `certifyProtocol_sound` in [`ProtocolFfi.lean`](../lean/MallowCert/ProtocolFfi.lean) | In every state a writer is alone. Each listed trace is permitted and leaves nothing outstanding. |
 | Calling conventions | `placeParams_no_overlap`, `placeParams_in_bounds` and others in [`Core/Abi.lean`](../lean/MallowCert/Core/Abi.lean) | Arguments never share a register or stack bytes, on SysV, Linux ARM64, Darwin ARM64 and Win64. |
 | Scalar and layout rules | `MallowCert.Lang` in [`Lang.lean`](../lean/MallowCert/Lang.lean) | Laws for promotion, casts, shifts, integer operations and data layout |
@@ -106,27 +109,29 @@ Static libraries hold the same checked object. The archive around it is not chec
 
 The two counts below measure different things, so we never quote one without the other.
 
-- **1,449 source declarations.** This counts every `theorem` written under `lean/MallowCert/`. Of these, 1,228 lines start with `theorem ` and the other 221 carry an attribute or modifier such as `@[simp]`, `private` or `protected`.
-- **20,818 audited environment theorems** (+ 75 `LeanSpecDemo` theorems). This also includes helper and equation theorems that Lean generates. It is a measure of audit coverage, not of how much we proved by hand. No theorem is counted by two audits.
+- **1,718 source declarations.** This counts every `theorem` written under `lean/MallowCert/`. Of these, 1,461 lines start with `theorem ` and the other 257 carry an attribute or modifier such as `@[simp]`, `private` or `protected`.
+- **23,307 distinct audited environment theorems** (24,821 summed across the 15 individual audits before subtracting 1,514 shared-module overlaps: `Core.RaceFree`'s 126 theorems are checked by all four GPU audits, `MallowCert.Lang`'s 396 theorems are checked by both `Audit` and `LangAudit`, and `Core.{Abi, Caps, ConstTime, DiffGraph}`'s 740 theorems are checked by both `Audit` and `CoreAudit`), plus **80 `LeanSpecDemo` theorems**. Environment totals include helper and equation theorems generated by Lean; they measure audit coverage, not hand-written proof count.
 
 | Audit | Environment theorems | Native `bv_decide` checks |
 | --- | ---: | ---: |
-| [x86-64](../lean/MallowCert/Audit.lean) | 9,239 | 132 |
-| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 3,246 | none allowed |
-| [PTX](../lean/MallowCert/PtxAudit.lean) | 2,206 | none allowed |
+| [x86-64](../lean/MallowCert/Audit.lean) | 9,927 | 132 |
+| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 4,367 | none allowed |
+| [PTX](../lean/MallowCert/PtxAudit.lean) | 2,607 | none allowed |
 | [Wasm32](../lean/MallowCert/WasmAudit.lean) | 1,651 | 4, also counted under x86-64 |
-| [Translation validation](../lean/MallowCert/TvAudit.lean) | 1,204 | 115 |
-| [SPIR-V](../lean/MallowCert/Spirv/Audit.lean) | 818 | none allowed |
-| [Shared core](../lean/MallowCert/Core/CoreAudit.lean) | 740 | none allowed |
-| [Syscall guard](../lean/MallowCert/GuardAudit.lean) | 613 | none allowed |
-| [Language rules](../lean/MallowCert/LangAudit.lean) | 396 | 31 |
+| [Return values & specs](../lean/MallowCert/TvAudit.lean) | 1,205 | 115 |
+| [SPIR-V](../lean/MallowCert/Spirv/Audit.lean) | 1,034 | none allowed |
+| [Shared core](../lean/MallowCert/Core/CoreAudit.lean) | 1,015 | none allowed |
+| [Syscall & GPU guards](../lean/MallowCert/GuardAudit.lean) | 730 | none allowed |
+| [x86-64 CFG-TV](../lean/MallowCert/X86/CfgTvAudit.lean) | 724 | none allowed |
+| [Language rules](../lean/MallowCert/LangAudit.lean) | 396 | 31, also counted under x86-64 |
 | [Seccomp BPF](../lean/MallowCert/SeccompAudit.lean) | 286 | none allowed |
+| [Wasm32 CFG-TV](../lean/MallowCert/Wasm/CfgTvAudit.lean) | 284 | none allowed |
+| [Metal](../lean/MallowCert/Metal/Audit.lean) | 220 | none allowed |
 | [Ownership protocols](../lean/MallowCert/ProtocolAudit.lean) | 218 | none allowed |
-| [Metal](../lean/MallowCert/Metal/Audit.lean) | 132 | none allowed |
-| [WGSL](../lean/MallowCert/Wgsl/Audit.lean) | 69 | none allowed |
-| **13 audits** | **20,818** | **278** |
+| [WGSL](../lean/MallowCert/Wgsl/Audit.lean) | 157 | none allowed |
+| **15 audits (distinct)** | **23,307** *(raw sum 24,821)* | **247 unique** *(+1 demo)* |
 
-**Axioms.** The audits fail the build on any axiom outside a fixed list. Nine of the thirteen audits allow **only** Lean's standard three (`propext`, `Classical.choice` and `Quot.sound`). Four (`Audit`, `WasmAudit`, `TvAudit`, `LangAudit`) also allow closed `bv_decide` checks, where a SAT certificate is checked by compiled native code instead of the Lean kernel (278 unique checks, adding Lean's compiler to what you trust for those four).
+**Axioms.** The audits fail the build on any axiom outside a fixed list. **Eleven of the fifteen audits** allow **only** Lean's standard three (`propext`, `Classical.choice` and `Quot.sound`). Four (`Audit`, `WasmAudit`, `TvAudit`, `LangAudit`) also allow closed `bv_decide` checks, where a SAT certificate is checked by compiled native code instead of the Lean kernel (247 unique checks across the 15 audits plus 1 in `LeanSpecDemo`, adding Lean's compiler to what you trust for those four).
 
 ## Which commands call Lean
 
@@ -144,7 +149,8 @@ The two counts below measure different things, so we never quote one without the
 | `pack` | Builds a multi-tier library. Lean checks every kernel in it. |
 | `check` | **The Blood front end only** |
 | `check --certify-inproc` | The front end, then the check that `build` runs. No artifact is written. For x86-64 it also replays [ownership traces](#ownership). |
-| `check --assumptions` | Lists every `unsafe` procedure and block, unresolved `extern proc`, host executor and I/O completion, plus GPU alignment preconditions. It does not list the rest of the [launch contract](#ptx). |
+| `check --assumptions` | Lists every `unsafe` procedure and block, unresolved `extern proc`, host executor and I/O completion, GPU alignment preconditions, and (when combined with `--certify-inproc`) any `uncompared-tv:` procedures skipped by CFG-TV. It does not list the rest of the [launch contract](#ptx). |
+| `export-lean` / `diff-lean` | `export-lean` writes a Lean 4 module embedding the certified x86-64 ELF and `MWT2` theorem hooks (supports `--only <name>` and internal procs). `diff-lean` differentially tests a Mallow proc against a Lean definition and shrinks counterexamples before proving. |
 
 `check` passing does not mean `build` will. For example, Lean's ARM64 checker rejects `t[j & 255]` after `requires t.len >= 256`, which its x86-64 checker accepts.
 
@@ -167,20 +173,21 @@ Know what you are getting:
 
 ## Limits by target
 
-### Return values on x86-64
+### Translation validation (CFG-TV and return values)
 
-`--emit elf` translates each eligible procedure's IR into a value graph and proves that the machine code returns the same value.
+All three CPU/Wasm targets (`x86-64`, `ARM64`, and `Wasm32`) run lockstep CFG-level IR-to-machine translation validation built on a single shared Lean engine ([`Core/CfgTv.lean`](../lean/MallowCert/Core/CfgTv.lean), `cfgTv_simulation`):
 
-- **Eligible:** integer and `bool` procedures without loops. They may use arithmetic, casts, branches, `select`, integer `min` and `max`, and `u64` or `i64` stack slots. On exports, `requires` clauses may compare integer parameters and constants.
-- **Not eligible:** anything that loads or stores through a buffer, loops, calls another procedure, uses SIMD or floating point, or has a `requires` clause about a length. Most kernels in [`pkg/`](../pkg/README.md) fall here.
-- **Skipping is silent.** The build output does not say which procedures were validated.
-- **The starting point is the IR.** [`tv_wire.blood`](../compiler/src/verify/tv_wire.blood) builds the graph and is trusted. Parsing, expansion and lowering are not covered.
+- **Eligible across all three targets:** integer, boolean, slice, pointer, pool, layout, and global procedures with arbitrary loops, internal calls (ABI call-return summaries preserving callee-saved registers and disjoint private spill slots), spills, and `rodata` loads. On x86-64 and ARM64, procedures containing SIMD instructions (`v128`/`v256`/`v512`, NEON, AVX2, AVX-512) are also compared for all scalar control flow, `.len` checks, bounds guards, memory addresses, calls, and spills while treating vector register payloads as opaque.
+- **Not eligible (skipped transparently):** scalar floating-point ABI procedures (`floating point`), procedures exceeding the direct-register ABI limit, stack-slot / local-storage / view procedures, or target-specific runtime guards.
+- **No silent skipping:** every certified `build`, `check --certify-inproc`, and `verify` prints `tv: compared N/M procs` (with skip-reason breakdown). Pass `--tv-report` to list every procedure and its status/reason, `--require-tv <proc>` (repeatable) or `--require-tv-all` to fail closed if any required procedure was not compared, or `--certify-inproc --assumptions` to surface `uncompared-tv:` lines.
+- **Return values & Lean specs on x86-64 (`MWT2`):** in addition to `X86/CfgTv`, `--emit elf` runs `Tv.lean` (`MWT2`) for pure/struct-mutating integer, `bool`, `rodata` LUT, `mulhi`, and constant-loop procedures, proving return values, struct stores, and exact `requires` trapping, and linking directly to external Lean 4 specs via `mallow export-lean` and `mallow diff-lean`.
+- **The starting point is the IR.** The IR serializer ([`x86_cfg_tv.blood`](../compiler/src/emit/x86_cfg_tv.blood), [`arm64_cfg_tv.blood`](../compiler/src/emit/arm64_cfg_tv.blood), [`wasm_cfg_tv.blood`](../compiler/src/emit/wasm_cfg_tv.blood), [`tv_wire.blood`](../compiler/src/verify/tv_wire.blood)) is trusted. Parsing, expansion and lowering are not covered.
 
-The x86-64 model treats SIMD results as arbitrary values. That is enough to prove memory safety, and it is why Lean says nothing about whether a SIMD kernel computes the right answer.
+The x86-64 and ARM64 models treat SIMD lane values and floating-point arithmetic results as opaque values. That proves memory safety and scalar control/address correspondence inside SIMD kernels, while leaving vector arithmetic correctness to differential tests.
 
 ### Bounded and hermetic guests
 
-- **`bounded(fuel)`** works on **x86-64, ARM64 (ELF & Mach-O) and Wasm32**. It charges one unit of a `u64` argument for each loop iteration and returns 0 when it runs out. Lean proves the step bound `(fuel + 1) × instructions` directly on the emitted machine code (`bounded_export_terminates`, `arm64_bounded_export_terminates`, `wasm_bounded_export_terminates`). Currently leaf-only (no calls, unsafe code, I/O, `requires` or `ensures`).
+- **`bounded(fuel)`** works on **x86-64 (including non-recursive calls via `bounded_module_export_terminates`), ARM64 (leaf, ELF & Mach-O) and Wasm32 (leaf)**. It charges one unit of a `u64` argument for each loop iteration and returns 0 when it runs out. Lean proves the step bound directly on the emitted machine code (`bounded_export_terminates`, `bounded_module_export_terminates`, `arm64_bounded_export_terminates`, `wasm_bounded_export_terminates`). Cannot combine with unsafe code, I/O, `requires` or `ensures`.
 - **`--hermetic`** (x86-64) refuses writable globals, externs, I/O and unsafe code, in the front end and again in Lean (`hermetic_policy_sound`). It does not limit time.
 - **Neither is a process sandbox.** [`pkg/jit`](../pkg/jit/README.md) runs guests inside a zero-`PROT_EXEC` Linux seccomp sandbox generated from Lean (`Core/SeccompBpf.lean` → `seccomp_gen.blood`), with `INT3` (`0xCC`) trap-filled pre-mapped slots, three-slice contracts (`CallShape.ThreeSlices`) and TOCTOU-hardened atomic `verify_and_publish`.
 
@@ -249,7 +256,7 @@ A violated `requires` on a safe export stops the program instead of running the 
 
 | Target | What happens |
 | --- | --- |
-| x86-64 | `ud2`. For [eligible procedures](#return-values-on-x86-64), Lean proves it traps on exactly the violating inputs. |
+| x86-64 | `ud2`. For [eligible procedures](#translation-validation-cfg-tv-and-return-values), Lean proves it traps on exactly the violating inputs. |
 | ARM64 | `brk #1` |
 | Wasm32 | `unreachable` |
 | GPU formats | **Nothing.** Buffer-length clauses become part of the launch contract. Scalar clauses are neither checked nor listed by `check --assumptions`. |
@@ -327,9 +334,9 @@ Register allocation, instruction selection, optimization and certificate generat
 ## Reproduce it
 
 ```sh
-./scripts/build.sh                              # builds Lean, runs all 13 audits, builds target/mallow
-grep -rh '^theorem ' lean/MallowCert | wc -l    # 1228
-grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc -l  # 1449
+./scripts/build.sh                              # builds Lean, runs all 15 audits, builds target/mallow
+grep -rh '^theorem ' lean/MallowCert | wc -l    # 1461
+grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc -l  # 1718
 target/mallow check --deny-unsafe --certify-inproc --assumptions examples/find_byte.mlw
 target/mallow build --deny-unsafe --emit elf examples/find_byte.mlw -o /tmp/find.o
 target/mallow verify /tmp/find.o --against examples/find_byte.mlw

@@ -235,7 +235,7 @@ export proc zero(dst: mut slice<u8>) {
 
 - Masks are written `{tail}` to merge and `{tail} {z}` to zero.
 - Safe code may use an allowlist of instructions. Anything else is `E0302`, or `E0701` from Lean.
-- **ARM64:** safe procs reject NEON memory operands such as `ldr q, [s.ptr + i]`. Write scalar loops there.
+- **ARM64:** safe procs support bounds-checked NEON `ldr`/`str` Q memory operands, 27 NEON vector ops, `+dotprod` (`udot`/`usdot`), `+i8mm`, and `+aes`/`+sha2` crypto instructions.
 - End with `vzeroupper;` when you used `v256` or `v512`.
 
 ## Inline procs
@@ -264,7 +264,7 @@ requires dst.len >= 32
 }
 ```
 
-`mut` parameters write back to the caller's lease. `const n: u32` must be known at compile time.
+`mut` parameters write back to the caller's lease (including `mut u32x4`, `mut f32x4`, and `mut tab: [T; N]`). `const n: u32` must be known at compile time. An `inline proc` that returns void may also take a trailing block parameter `body: block(...)` invoked with `each_tile(cols) |tile| { … }`.
 
 ## Many targets
 
@@ -327,7 +327,7 @@ requires x.len >= y.len
 
 - `fuel` is a `u64` parameter passed in a register. Each loop iteration costs one unit, and the proc returns 0 when it has none left.
 - Return something that is never 0 when it finishes, so the caller can tell the two apart. See [`hermetic_fuel.mlw`](../examples/hermetic_fuel.mlw).
-- x86-64 only. It must be a leaf: no calls except `inline proc`, no unsafe code, no I/O. It can't have `requires` or `ensures`, and can't write to `fuel`.
+- Works on x86-64 (including non-recursive calls to other `bounded` helpers), ARM64 (leaf procs) and Wasm32 (leaf procs). No unsafe code, no I/O, no `requires` or `ensures`, and cannot write to `fuel`.
 
 ## Laws
 

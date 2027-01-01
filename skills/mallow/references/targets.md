@@ -8,11 +8,11 @@
 
 | Output | Command | Lean checks | `verify` reads it |
 | --- | --- | --- | :---: |
-| x86-64 ELF64 `.o` | `--emit elf` | Machine code, stack, saved registers, and integer return values where it can | yes |
+| x86-64 ELF64 `.o` | `--emit elf` | Machine code, encoding determinism, stack, saved registers, CFG-TV (incl. SIMD scalar), and `MWT2` return values | yes |
 | x86-64 or ARM64 static library `.a` | `--emit staticlib` | The object inside | no |
-| ARM64 ELF64 `.o` | `--target arm64 --emit elf` | Machine code, stack, saved registers, `bounded(fuel)`, `volatile`, `secret` | yes |
+| ARM64 ELF64 `.o` | `--target arm64 --emit elf` | Machine code, stack, saved registers, CFG-TV (incl. SIMD scalar), `bounded(fuel)`, `volatile`, `secret` | yes |
 | ARM64 Mach-O `.o` | `--target arm64 --emit macho` | The same, for macOS | yes |
-| Wasm32 `.wasm` | `--emit wasm` | Module bytes, bounds guards, `bounded(fuel)`, `volatile` | yes |
+| Wasm32 `.wasm` | `--emit wasm` | Module bytes, bounds guards, CFG-TV, `bounded(fuel)`, `volatile` | yes |
 | NVIDIA `.ptx` | `--emit ptx` | PTX text: bounds, termination, barriers, global WW/RW & shared-epoch races | yes |
 | Vulkan SPIR-V `.spv` | `--emit spv` | SPIR-V binary: bounds, termination, barriers, global WW/RW & shared-epoch races | no |
 | Metal `.metal`, WebGPU `.wgsl` | `--emit metal`, `--emit wgsl` | Shader text: bounds, termination, barriers, global WW/RW & shared-epoch races | no |
@@ -44,7 +44,8 @@ The two words of a slice are placed one by one, so a slice can be split between 
 ## ARM64
 
 - One source builds for both `--emit elf` and `--emit macho`.
-- Scalar code, layouts and pools certify. NEON memory operands in safe procs do not.
+- Scalar code, layouts, pools, hardware crypto (`+aes`, `+sha2`), and NEON SIMD (`ldr`/`str` Q, 27 NEON ops, `+dotprod`, `+i8mm`) certify in safe procs.
+- CFG-TV compares scalar control flow, bounds, calls, spills, and addresses (including inside NEON procs) against the IR on both ELF64 and Mach-O.
 - The checker learns less than x86-64's from a masked index: it rejects `t[j & 255]` after `requires t.len >= 256`. Write `t[j % t.len]`, or guard the masked value with an `if`.
 - `--allow-unsafe` works for ELF, Mach-O and static libraries.
 
@@ -60,11 +61,10 @@ SPIR-V, Metal and WGSL accept less than PTX. The file must have:
 - exactly one `gpu proc`, with only storage-buffer parameters. No scalars: put them in a buffer.
 - `u32` or `f32` elements, or a `layout` of only those
 - `.x` of the built-in IDs, `shared` arrays of `u32`, `barrier()` and the five `u32` atomics
-- structured `if`, and `for k in a..b` with at most one value carried between iterations
-- `+ - *`, `& | ^`, shifts by a constant, comparisons, and `/` on `f32`
-- no integer `/` or `%`, `select`, `min`, conversions such as `f32(i)`, or math functions
-- no early `return`, helper calls, `while`, vec4 or Tensor Cores
-- a value set inside an `if` can't be read after it. Store to a buffer or `shared` array in each branch.
+- structured `if` (including values merged out of `if`/`else`), scalar `inline proc` returns, and `for k in a..b` with at most one value carried between iterations
+- `+ - *`, `& | ^`, checked shifts and guarded integer division, comparisons, and `/` on `f32`
+- no `select`, `min`, conversions such as `f32(i)`, or math functions
+- no early `return`, non-inline helper calls, `while`, vec4 or Tensor Cores
 
 | Limit | SPIR-V | Metal | WGSL |
 | --- | ---: | ---: | ---: |

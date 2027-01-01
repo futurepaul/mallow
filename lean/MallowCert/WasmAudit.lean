@@ -6,6 +6,8 @@ namespace MallowCert.Wasm
 
 #print axioms wasm_encode_eq_imp_step_eq
 #print axioms wasm_checked_step_eq
+#print axioms wasm_bounded_export_terminates
+#print axioms wasm_bounded_calls_acyclic
 
 private def scalar (args : List WasmValType) (ret : WasmValType) : Contract :=
   { sig := ⟨args, some ret⟩ }
@@ -171,6 +173,57 @@ private def fuelRun (fuel : Nat) : Exec (Option WasmMachine) := do
 
 #guard (fuelRun 0 matches .ok (some { stack := [⟨.i64,0⟩], done := true, .. }))
 #guard (fuelRun 5 matches .ok (some { stack := [⟨.i64,0⟩], done := true, .. }))
+
+-- Repin the complete three-body certificate, including mutations of the
+-- deepest helper. Index 0 calls either 2 directly or 1 which calls 2.
+private def callsWire : ByteArray :=
+  let contract : Bytes := [0x60,1,0x7e,1,0x7e,0,0]
+  ⟨([0x4d,0x57,0x50,2,16] ++ uleb 65536 ++ [3] ++ contract ++ contract ++ contract ++
+    [1,1,120,0,0,1,0,0,0,0,0]).toArray⟩
+
+private def callsSample (target : Nat) (body : List WasmInsn) : WasmModule :=
+  ⟨16,[⟨fuelSig,.i64 :: scratchTypes,[.get 0,.set 1,.get 0,.call target,.end]⟩,
+    ⟨fuelSig,scratchTypes,[.get 0,.call 2,.end]⟩,
+    ⟨fuelSig,scratchTypes,body⟩],[("x",0)],[]⟩
+
+private def callsStatus (body : List WasmInsn) (target := 1) :=
+  let m := callsSample target body
+  checkWasmObjectStatus callsWire (certWire m) (encode m)
+
+private def increment : List WasmInsn := [.get 0,.iconst .w64 1,.bin .w64 .add,.end]
+
+private def callsRun (target : Nat) : Exec (Option WasmMachine) := do
+  let m := callsSample target increment
+  let s ← start m (initialMemory m) "x" [word .w64 5]
+  run m s (Fuel.passCost m s.f * (5+1))
+
+#guard callsStatus increment 2 == 0
+#guard callsStatus increment == 0
+#guard (callsRun 2 matches .ok (some { stack := [⟨.i64,6⟩], calls := [], done := true, .. }))
+#guard (callsRun 1 matches .ok (some { stack := [⟨.i64,6⟩], calls := [], done := true, .. }))
+#guard callsStatus ([.loop,.br 0,.end] ++ increment) == 1
+#guard callsStatus [.get 0,.call 1,.end] == 1
+#guard callsStatus [.get 0,.call 2,.end] == 1
+#guard callsStatus [.get 0,.call 3,.end] == 1
+#guard callsStatus [.unreachable,.end] == 1
+#guard callsStatus [.get 0,.get 0,.quot .w64 .divU true,.end] == 1
+
+-- Even an unrelated cycle is forbidden. An unrelated loop is harmless.
+private def unusedStatus (body : List WasmInsn) :=
+  let m := callsSample 2 increment
+  let m := {m with funcs := m.funcs.set 1 ⟨fuelSig,scratchTypes,body⟩}
+  checkWasmObjectStatus callsWire (certWire m) (encode m)
+
+#guard unusedStatus [.get 0,.call 1,.end] == 1
+#guard unusedStatus ([.loop,.br 0,.end] ++ increment) == 0
+
+-- Insert a real function import ("m"."g", type 0) after the type section.
+-- The canonical object format only permits defined functions.
+#guard (let m := callsSample 1 increment
+        let bs := (encode m).toList
+        let offset := 10 + (bs[9]?.getD 0).toNat
+        let imported := bs.take offset ++ [2,7,1,1,109,1,103,0,0] ++ bs.drop offset
+        checkWasmObjectStatus callsWire (certWire m) ⟨imported.toArray⟩ == 1)
 
 private def sharedWire (row : Bytes) :=
   protectedWire [2,0x7f,0x7f,1,0x7f,0,1,0,0,0,1] row

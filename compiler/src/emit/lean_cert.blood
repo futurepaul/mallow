@@ -9,6 +9,7 @@ pub enum CertMode {
 /// Certificate and, once Lean accepts it, the object it describes.
 pub struct LeanCertReport {
     pub certified_procs: Vec<str>
+    pub cfg: X86CfgReport = X86CfgReport {}
     pub skipped_unsafe: Vec<str>
     pub cert_wire: Vec<u8>
     /// The exact module stack bound serialized in cert_wire, including
@@ -444,7 +445,10 @@ pub fn certify_with_policy(
         .Ok(bytes) => bytes
         .Err(e) => return .Err(CertError { message: e.message })
     }
-    let status = mallow.verify.check_object_wire_inproc(policy, report.cert_wire, elf)
+    report.cfg = x86_cfg_report(xm) catch { e => return .Err(e) }
+    // The combined FFI checks the identical object policy and the CFG
+    // against one decoding of the final ELF certificate.
+    let status = mallow.verify.check_x86_cfg_tv_inproc(report.cfg.wire(), policy, report.cert_wire, elf)
     if !(status is .Ok) { return .Err(CertError { message: mallow.verify.mach_check_error(status) }) }
     if !mixed { report.verified_elf = .Some(move elf) }
     .Ok(move report)
@@ -554,10 +558,12 @@ priv fn build_proc_cert(
             }
         }
     }
+    let cyclic: Vec<bool> = Vec.filled(n, false)
     if n > 0 {
         let color: Vec<u8> = Vec.filled(n, 0u8)
         let dfs_node: Vec<u64> = [0]
         let dfs_edge: Vec<u64> = [0]
+        let finished: Vec<u64> = []
         color[0] = 1
         while !dfs_node.is_empty() {
             let top = dfs_node.len() - 1
@@ -575,8 +581,32 @@ priv fn build_proc_cert(
                 }
             } else {
                 color[u] = 2
+                finished.push(u)
                 dfs_node.truncate(top)
                 dfs_edge.truncate(top)
+            }
+        }
+        // Reverse finishing order on the transpose gives the exact cyclic
+        // components, including irreducible loops and rotated latches.
+        if is_loop_header.contains(true) {
+            let pred: Vec<Vec<u64>> = Vec.filled(n, [])
+            for u in 0..n { for v in succ_list[u] { pred[v].push(u) } }
+            while !finished.is_empty() {
+                let root = finished.pop() ?? break
+                if color[root] != 2 { continue }
+                color[root] = 0
+                let component: Vec<u64> = [root]
+                let head = 0u64
+                while head < component.len() {
+                    let v = component[head]
+                    head += 1
+                    for u in pred[v] {
+                        if color[u] == 2 { color[u] = 0; component.push(u) }
+                    }
+                }
+                if component.len() > 1 || succ_list[root].contains(root) {
+                    for pc in component { cyclic[pc] = true }
+                }
             }
         }
     }
@@ -627,6 +657,10 @@ priv fn build_proc_cert(
                 for pc in 0..n {
                     if split[pc] || !(insns[pc] is .Jcc { .. }) { continue }
                     if insns[pc] is .Jcc { cond, .. } && invs[pc] is .Some(st) && forgets_bound(st, cond) {
+                        // A loop may need the refinement even on a currently
+                        // impossible edge. For example sp > 0 guards sp - 1
+                        // on the latch. Only pinned inputs are loop invariant.
+                        if cyclic[pc] && st.flags is .CmpImm { lhs, .. } && !is_pinned_vid(lhs, min_next_val) { continue }
                         split[pc] = true
                         anchor[pc] = true
                         found.push(pc)
@@ -682,7 +716,12 @@ priv fn build_proc_cert(
                 if plain.diffs != sc.1.diffs { anchor[tgt] = true }
             }
             let post = if anchor[tgt] { prune_cert_abs(move sc.1, result) } else { move sc.1 }
-            if split[tgt] { post = split_compared(move post) }
+            // A split is a candidate from the previous fixed point. Widening
+            // may have made both edges feasible again. Keep the register and
+            // its flags tied whenever this incoming state needs refinement.
+            if split[tgt] && insns[tgt] is .Jcc { cond, .. } && forgets_bound(post, cond) {
+                post = split_compared(move post)
+            }
             let changed = false
             match invs[tgt].clone() {
                 .None => {

@@ -251,8 +251,8 @@ uint64_t mw_cert_decode_mach_stream(const uint8_t *data, size_t len) {
 
 typedef uint32_t tv_check(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg);
 typedef lean_obj_res tv_explain(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg);
-extern tv_check mw_lean_check_arm64_cfg_tv, mw_lean_check_x86_tv;
-extern tv_explain mw_lean_explain_arm64_cfg_tv, mw_lean_explain_x86_tv;
+extern tv_check mw_lean_check_x86_cfg_tv, mw_lean_check_arm64_cfg_tv, mw_lean_check_x86_tv;
+extern tv_explain mw_lean_explain_x86_cfg_tv, mw_lean_explain_arm64_cfg_tv, mw_lean_explain_x86_tv;
 
 static uint32_t check_tv(tv_check *check, tv_explain *explain, const char *missing,
                          const uint8_t *tv, size_t tv_len, const uint8_t *policy, size_t policy_len,
@@ -280,6 +280,14 @@ uint32_t mw_cert_check_arm64_cfg_tv(const uint8_t *tv, size_t tv_len,
                                     const uint8_t *object, size_t object_len) {
     return check_tv(mw_lean_check_arm64_cfg_tv, mw_lean_explain_arm64_cfg_tv, "missing A6T1",
                     tv, tv_len, policy, policy_len, wire, wire_len, object, object_len);
+}
+
+uint32_t mw_cert_check_x86_cfg_tv(const uint8_t *tv, size_t tv_len,
+                              const uint8_t *policy, size_t policy_len,
+                              const uint8_t *wire, size_t wire_len,
+                              const uint8_t *elf, size_t elf_len) {
+    return check_tv(mw_lean_check_x86_cfg_tv, mw_lean_explain_x86_cfg_tv, "missing X6T1",
+                    tv, tv_len, policy, policy_len, wire, wire_len, elf, elf_len);
 }
 
 uint32_t mw_cert_check_x86_tv(const uint8_t *tv, size_t tv_len,

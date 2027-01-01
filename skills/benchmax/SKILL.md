@@ -98,4 +98,4 @@ Speedup ___× [___, ___] paired 95% CI | seed ___ | raw samples + errors ___
 CPU/GPU, OS, load ___ | tool versions + flags ___ | replay command ___
 ```
 
-Run [`skills/benchmax/check.sh`](check.sh) after changing this skill or the compiler. Set `MALLOW` to select the binary. The check uses Python 3 and, on x86-64 Linux, a C compiler.
+From a clone, run [`bash skills/benchmax/check.sh`](check.sh) after changing this skill or the compiler. Set `MALLOW` to select the binary. The check uses Python 3 and `cc` for the native guard-page tests on x86-64 Linux and Apple Silicon macOS.

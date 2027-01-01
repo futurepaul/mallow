@@ -49,20 +49,65 @@ offline build --deny-unsafe --emit elf -o masked.o masked.mlw
 offline verify masked.o --against masked.mlw
 
 # Run the existing C oracle against the exact verified object and a safe wrong answer.
-if [[ $(uname -sm) == 'Linux x86_64' ]]; then
-    cp kernel.h add_bytes.h
-    host() {
-        cc -std=c11 -O2 -I. "$skill/../../examples/interop/c/main.c" "$1" kernel_abi.s -o demo
-    }
-    host kernel.o
+oracle() {
+    local object=$1 format=$2 first_bad_length=$3
+    shift 3
+    local host=(cc -std=c11 -O2 -I. "$@" "$skill/../../examples/interop/c/main.c" kernel_abi.s -o demo)
+    "${host[@]}" "$object"
     ./demo
-    sed 's/a\[i\] + b\[i\]/a[i] - b[i]/g' kernel.mlw > wrong.mlw
-    offline build --deny-unsafe --emit elf -o wrong.o wrong.mlw
-    host wrong.o
+    offline build --deny-unsafe --emit "$format" -o wrong.o wrong.mlw
+    "${host[@]}" wrong.o
     if ./demo >result 2>&1; then fail 'accepted subtraction for addition'; fi
-    grep -Fq 'FAIL add_bytes n=' result || { cat result >&2; fail 'wrong parity failure'; }
+    grep -Fq "FAIL add_bytes n=$first_bad_length " result || { cat result >&2; fail 'wrong parity failure'; }
     echo 'parity: caught certified wrong answer'
-else
-    echo 'SKIP C oracle (needs Linux x86-64)'
-fi
+}
+
+case $(uname -sm) in
+    'Linux x86_64')
+        cp kernel.h add_bytes.h
+        sed 's/a\[i\] + b\[i\]/a[i] - b[i]/g' kernel.mlw > wrong.mlw
+        oracle kernel.o elf 1
+        ;;
+    'Darwin arm64')
+        cat > neon.mlw <<'MLW'
+target arm64;
+
+export proc add_bytes(dst: mut slice<u8>, a: slice<u8>, b: slice<u8>) {
+  if dst.len != a.len { return; }
+  if dst.len != b.len { return; }
+  lease i: u64 = 0;
+  if dst.len >= 16 {
+    lease last: u64 = dst.len - 16;
+    lease x: v128;
+    lease y: v128;
+    while i <= last {
+      ldr x, [a.ptr + i];
+      ldr y, [b.ptr + i];
+      add x.16b, x.16b, y.16b;
+      str x, [dst.ptr + i];
+      i += 16;
+    }
+  }
+  while i < dst.len {
+    dst[i] = a[i] + b[i];
+    i += 1;
+  }
+}
+MLW
+        sed -n '/^export proc find_byte(/,$p' kernel.mlw >> neon.mlw
+        offline build --deny-unsafe --require-tv-all --emit macho --assumptions \
+            --c-header add_bytes.h --c-abi-asm neon_abi.s -o neon.o neon.mlw
+        offline verify neon.o --against neon.mlw
+
+        # The fingerprint sidecar uses ELF directives even for Mach-O.
+        # Keep the generated constants and give C symbols Darwin's leading _.
+        sed -e 's/^\.section \.rodata$/.const/' -e '/^\.section /d' \
+            -e '/^\.type /d' -e '/^\.size /d' -e 's/__mw_abi_/___mw_abi_/g' \
+            neon_abi.s > kernel_abi.s
+        # Mutate only the vector loop. The first wrong answer must be at 16 bytes.
+        sed 's/add x\.16b/sub x.16b/' neon.mlw > wrong.mlw
+        oracle neon.o macho 16 -D_DARWIN_C_SOURCE
+        ;;
+    *) echo 'SKIP C oracle (needs Linux x86-64 or Apple Silicon macOS)' ;;
+esac
 echo "benchmax: $commands documented commands, ELF and PTX verified, broken tail rejected"

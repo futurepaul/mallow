@@ -8,6 +8,8 @@ namespace MallowCert.Arm64
 #print axioms Cfg.status_guarantees
 #print axioms Cfg.sourceAddress_ok
 #print axioms Cfg.apart_of_region
+#print axioms Cfg.callApart_sound
+#print axioms Cfg.sub_bound
 #print axioms exclude_sound
 #print axioms nonnegCap_sound
 #print axioms select_sound
@@ -27,7 +29,7 @@ private def carries (d : R) :=
     ⟨[],[],.br ⟨1,[(1,0)]⟩⟩,
     ⟨[1],[.call none "step" []],.br ⟨1,[(1,1)]⟩⟩]⟩
   checkArm64CfgTv ir #[.mov .w64 d .x0,.bl "step",.b (-1)]
-    ⟨0,3,#[⟨0,[(0,.reg .x0)]⟩,⟨1,[(1,.reg d)]⟩],#[]⟩
+    ⟨⟨0,3,#[⟨0,[(0,.reg .x0)]⟩,⟨1,[(1,.reg d)]⟩],#[]⟩,[],[]⟩
 
 theorem keep_rejects_x0 : carries .x0 = false := by decide +kernel
 theorem three_rejects_x8 : carries .x8 = false := by decide +kernel
@@ -38,7 +40,7 @@ private def tracks (d : R) :=
     ⟨[],[],.br ⟨1,[(2,0),(3,1)]⟩⟩,
     ⟨[2,3],[],.br ⟨1,[(2,2),(3,3)]⟩⟩]⟩
   checkArm64CfgTv ir #[.mov .w64 .x25 .x0,.mov .w64 d .x1,.b 0]
-    ⟨0,3,#[⟨0,[(0,.reg .x0),(1,.reg .x1)]⟩,⟨2,[(2,.reg .x25),(3,.reg d)]⟩],#[]⟩
+    ⟨⟨0,3,#[⟨0,[(0,.reg .x0),(1,.reg .x1)]⟩,⟨2,[(2,.reg .x25),(3,.reg d)]⟩],#[]⟩,[],[]⟩
 
 theorem tracks_half_rejects_x25 : tracks .x25 = false := by decide +kernel
 example : tracks .x26 = true := by decide +kernel
@@ -48,14 +50,14 @@ private def updateLoop (alu : Alu) (src : R) :=
     ⟨[],[],.br ⟨1,[(1,0)]⟩⟩,
     ⟨[1],[.binop 2 (.alu .add .w64) 1 1],.br ⟨1,[(1,2)]⟩⟩]⟩
   checkArm64CfgTv ir #[.alu alu .w64 .x8 .x0 .x0,.mov .w64 .x0 src,.b (-2)]
-    ⟨0,3,#[⟨0,[(0,.reg .x0)]⟩,⟨0,[(1,.reg .x0)]⟩],#[]⟩
+    ⟨⟨0,3,#[⟨0,[(0,.reg .x0)]⟩,⟨0,[(1,.reg .x0)]⟩],#[]⟩,[],[]⟩
 
 theorem rejects_dropped_copy : updateLoop .add .x0 = false := by decide +kernel
 theorem rejects_bad_alu : updateLoop .sub .x8 = false := by decide +kernel
 example : updateLoop .add .x8 = true := by decide +kernel
 
 private def oneSpill : Cfg.Cert :=
-  ⟨0,4,#[⟨0,[(0,.reg .x0),(1,.reg .x1)]⟩],#[some (.frameSlot 0)]⟩
+  ⟨⟨0,4,#[⟨0,[(0,.reg .x0),(1,.reg .x1)]⟩],#[some (.frameSlot 0)]⟩,[],[]⟩
 
 -- The last byte of a private word still belongs to that word. The actual
 -- machine address check succeeds, but the frame condition must fail.
@@ -65,6 +67,9 @@ theorem rejects_overlapping_store :
   intro h
   exact (by decide +kernel : ¬ (23 + 1 ≤ 16 + 8*0 ∨ 16 + 8*0 + 8 ≤ 23))
     (h (by decide) rfl 23 (by decide +kernel) 0 (by decide +kernel))
+
+theorem outgoing_last_byte_overlaps : Cfg.callApart oneSpill [(7,1)] = false := by decide +kernel
+theorem outgoing_next_byte_disjoint : Cfg.callApart oneSpill [(8,1)] = true := by decide +kernel
 
 private def overwrite (d : R) :=
   let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[],.ret (some 0)⟩]⟩

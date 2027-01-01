@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # End-to-end reproducible benchmark suite for Lean-certified Mallow-accelerated bgrep:
-#   Part A: Unmodified stock bgrep vs SAME bgrep (+ surgical Mallow loop) vs stock rg
+#   Part A: Unmodified stock bgrep vs SAME bgrep (+ surgical Mallow loop) vs optional kgrep vs stock rg
 #   Part B: Resident-VRAM ("DO NOT EVICT") GPU escalation inside the same bgrep binary
 #
 # Usage:
-#   BLOOD_SRC=/path/to/blood-0.0.28 [BLOOD=blood] [MALLOW=mallow] [RG=rg] [RUNS=31] ./run_bench.sh
+#   BLOOD_SRC=/path/to/blood-0.0.28 [BLOOD=blood] [MALLOW=mallow] [RG=rg] [KGREP_BIN=/path/to/kgrep] [RUNS=31] ./run_bench.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,7 +12,9 @@ BLOOD_SRC="${BLOOD_SRC:?Set BLOOD_SRC to a clean Blood 0.0.28+ checkout (never m
 BLOOD="${BLOOD:-$(command -v blood)}"
 MALLOW="${MALLOW:-$(command -v mallow)}"
 RG="${RG:-$(command -v rg)}"
+KGREP_BIN="${KGREP_BIN:-$(command -v kgrep 2>/dev/null || true)}"
 RUNS="${RUNS:-31}"
+SKIP_GPU="${SKIP_GPU:-0}"
 KEEP_WORKDIR="${KEEP_WORKDIR:-0}"
 
 WORKDIR="${WORKDIR:-$(mktemp -d "${TMPDIR:-/tmp}/mallow-bgrep-bench.XXXXXX")}"
@@ -29,6 +31,12 @@ echo "=== 1. Environment ==="
 echo "WORKDIR=$WORKDIR"
 echo "BLOOD=$BLOOD ($("$BLOOD" --version 2>&1 | head -n 1))"
 echo "RG=$RG ($("$RG" --version | head -n 1))"
+if [ -n "$KGREP_BIN" ] && [ -x "$KGREP_BIN" ]; then
+    echo "KGREP_BIN=$KGREP_BIN ($("$KGREP_BIN" --version 2>&1 | head -n 1))"
+else
+    KGREP_BIN=""
+    echo "KGREP_BIN=<not found; running 3-way race>"
+fi
 uname -srm
 lscpu | grep -E "Model name|Core\(s\)|Thread\(s\)|L3 cache" || true
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null || echo "GPU: none"
@@ -170,32 +178,40 @@ if [ "$GOT_SHA" != "5cd8bb327d8124c941add4ff761722957628528ea7ac02b142b62b2ff626
 fi
 
 echo ""
-echo "=== 7. Part A — Parity & Three-Way CPU Race ($RUNS paired randomized runs) ==="
-python3 - "$WORKDIR" "$RG" "$RUNS" <<'PY'
+if [ -n "$KGREP_BIN" ]; then
+    echo "=== 7. Part A — Parity & Four-Way CPU Race ($RUNS paired randomized runs) ==="
+else
+    echo "=== 7. Part A — Parity & Three-Way CPU Race ($RUNS paired randomized runs) ==="
+fi
+python3 - "$WORKDIR" "$RG" "$KGREP_BIN" "$RUNS" <<'PY'
 import sys, os, time, random, statistics, subprocess, tempfile
 
-WDIR, RG, N = sys.argv[1], sys.argv[2], int(sys.argv[3])
+WDIR, RG, KGREP, N = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 STOCK = os.path.join(WDIR, "bgrep-stock")
 MALLOW = os.path.join(WDIR, "bgrep-mallow")
 LOG = os.path.join(WDIR, "corpus", "log50m.txt")
 TREE = os.path.join(WDIR, "corpus", "tree")
 SRC = [os.path.join(WDIR, "std"), os.path.join(WDIR, "pkg"), os.path.join(WDIR, "apps")]
 env = dict(os.environ, BGREP_NO_CACHE="1")
+env.pop("MALLOW_BGREP", None)
+env.pop("MALLOW_CPU_TIER", None)
 
 def run_full(cmd, e=env):
     p = subprocess.run(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return p.returncode, p.stdout
 
-# Edge-case parity across short/unterminated tails and all dispatch tiers
+# Edge-case parity across short/unterminated tails (0, 1, 63, 64, 65, 129 B) and all dispatch tiers
 with tempfile.TemporaryDirectory() as td:
     edges = [
-        ("empty.txt", b""),
+        ("empty_0.txt", b""),
+        ("one_byte_1.txt", b"Z"),
         ("short_no_nl.txt", b"ERROR"),
         ("short_hit_tail.txt", b"foo\nbar ERROR"),
         ("dense_multi.txt", b"INFO INFO INFO\nERROR ERROR\n2026-12-10 2026-12-10"),
         ("unterm_63.txt", b"a"*55 + b"NEEDLE_A"),
         ("unterm_64.txt", b"a"*56 + b"NEEDLE_A"),
         ("unterm_65.txt", b"a"*57 + b"NEEDLE_A"),
+        ("unterm_129.txt", b"a"*121 + b"NEEDLE_A"),
         ("single_char.txt", b"Z\nZ\nZZZ\nno\nZ"),
     ]
     for fn, data in edges:
@@ -206,10 +222,15 @@ with tempfile.TemporaryDirectory() as td:
             args = ["--no-config", "-j1", "-c", q, fp]
             rs = run_full([STOCK] + args)
             rr = run_full([RG] + args)
+            assert rs == rr, f"Stock vs rg edge parity failure: {fn} {q}"
+            if KGREP:
+                rk = run_full([KGREP] + args)
+                assert rs == rk, f"Stock vs kgrep edge parity failure: {fn} {q}"
             for e_test in [env, dict(env, MALLOW_CPU_TIER="avx2"), dict(env, MALLOW_CPU_TIER="base"), dict(env, MALLOW_BGREP="0")]:
                 rm = run_full([MALLOW] + args, e_test)
-                assert rs == rm == rr, f"Edge parity failure: {fn} {q}"
-print("EDGE-CASE & TIER PARITY: PASS (0 bytes different across avx512/avx2/base/MALLOW_BGREP=0)")
+                assert rs == rm, f"Edge parity failure: {fn} {q}"
+edge_tools = "stock == mallow(avx512/avx2/base/MALLOW_BGREP=0) == kgrep == rg" if KGREP else "stock == mallow(avx512/avx2/base/MALLOW_BGREP=0) == rg"
+print(f"EDGE-CASE & TIER PARITY: PASS (60 cases, 0 bytes different: {edge_tools})")
 
 workloads = [
     ("log_count_1t (ERROR)",       ["--no-config", "-j1", "-c", "ERROR", LOG]),
@@ -229,12 +250,20 @@ for name, args in workloads:
     rm = run_full([MALLOW] + args)
     r0 = run_full([MALLOW] + args, dict(env, MALLOW_BGREP="0"))
     rr = run_full([RG] + args)
+    rk = run_full([KGREP] + args) if KGREP else None
     if "tree_" in name or "repo_" in name:
         assert rs[0] == rm[0] == r0[0] == rr[0]
         assert sorted(rs[1].splitlines()) == sorted(rm[1].splitlines()) == sorted(r0[1].splitlines()) == sorted(rr[1].splitlines())
+        if rk is not None:
+            assert rs[0] == rk[0] and sorted(rs[1].splitlines()) == sorted(rk[1].splitlines()), f"kgrep parity failure on {name}"
     else:
         assert rs == rm == r0 == rr, f"Parity failure on {name}"
-print("WORKLOAD PARITY: PASS (10/10 workloads 0 bytes different: stock == mallow == MALLOW_BGREP=0 == rg)\n")
+        if rk is not None:
+            assert rs == rk, f"kgrep parity failure on {name}"
+if KGREP:
+    print("WORKLOAD PARITY: PASS (10/10 workloads 0 bytes different: stock == mallow == MALLOW_BGREP=0 == kgrep == rg)\n")
+else:
+    print("WORKLOAD PARITY: PASS (10/10 workloads 0 bytes different: stock == mallow == MALLOW_BGREP=0 == rg)\n")
 
 def run_wait4(cmd):
     t0 = time.perf_counter()
@@ -245,21 +274,28 @@ def run_wait4(cmd):
 def boot_ci(a, b, B=5000, seed=42):
     rng = random.Random(seed)
     n = len(a)
-    ratios = sorted(
-        statistics.median(a[i] for i in [rng.randrange(n) for _ in range(n)]) /
-        statistics.median(b[i] for i in [rng.randrange(n) for _ in range(n)])
-        for _ in range(B)
-    )
+    ratios = []
+    for _ in range(B):
+        idx = [rng.randrange(n) for _ in range(n)]
+        ratios.append(statistics.median(a[i] for i in idx) / statistics.median(b[i] for i in idx))
+    ratios.sort()
     return ratios[int(0.025 * B)], ratios[int(0.975 * B)]
 
 rng = random.Random(202799)
-print(f"{'Workload':<27} | {'Stock':>6} {'Mallow':>6} {'rg':>6} | {'vs Stock (95% CI)':^22} | {'vs rg (95% CI)':^22} | {'CPU S/M':>7}")
-print("-" * 109)
+if KGREP:
+    print(f"{'Workload':<27} | {'Stock':>6} {'Mallow':>6} {'kgrep':>6} {'rg':>6} | {'vs Stock (95% CI)':^20} | {'vs kgrep (95% CI)':^20} | {'vs rg (95% CI)':^20} | {'CPU S/M':>7}")
+    print("-" * 136)
+else:
+    print(f"{'Workload':<27} | {'Stock':>6} {'Mallow':>6} {'rg':>6} | {'vs Stock (95% CI)':^22} | {'vs rg (95% CI)':^22} | {'CPU S/M':>7}")
+    print("-" * 109)
+
 for name, args in workloads:
     cmds = [("s", [STOCK]+args), ("m", [MALLOW]+args), ("r", [RG]+args)]
+    if KGREP:
+        cmds.insert(2, ("k", [KGREP]+args))
     for _ in range(3):
         for _, c in cmds: run_wait4(c)
-    W = {"s":[], "m":[], "r":[]}; C = {"s":[], "m":[], "r":[]}
+    W = {t: [] for t, _ in cmds}; C = {t: [] for t, _ in cmds}
     for _ in range(N):
         order = list(cmds); rng.shuffle(order)
         for tag, c in order:
@@ -269,8 +305,19 @@ for name, args in workloads:
     cs, cm = statistics.median(C["s"]), statistics.median(C["m"])
     ls, hs = boot_ci(W["s"], W["m"])
     lr, hr = boot_ci(W["r"], W["m"])
-    print(f"{name:<27} | {ws:6.2f} {wm:6.2f} {wr:6.2f} | {ws/wm:5.2f}x [{ls:4.2f}, {hs:4.2f}] | {wr/wm:5.2f}x [{lr:4.2f}, {hr:4.2f}] | {cs/cm:6.2f}x")
+    if KGREP:
+        wk = statistics.median(W["k"])
+        lk, hk = boot_ci(W["k"], W["m"])
+        print(f"{name:<27} | {ws:6.2f} {wm:6.2f} {wk:6.2f} {wr:6.2f} | {ws/wm:5.2f}x [{ls:4.2f}, {hs:4.2f}] | {wk/wm:5.2f}x [{lk:4.2f}, {hk:4.2f}] | {wr/wm:5.2f}x [{lr:4.2f}, {hr:4.2f}] | {cs/cm:6.2f}x")
+    else:
+        print(f"{name:<27} | {ws:6.2f} {wm:6.2f} {wr:6.2f} | {ws/wm:5.2f}x [{ls:4.2f}, {hs:4.2f}] | {wr/wm:5.2f}x [{lr:4.2f}, {hr:4.2f}] | {cs/cm:6.2f}x")
 PY
+
+if [ "$SKIP_GPU" = "1" ]; then
+    echo ""
+    echo "=== 8. Part B skipped (SKIP_GPU=1) ==="
+    exit 0
+fi
 
 echo ""
 echo "=== 8. Part B — Resident-VRAM GPU Escalation (200 interleaved queries) ==="

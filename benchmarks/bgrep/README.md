@@ -1,8 +1,8 @@
-# Mallow-Accelerated `bgrep` — CPU Three-Way Race & Resident-VRAM GPU Escalation
+# Mallow-Accelerated `bgrep` — Four-Way CPU Race (vs Stock `bgrep`, `kgrep`, `rg`) & Resident-VRAM GPU Escalation
 
 This package demonstrates two end-to-end systems wins on Blood's `bgrep` (`v0.1.9` from Blood `0.0.28`, built with Blood `0.0.30`):
 
-1. **Part A — "We Kept Your `bgrep`" (Three-Way CPU Race):** Unmodified stock `bgrep` vs. the **exact same `bgrep`** with one surgical call-site swap (`count_block` / `count_part` -> Lean-certified Mallow x86-64 kernels, preserving the full CLI, public API, zero extra dynamic dependencies, and pure-Blood fallback under `MALLOW_BGREP=0`) vs. stock `ripgrep 16.0.0` (`/usr/bin/rg`).
+1. **Part A — "We Kept Your `bgrep`" (Four-Way CPU Race):** Unmodified stock `bgrep` vs. the **exact same `bgrep`** with one surgical call-site swap (`count_block` / `count_part` -> Lean-certified Mallow x86-64 kernels, preserving the full CLI, directory walker, public API, zero extra dynamic dependencies, and pure-Blood fallback under `MALLOW_BGREP=0`) vs. [`kgrep`](https://github.com/giammirove/kgrep) (`v0.1.3`, the Rust port of `bgrep`, built with its fair-best native static release flags) vs. stock `ripgrep 16.0.0` (`rg`).
 2. **Part B — "We Paid for the Whole Computer / DO NOT EVICT" (Resident-VRAM GPU Escalation):** An opt-in `--gpu-resident` mode inside the **same `bgrep` binary** (lazy `dlopen("libcuda.so.1")`, zero `-lcuda` link dependency, automatic CPU fallback under `MALLOW_GPU=0`) that uploads `log50m.txt` to GPU VRAM once and drives a Lean-certified exact monoid PTX kernel across a 200-query stream spanning absent, rare, medium, common, and dense queries.
 
 ---
@@ -14,10 +14,11 @@ This package demonstrates two end-to-end systems wins on Blood's `bgrep` (`v0.1.
 | CPU | AMD Ryzen 9 9950X3D (16C / 32T, 128 MiB L3, AVX-512F/BW/DQ/VL, AVX2, BMI2) |
 | GPU | NVIDIA GeForce RTX 5070 Ti (16,303 MiB GDDR7 VRAM, `sm_120`, driver `620.85.02`) |
 | OS / Kernel | Linux `7.3.6-15-omarchy` `x86_64` |
-| Mallow Compiler | `mallow` (commit `6efaa9e`) |
+| Mallow Compiler | `mallow` (`v0.1.0`, commit `c9305b0`) |
 | Blood Compiler | `blood 0.0.30` (`#b47e811c`) |
 | Target App | Stock Blood `0.0.28` `apps/bgrep` (`bgrep 0.1.9`) |
-| Baseline | `ripgrep 16.0.0` (`rg`) |
+| Competitor (`kgrep`) | [`giammirove/kgrep`](https://github.com/giammirove/kgrep) `v0.1.3` (commit `08a759e608046e7ea9fae468b641b97a3e2301a5`), built with `rustc 1.100.1 (20ddd0171 2026-11-25)` and `RUSTFLAGS="-C target-cpu=native -C target-feature=+crt-static" cargo build --release --locked --target x86_64-unknown-linux-gnu` |
+| Baseline (`rg`) | `ripgrep 16.0.0` (`rg`) |
 | Corpus (`log50m.txt`) | 50,347,177 bytes (48.01 MiB, 500,000 lines), SHA-256 `5cd8bb327d8124c941add4ff761722957628528ea7ac02b142b62b2ff62663a4` |
 | Corpus (`tree/`) | Official Blood `bench/README.md` 10,000-file tree (100 dirs × 100 files, every 37th holds `NEEDLE_A`) |
 | Corpus (`repo`) | Full Blood source tree (`std/` + `pkg/` + `apps/`, 137 MiB across 4,295 files) |
@@ -30,12 +31,15 @@ Every kernel in this package is compiled with `--deny-unsafe` (and `--require-tv
 
 | Source | Target | Safe Procs | Unsafe | Bounds Elided | TV Compared | Max Stack | Artifact Verify |
 |---|---|---:|---:|---:|---:|---:|---|
-| [`bgrep_avx512.mlw`](bgrep_avx512.mlw) | `x86_64 (+avx2,+bmi2,+avx512f,+avx512bw)` | 8 | 0 | 145 / 145 | 8 / 8 | 0 B | `LEAN VERIFIED` (12,127 B ELF64) |
-| [`bgrep_avx2.mlw`](bgrep_avx2.mlw) | `x86_64 (+avx2,+bmi2)` | 4 | 0 | 67 / 67 | 4 / 4 | 0 B | `LEAN VERIFIED` (6,102 B ELF64) |
+| [`bgrep_avx512.mlw`](bgrep_avx512.mlw) | `x86_64 (+avx2,+bmi2,+avx512f,+avx512bw)` | 3 | 0 | 42 / 42 | 3 / 3 | 0 B | `LEAN VERIFIED` (3,361 B ELF64) |
+| [`bgrep_avx2.mlw`](bgrep_avx2.mlw) | `x86_64 (+avx2,+bmi2)` | 10 | 0 | 308 / 308 | 10 / 10 | 0 B | `LEAN VERIFIED` (17,154 B ELF64) |
 | [`bgrep_base.mlw`](bgrep_base.mlw) | `x86_64` | 1 | 0 | 10 / 10 | 1 / 1 | 0 B | `LEAN VERIFIED` (2,061 B ELF64) |
 | [`bgrep_ptx.mlw`](bgrep_ptx.mlw) | `ptx` | 1 | 0 | 14 / 14 | n/a (PTX) | 0 B | `LEAN VERIFIED` (61,469 B PTX, `requires_align16`) |
 
-* **Guard-page fuzzing:** 2,808 randomized & edge-case inputs per CPU tier (8,424 total cases placed directly before a `PROT_NONE` guard page) across needle lengths 1–37 and buffer sizes 0–700: **0 mismatches, 0 over-reads**.
+* **CPU kernel highlights (14 safe procs, 360 / 360 bounds elided, 14 / 14 CFG-TV compared, 0 B stack):**
+  * **EVEX.512 (`bgrep_avx512.mlw`):** 512 B/iter ZMM byte finder (`bgrep_find_byte_avx512`) with exact `k`-masked tail (`0` over-reads), 256 B/iter parallel-`\n` ZMM col-0 prefix streak counter (`bgrep_prefix_u64_avx512`, 54.3 GB/s in-memory), and 1-shot masked ZMM short-buffer dual-probe prefilter (`bgrep_short_pair_avx512` for `< 64` starts).
+  * **AVX2+BMI2 (`bgrep_avx2.mlw`, shared by AVX2 and AVX-512 tiers):** 256 B/iter 2-byte dual-probe finder (`bgrep_find_pair_avx2`, 1 `vpmovmskb` per 256 B, 73.7 GB/s in-memory) driving a zero-rescan adaptive handoff; pre-sliced zero-spill 128 B/iter line counters (`m=3`, `m=4` dense with branchless `select`/`cmov` borrow at 42.2 GB/s, `m=4` adaptive at 69.8 GB/s sparse, `m=5` 0-while SIMD refine at 50.2 GB/s, and general `u32`/`u64`/generic dual-probe counters).
+* **Guard-page fuzzing:** 79,874 randomized, corpus, and edge-case inputs per CPU tier (**239,622 total cases**, placing both haystack and needle directly before `PROT_NONE` guard pages) across buffer lengths 0–131,073 (all lengths 0–700 exhaustively), needle lengths 1–25, direct-SIMD + rare-adaptive + non-trivial `(k1, k2)` orderings: **0 mismatches, 0 over-reads**.
 * **Dynamic dependencies (`ldd bgrep-mallow`):** identical to unmodified `bgrep-stock` (`libc.so.6` only; `libcuda.so.1` is loaded lazily via `dlopen` only when `--gpu-resident` is explicitly requested).
 
 ---
@@ -52,32 +56,36 @@ Runtime CPU dispatch in [`bgrep_mallow_dispatch.c`](bgrep_mallow_dispatch.c) ins
 
 ---
 
-## Part A — Three-Way CPU Race (`BGREP_NO_CACHE=1`, Default Dispatch)
+## Part A — Four-Way CPU Race (`BGREP_NO_CACHE=1`, Default Dispatch)
 
-**Methodology:** 31 paired interleaved runs per workload (randomized 3-way execution order per block after 3 warmup iterations). Medians in milliseconds, 95% paired bootstrap confidence intervals (5,000 resamples) of `median(baseline) / median(mallow)`, and paired process CPU-time ratio (`ru_utime + ru_stime` via `wait4`). Host load average during run: `21.3`.
+**Methodology:** 51 paired interleaved runs per workload (randomized 4-way execution order per block after 3 warmup iterations, `BGREP_NO_CACHE=1`). Medians in milliseconds, 95% paired bootstrap confidence intervals (5,000 resamples) of `median(baseline) / median(mallow)`, and paired process CPU-time ratio (`ru_utime + ru_stime` via `wait4`). `kgrep` is given its fair-best static native release build (`-C target-cpu=native -C target-feature=+crt-static`, matching `kgrep`'s own release Makefile, which was faster than default dynamic `cargo build --release`). Host load average during run: `4.10–4.88`.
 
-| Workload | Stock `bgrep` (ms) | **Mallow `bgrep` (ms)** | `rg 16.0.0` (ms) | **vs Stock (95% CI)** | **vs `rg` (95% CI)** | CPU S/M |
-|---|---:|---:|---:|---:|---:|---:|
-| `log_count_1t (ERROR)` | 7.70 | **5.56** | 8.49 | **1.38×** [1.08, 1.72] | **1.53×** [1.29, 1.95] | 1.35× |
-| `log_rare_1t (NEEDLE_A)` | 7.03 | **6.98** | 9.51 | **1.01×** [0.86, 1.16] | **1.36×** [1.23, 1.50] | 1.00× |
-| `log_absent_1t (ABSENT)` | 6.59 | **5.73** | 8.84 | **1.15×** [0.99, 1.28] | **1.54×** [1.35, 1.66] | 1.14× |
-| `log_common_1t (INFO)` | 9.33 | **8.33** | 24.11 | **1.12×** [1.06, 1.20] | **2.89×** [2.78, 3.04] | 1.11× |
-| `log_dense_1t (2026-12-10)` | 8.60 | **6.62** | 26.94 | **1.30×** [1.06, 1.41] | **4.07×** [3.62, 4.44] | 1.34× |
-| `tree_count_1t (10k)` | 24.57 | **23.96** | 35.92 | **1.03×** [0.95, 1.08] | **1.50×** [1.44, 1.60] | 1.03× |
-| `tree_count_mt (10k)` | 7.77 | **7.35** | 10.79 | **1.06×** [0.97, 1.09] | **1.47×** [1.36, 1.51] | 1.01× |
-| `repo_count_1t (137MB INFO)` | 29.64 | **29.08** | 38.59 | **1.02×** [0.95, 1.06] | **1.33×** [1.24, 1.37] | 1.03× |
-| `repo_count_mt (137MB INFO)` | 10.00 | **9.76** | 10.28 | **1.02×** [0.93, 1.13] | **1.05×** [0.96, 1.16] | 0.98× |
-| `log_regex_1t (ERR\|WARN)` *(unchanged)* | 7.24 | 7.29 | 10.98 | 0.99× [0.85, 1.15] | 1.51× [1.36, 1.74] | 1.00× |
+| Workload | Stock `bgrep` (ms) | **Mallow `bgrep` (ms)** | `kgrep 0.1.3` (ms) | `rg 16.0.0` (ms) | **vs Stock (95% CI)** | **vs `kgrep` (95% CI)** | **vs `rg` (95% CI)** | CPU S/M |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `log_count_1t (ERROR)` | 3.20 | **2.64** | 3.34 | 4.26 | **1.22×** [0.87, 1.33] | **1.27×** [0.96, 1.47] | **1.61×** [1.28, 1.80] | 1.24× |
+| `log_rare_1t (NEEDLE_A)` | 2.25 | **2.20** | 2.35 | 2.92 | **1.02×** [0.99, 1.08] | **1.07×** [1.03, 1.29] | **1.33×** [1.28, 1.40] | 1.03× |
+| `log_absent_1t (ABSENT)` | **2.02** | 2.08 | 2.09 | 2.87 | 0.97× [0.95, 1.00] | **1.00×** [0.99, 1.04] | **1.38×** [1.35, 1.45] | 0.97× |
+| `log_common_1t (INFO)` | 4.27 | **3.61** | 4.40 | 12.75 | **1.18×** [1.09, 1.28] | **1.22×** [1.16, 1.29] | **3.54×** [3.45, 3.68] | 1.18× |
+| `log_dense_1t (2026-12-10)` | 3.50 | **2.89** | 3.65 | 13.90 | **1.21×** [1.10, 1.47] | **1.26×** [1.08, 1.51] | **4.80×** [4.56, 5.65] | 1.21× |
+| `tree_count_1t (10k)` | 17.17 | 16.64 | **16.32** | 26.03 | **1.03×** [0.99, 1.08] | 0.98× [0.94, 1.04] | **1.56×** [1.51, 1.64] | 1.03× |
+| `tree_count_mt (10k)` | 5.92 | 6.00 | **2.35** | 8.42 | 0.99× [0.97, 1.01] | 0.39× [0.38, 0.41] | **1.40×** [1.37, 1.52] | 1.00× |
+| `repo_count_1t (137MB INFO)` | **19.61** | 19.92 | 20.33 | 28.11 | 0.98× [0.95, 1.03] | **1.02×** [0.99, 1.07] | **1.41×** [1.37, 1.45] | 0.98× |
+| `repo_count_mt (137MB INFO)` | 4.78 | 4.78 | **3.53** | 7.14 | 1.00× [0.99, 1.03] | 0.74× [0.72, 0.76] | **1.49×** [1.46, 1.53] | 1.00× |
+| `log_regex_1t (ERR\|WARN)` *(unchanged)* | 4.14 | 4.23 | 4.41 | 8.04 | 0.98× [0.92, 1.02] | 1.04× [0.95, 1.08] | 1.90× [1.75, 1.96] | 0.97× |
+
+**Honest breakdown — where Mallow leads and where `kgrep` leads:**
+* **Compute-bound literal scans (`log50m.txt`):** Mallow `bgrep` leads all three competitors on medium, common, dense, and rare queries — **1.22×–1.27× faster than `kgrep`** on `ERROR`, `INFO`, and `2026-12-10` (**3.54×–4.80× faster than `rg`**), **1.07× faster than `kgrep`** on `NEEDLE_A`, and tied with `kgrep` (`1.00×`, 2.08 vs 2.09 ms) on `ABSENT` (where the kernel itself scans 50.3 MB in 0.68 ms / 73.7 GB/s and >65% of wall time is process startup + `mmap` setup/teardown).
+* **Multi-threaded small-file directory walks (`tree_count_mt`, `repo_count_mt`):** **`kgrep` leads substantially** (`2.35 ms` vs `6.00 ms` on 10k tiny files; `3.53 ms` vs `4.78 ms` on `repo_count_mt`, and a 2% edge on `tree_count_1t`). This is **not** a search-kernel difference — `tree/` totals only ~350 KB across 10,000 files (<0.05 ms scan time). As documented in `kgrep`'s `DEVIATIONS.md` (`src/faster.rs`), `kgrep` adds Rust-only OS/walker changes outside the matcher, notably Linux `close_range(..., CLOSE_RANGE_UNSHARE)` giving each worker thread a private fd table to eliminate kernel `files_struct` spinlock contention, plus early helper thread pre-spawning and static CRT linking. Mallow `bgrep` intentionally keeps stock Blood `bgrep`'s directory walker and runtime untouched, replacing only the literal line-counting inner loop.
 
 **Parity verification:**
-* **10 / 10 spotlight workloads:** **0 bytes different** across stdout and exit status (`stock == mallow == MALLOW_BGREP=0 == rg`; sorted line-multiset equality for directory walks).
-* **54 edge-case tests × 4 tiers (`avx512`, `avx2`, `base`, `MALLOW_BGREP=0`):** empty files, short buffers without `\n`, unterminated 63/64/65/129-byte tail lines, multi-match lines, and single-byte needles — **0 bytes different** vs. both stock `bgrep` and `rg`.
+* **10 / 10 spotlight workloads:** **0 bytes different** across stdout and exit status (`stock == mallow == MALLOW_BGREP=0 == kgrep == rg`; sorted line-multiset equality for directory walks).
+* **60 edge-case tests × 4 tiers (`avx512`, `avx2`, `base`, `MALLOW_BGREP=0`) + `kgrep` + `rg`:** empty (0 B) and 1 B files, short buffers without `\n`, unterminated 63/64/65/129-byte tail lines, multi-match lines, and single-byte needles — **0 bytes different** across all 4 tools.
 
 ---
 
 ## "Fail Publicly Once" Safety Receipt
 
-Removing `{km} {z}` from the AVX-512 masked tail load in `bgrep_find_byte_avx512` (`bgrep_avx512.mlw`, line 131):
+Removing `{km} {z}` from the AVX-512 masked tail load in `bgrep_find_byte_avx512` (`bgrep_avx512.mlw`, line 113):
 
 ```diff
 - vmovdqu8 z0 {km} {z}, [hay.ptr + i];
@@ -88,9 +96,9 @@ Running `mallow build --deny-unsafe --emit elf -o broken_tail.o broken_tail.mlw`
 
 ```text
 error[E0341]: cannot prove 64-byte SIMD slice access is within bounds
-  --> broken_tail.mlw:131:7
+  --> broken_tail.mlw:113:7
      |
- 131 |       vmovdqu8 z0, [hay.ptr + i];
+ 113 |       vmovdqu8 z0, [hay.ptr + i];
      |       ^
 
 EXIT_CODE=1
@@ -145,6 +153,9 @@ BLOOD_SRC=/path/to/blood-0.0.28 \
 BLOOD=/path/to/blood \
 MALLOW=/path/to/mallow \
 RG=/usr/bin/rg \
-RUNS=31 \
+KGREP_BIN=/path/to/kgrep \
+RUNS=51 \
 ./benchmarks/bgrep/run_bench.sh
 ```
+
+(`KGREP_BIN` is optional — if omitted, `run_bench.sh` auto-detects `kgrep` from `PATH` or falls back cleanly to the 3-way race against stock `bgrep` and `rg`.)

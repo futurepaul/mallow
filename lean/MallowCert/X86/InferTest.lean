@@ -52,6 +52,14 @@ private def counted : Array Insn := #[
     c.invs[1]?.any fun a => a.regVals .rcx != a.regVals .rsi &&
       checkSlack a (a.regVals .rcx) (a.regVals .rsi) 0
 
+-- Each trip supplies a fresh upper bound for RSI. Retaining the previous
+-- iteration's equally good dead witness would keep changing the loop head.
+#guard accepts entry #[.movReg .w32 .rax .rdi, .cmpReg .w64 .rax .rsi,
+  .jcc .ltU 6, .movReg .w32 .rax .rdx, .cmpReg .w64 .rax .rsi, .jcc .geU 3, .ret] fun c =>
+    c.invs[3]?.any fun a =>
+      checkSlack a (a.regVals .rsi) (a.regVals .rax) 0 &&
+      a.diffs.all fun d => d.rhs < entry.nextVal || d.rhs == a.regVals .rax
+
 -- The outer bound must survive the inner fixed point and both indexes widen.
 private def nested : Array Insn := #[
   .movImm .w64 .rcx 0, .cmpReg .w64 .rcx .rsi, .jcc .geU 12,
@@ -120,6 +128,17 @@ private def vec : VecMem := ⟨{ base := some .rdi }, .w128⟩
     c.invs[10]?.any fun a => a.sext32.contains (a.regVals .r8) &&
       a.scaledBy.any (fun p => p.scaled == a.regVals .rax && p.idx == a.regVals .rcx)
 
+-- The two early branches reach the same join with distinct names. The
+-- last input splits RAX and RCX. Both earlier hints must use the final IDs.
+#guard accepts entry #[.cmpImm .w64 .rdx 0, .jcc .eq 7,
+  .cmpImm .w64 .rdx 1, .jcc .eq 11,
+  .movImm .w64 .rax 1, .movImm .w64 .rcx 2, .jmp 14,
+  .movImm .w64 .rax 0, .movImm .w64 .rax 3, .movReg .w64 .rcx .rax, .jmp 14,
+  .movImm .w64 .rcx 4, .movReg .w64 .rax .rcx, .jmp 14,
+  .movImm .w64 .rdx 0, .divU .w64 .rcx, .ret] fun c =>
+    c.invs[14]?.any fun a => a.regVals .rax != a.regVals .rcx &&
+      [6, 10, 13].all fun pc => !c.branchRens[pc]!.isEmpty
+
 -- Changing RAX on just one arm splits its entry ID. The corresponding
 -- spill must get exactly the same new name and retain the nonzero bound.
 #guard accepts entry #[.cmpImm .w64 .rax 0, .jcc .eq 4, .stackStore .rax 0 true,
@@ -146,7 +165,8 @@ private def vec : VecMem := ⟨{ base := some .rdi }, .w128⟩
 -- A redundant comparison must not replace the existing two-element bound
 -- with zero on its impossible arm, even when both edges target the same PC.
 #guard accepts (slice true) #[.cmpImm .w64 .rsi 2, .jcc .ltU 5,
-  .cmpImm .w64 .rsi 0, .jcc .eq 4, .vecLoad false vec, .ret]
+  .cmpImm .w64 .rsi 0, .jcc .eq 4, .vecLoad false vec, .ret] fun c =>
+    !c.fallRens[2]!.isEmpty && c.fallRens[0]!.isEmpty && c.branchRens[1]!.isEmpty
 
 -- i < len - 7 proves i + 8 cannot wrap. The second guard supplies
 -- the remaining eight bytes for the vector read.

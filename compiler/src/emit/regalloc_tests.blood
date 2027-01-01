@@ -456,3 +456,66 @@ test "regalloc snapshots parallel copies and forgets redefined names in all home
     g.op(); g.read(0)
     assert !reg_check(g, [.Reg(0), .Slot(0), .Reg(0)])
 }
+
+test "natural loop depths distinguish straight-line, single and nested loops" {
+    let c = mallow.ir.compile_to_ir("""
+        proc straight(n:u64) -> u64 { return n + 1; }
+        proc single(n:u64) -> u64 {
+            lease i:u64 = 0;
+            while i < n { i += 1; }
+            return i;
+        }
+        proc nested(n:u64) -> u64 {
+            lease i:u64 = 0;
+            while i < n {
+                lease j:u64 = 0;
+                while j < n { j += 1; }
+                i += j;
+            }
+            return i;
+        }
+        """, .Some(.Arm64))
+    assert c.diags.is_empty()
+    assert compute_block_loop_depths(c.ir.procs[0]) == [0]
+    assert compute_block_loop_depths(c.ir.procs[1]) == [0, 1, 1, 0]
+    // The outer exit precedes the inner loop in IR order.
+    assert compute_block_loop_depths(c.ir.procs[2]) == [0, 1, 1, 0, 2, 2, 1]
+}
+
+test "arm64 spills the cold argument outside a loop under register pressure" {
+    for ty in ["u64", "f64"] {
+        // Fill 24 GP registers (including the counter) or 21 FP registers.
+        let count = if ty == "u64" { 22u64 } else { 20u64 }
+        let params = "n:u64"
+        let body = ""
+        for i in 0..count {
+            params.push(", hot$i:$ty")
+            body.push("sum += hot$i; ")
+        }
+        // The break puts the exit before the latch. A backward-edge span
+        // therefore overweights both reads of cold on the return path.
+        let c = mallow.ir.compile_to_ir("""
+            export proc pressure($params, cold:$ty) -> $ty {
+                lease i:u64 = n;
+                lease sum:$ty = hot0;
+                while i > 0 {
+                    if i == 5 { break; }
+                    $body
+                    i -= 1;
+                }
+                return sum + cold + cold;
+            }
+            """, .Some(.Arm64))
+        assert c.diags.is_empty()
+        let pr = c.ir.procs[0]
+        for darwin in [false, true] {
+            let code = arm64_code(c.ir.index, pr, Set.new(), Set.new(), darwin)
+            for p in pr.abi_params {
+                let home = code.homes[p.val.idx.to_u64()].primary
+                if p.name == "cold" { assert home is .CallerStack(_, _) }
+                else if p.name == "n" || ty == "u64" { assert home is .Reg(_) }
+                else { assert home is .FpReg(_) }
+            }
+        }
+    }
+}

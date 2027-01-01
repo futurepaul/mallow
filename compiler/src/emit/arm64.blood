@@ -541,11 +541,15 @@ priv fn arm64_asm_registers(pr: mallow.ir.IrProc) -> Option<(Set<u8>, Set<u8>)> 
     if found { .Some((ints, fps)) } else { .None }
 }
 
-priv fn arm64_allocate(f: RegFlow, caller: Vec<u8>, callee: Vec<u8>, move fixed: Map<u32, u8>) -> RegAllocation {
+priv fn arm64_allocate(mut f: RegFlow, caller: Vec<u8>, callee: Vec<u8>, move fixed: Map<u32, u8>, move depths: Vec<u32>) -> RegAllocation {
     for i in 0..8u8 { fixed.insert(i.to_u32(), i) }
+    // Keep the layout-based coalescing order for ABI and edge copies.
+    // Use natural loop membership for spill costs only.
+    let hints = f.move_hints()
+    f.loop_depths = move depths
     let live = reg_liveness(f)
     allocate_registers(f, live, RegAllocSpec { caller_saved: caller.clone(), callee_saved: callee.clone(), fixed_regs: fixed,
-        pinned_spill: Set.new(), move_hints: f.move_hints(), call_clobbered_live: live.across_calls.clone() })
+        pinned_spill: Set.new(), move_hints: move hints, call_clobbered_live: live.across_calls.clone() })
 }
 
 // This restriction applies before selecting either a safe or an unsafe
@@ -649,8 +653,11 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
         callee = arm64_without(callee, ints, false)
         caller_fp = arm64_without(caller_fp, fps, is_leaf)
     }
-    let ints = arm64_allocate(b.ints, caller, callee, move pinned)
-    let fps = arm64_allocate(b.fps, caller_fp, [], move pinned_fp)
+    // Recording visits every IR block in ID order in both banks. Only
+    // the physical pass redirects empty blocks or reorders loop latches.
+    let depths = compute_block_loop_depths(pr)
+    let ints = arm64_allocate(mut b.ints, caller, callee, move pinned, depths.clone())
+    let fps = arm64_allocate(mut b.fps, caller_fp, [], move pinned_fp, move depths)
 
     let frame = Arm64SpillFrame { next: spill_base, slots: Map.new(), vectors: pr.vals.any({ v => v.ty is .Prim(.V128) }) }
     for p in params {

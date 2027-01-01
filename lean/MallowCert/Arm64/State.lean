@@ -203,21 +203,31 @@ theorem env_sxtw (e : State) (ν : Nat → X) {i : Nat} (hi : i%8 = 0) :
   have all (x : X) : x &&& kindMask 0 = x := BitVec.and_allOnes
   simp [env,plain,show (i+7)%8 = 7 by omega,show (i+7)/8 = i/8 by omega,hi,all]
 
-/-- A signed comparison that excludes negative results of SXTW also
-    bounds the low word. No such conclusion holds for an arbitrary X. -/
+/-- A sign-extended word lies in one of two disjoint X intervals. -/
+theorem sxtw_range {e : State} {ν : Nat → X} {i : Nat} (hi : i%8 = 7) :
+    (env e ν i).toNat < 2^31 ∨ 2^64 - 2^31 ≤ (env e ν i).toNat := by
+  let y := (atom e ν (i/8)).truncate 32
+  have eq : env e ν i = y.signExtend 64 := by simp [env,plain,hi]; rfl
+  rw [eq,BitVec.toNat_signExtend,BitVec.toNat_setWidth,BitVec.msb_eq_decide]
+  have := y.isLt
+  simp only [decide_eq_true_eq,Nat.mod_eq_of_lt (show y.toNat < 2^64 by omega)]
+  split <;> omega
+
 def nonnegCap (i : Nat) := if i%8 = 7 then 2^31-1 else 2^63-1
+def negativeFloor (i : Nat) := if i%8 = 7 then 2^64-2^31 else 2^63
 
 theorem nonnegCap_sound {e : State} {ν : Nat → X} {i : Nat}
     (h : (env e ν i).toNat < 2^63) : (env e ν i).toNat ≤ nonnegCap i := by
   unfold nonnegCap
   split
-  · rename_i hi
-    let y := (atom e ν (i/8)).truncate 32
-    have eq : env e ν i = y.signExtend 64 := by simp [env,plain,hi]; rfl
-    rw [eq,BitVec.toNat_signExtend,BitVec.toNat_setWidth,BitVec.msb_eq_decide] at h ⊢
-    have := y.isLt
-    simp only [decide_eq_true_eq,Nat.mod_eq_of_lt (show y.toNat < 2^64 by omega)] at h ⊢
-    split at h <;> split <;> omega
+  · have := sxtw_range (e := e) (ν := ν) (i := i) (by assumption); omega
+  · omega
+
+theorem negativeFloor_sound {e : State} {ν : Nat → X} {i : Nat}
+    (h : 2^63 ≤ (env e ν i).toNat) : negativeFloor i ≤ (env e ν i).toNat := by
+  unfold negativeFloor
+  split
+  · have := sxtw_range (e := e) (ν := ν) (i := i) (by assumption); omega
   · omega
 
 theorem env_const (e : State) (ν : Nat → X) (n : Nat) :
@@ -230,7 +240,7 @@ theorem env_zero (e : State) (ν : Nat → X) : env e ν 256 = 0#64 := by
 theorem env_sp (e : State) (ν : Nat → X) : env e ν 264 = e.sp := by
   rw [show 264 = 8*33 from rfl,env_atom]; rfl
 
-theorem env_diff {hi lo : Nat} (hh : hi%8 < 5) (hl : lo%8 < 5) (hb : lo < diffBase) (e : State) (ν : Nat → X) :
+theorem env_plain_diff {hi lo : Nat} (hh : hi%8 < 5) (hl : lo%8 < 5 ∨ lo%8 = 7) (hb : lo < diffBase) (e : State) (ν : Nat → X) :
     env e ν (diffId hi lo) = env e ν hi - env e ν lo := by
   unfold diffBase at hb
   have a : (8*(hi*2^32+lo)+5)%8 = 5 := by omega
@@ -239,6 +249,10 @@ theorem env_diff {hi lo : Nat} (hh : hi%8 < 5) (hl : lo%8 < 5) (hb : lo < diffBa
   unfold diffId diffBase env
   simp only [diffBase,a,b,c,show hi%8 ≠ 5 by omega,show lo%8 ≠ 5 by omega,
     show hi%8 ≠ 6 by omega,show lo%8 ≠ 6 by omega,ite_true,ite_false]
+
+theorem env_diff {hi lo : Nat} (hh : hi%8 < 5) (hl : lo%8 < 5) (hb : lo < diffBase) (e : State) (ν : Nat → X) :
+    env e ν (diffId hi lo) = env e ν hi - env e ν lo :=
+  env_plain_diff hh (.inl hl) hb e ν
 
 theorem env_sum {i j : Nat} (hi : i%8 < 5) (hj : j%8 < 5) (hb : j < diffBase) (e : State) (ν : Nat → X) :
     env e ν (sumId i j) = clip .w32 (env e ν i + env e ν j) := by

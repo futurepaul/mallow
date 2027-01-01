@@ -5,6 +5,8 @@ This package demonstrates two end-to-end systems wins on Blood's `bgrep` (`v0.1.
 1. **Part A — "We Kept Your `bgrep`" (Four-Way CPU Race):** Unmodified stock `bgrep` vs. the **exact same `bgrep`** with one surgical call-site swap (`count_block` / `count_part` -> Lean-certified Mallow x86-64 kernels, preserving the full CLI, directory walker, public API, zero extra dynamic dependencies, and pure-Blood fallback under `MALLOW_BGREP=0`) vs. [`kgrep`](https://github.com/giammirove/kgrep) (`v0.1.3`, the Rust port of `bgrep`, built with its fair-best native static release flags) vs. stock `ripgrep 16.0.0` (`rg`).
 2. **Part B — "We Paid for the Whole Computer / DO NOT EVICT" (Resident-VRAM GPU Escalation):** An opt-in `--gpu-resident` mode inside the **same `bgrep` binary** (lazy `dlopen("libcuda.so.1")`, zero `-lcuda` link dependency, automatic CPU fallback under `MALLOW_GPU=0`) that uploads `log50m.txt` to GPU VRAM once and drives a Lean-certified exact monoid PTX kernel across a 200-query stream spanning absent, rare, medium, common, and dense queries.
 
+On Apple Silicon, see the [Apple M4 Pro NEON benchmark](arm64/README.md).
+
 ---
 
 ## Hardware & Software Environment
@@ -34,7 +36,7 @@ Every kernel in this package is compiled with `--deny-unsafe` (and `--require-tv
 | [`bgrep_avx512.mlw`](bgrep_avx512.mlw) | `x86_64 (+avx2,+bmi2,+avx512f,+avx512bw)` | 3 | 0 | 42 / 42 | 3 / 3 | 0 B | `LEAN VERIFIED` (3,361 B ELF64) |
 | [`bgrep_avx2.mlw`](bgrep_avx2.mlw) | `x86_64 (+avx2,+bmi2)` | 10 | 0 | 308 / 308 | 10 / 10 | 0 B | `LEAN VERIFIED` (17,154 B ELF64) |
 | [`bgrep_base.mlw`](bgrep_base.mlw) | `x86_64` | 1 | 0 | 10 / 10 | 1 / 1 | 0 B | `LEAN VERIFIED` (2,061 B ELF64) |
-| [`bgrep_ptx.mlw`](bgrep_ptx.mlw) | `ptx` | 1 | 0 | 14 / 14 | n/a (PTX) | 0 B | `LEAN VERIFIED` (61,469 B PTX, `requires_align16`) |
+| [`bgrep_ptx.mlw`](bgrep_ptx.mlw) | `ptx` | 1 | 0 | 14 / 14 | n/a (PTX) | 0 B | `LEAN VERIFIED` (61,647 B PTX, `ptx-race: all legal grids`, `requires_align16`) |
 
 * **CPU kernel highlights (14 safe procs, 360 / 360 bounds elided, 14 / 14 CFG-TV compared, 0 B stack):**
   * **EVEX.512 (`bgrep_avx512.mlw`):** 512 B/iter ZMM byte finder (`bgrep_find_byte_avx512`) with exact `k`-masked tail (`0` over-reads), 256 B/iter parallel-`\n` ZMM col-0 prefix streak counter (`bgrep_prefix_u64_avx512`, 54.3 GB/s in-memory), and 1-shot masked ZMM short-buffer dual-probe prefilter (`bgrep_short_pair_avx512` for `< 64` starts).
@@ -74,7 +76,7 @@ Runtime CPU dispatch in [`bgrep_mallow_dispatch.c`](bgrep_mallow_dispatch.c) ins
 | `log_regex_1t (ERR\|WARN)` *(unchanged)* | 4.14 | 4.23 | 4.41 | 8.04 | 0.98× [0.92, 1.02] | 1.04× [0.95, 1.08] | 1.90× [1.75, 1.96] | 0.97× |
 
 **Honest breakdown — where Mallow leads and where `kgrep` leads:**
-* **Compute-bound literal scans (`log50m.txt`):** Mallow `bgrep` leads all three competitors on medium, common, dense, and rare queries — **1.22×–1.27× faster than `kgrep`** on `ERROR`, `INFO`, and `2026-12-10` (**3.54×–4.80× faster than `rg`**), **1.07× faster than `kgrep`** on `NEEDLE_A`, and tied with `kgrep` (`1.00×`, 2.08 vs 2.09 ms) on `ABSENT` (where the kernel itself scans 50.3 MB in 0.68 ms / 73.7 GB/s and >65% of wall time is process startup + `mmap` setup/teardown).
+* **Compute-bound literal scans (`log50m.txt`):** Mallow `bgrep` leads all three competitors on medium, common, dense, and rare queries — **1.22×–1.27× faster than `kgrep`** on `ERROR`, `INFO`, and `2026-12-10` (**1.61×–4.80× faster than `rg`**), **1.07× faster than `kgrep`** on `NEEDLE_A`, and tied with `kgrep` (`1.00×`, 2.08 vs 2.09 ms) on `ABSENT` (where the kernel itself scans 50.3 MB in 0.68 ms / 73.7 GB/s and >65% of wall time is process startup + `mmap` setup/teardown).
 * **Multi-threaded small-file directory walks (`tree_count_mt`, `repo_count_mt`):** **`kgrep` leads substantially** (`2.35 ms` vs `6.00 ms` on 10k tiny files; `3.53 ms` vs `4.78 ms` on `repo_count_mt`, and a 2% edge on `tree_count_1t`). This is **not** a search-kernel difference — `tree/` totals only ~350 KB across 10,000 files (<0.05 ms scan time). As documented in `kgrep`'s `DEVIATIONS.md` (`src/faster.rs`), `kgrep` adds Rust-only OS/walker changes outside the matcher, notably Linux `close_range(..., CLOSE_RANGE_UNSHARE)` giving each worker thread a private fd table to eliminate kernel `files_struct` spinlock contention, plus early helper thread pre-spawning and static CRT linking. Mallow `bgrep` intentionally keeps stock Blood `bgrep`'s directory walker and runtime untouched, replacing only the literal line-counting inner loop.
 
 **Parity verification:**
@@ -113,6 +115,29 @@ Using the **same `bgrep` binary** (`bgrep --gpu-resident --bench --queries queri
 * Loads `log50m.txt` (48.01 MiB, 500,000 lines) into RTX 5070 Ti VRAM **once** (`DO NOT EVICT`) and executes [`bgrep_ptx.mlw`](bgrep_ptx.mlw) (`bgrep_gpu_count_lines_u32x4`), a Lean-certified PTX kernel using an exact associative 4-field line-match monoid `(count, has_nl, pre_hit, suf_hit)` packed in 1 `u32` with ascending warp-shuffle reduction — **zero CPU fallback even at 100% hit density**.
 * Compares against the **warm AVX-512 CPU path** (`bgrep_mallow_count_lit_lines`) inside the **same warm process** over 200 interleaved queries spanning all 5 density buckets (7 interleaved passes per query for per-bucket medians + uninterrupted 200-query stream wall time).
 
+### All legal grids
+
+[`bgrep_ptx.mlw`](bgrep_ptx.mlw) now keeps all eight thread-ID bits in the shared store index, `warp | (lane << 3)`. Lean can prove distinct writers on every legal grid. From the repo root, check it without a GPU.
+
+```sh
+mallow check --deny-unsafe --certify-inproc --require-ptx-race-static benchmarks/bgrep/bgrep_ptx.mlw
+```
+
+The report reads `ptx-race: all legal grids`. The host still owes the kernel 16-byte alignment for `hay`.
+
+On the RTX 5070 Ti, the updated kernel took **0.096 ms** for an absent query (**525.0 GB/s**) and **41.19 ms** for the 200-query stream (**244.5 GB/s**). Against warm AVX-512, **0 bytes different** on 200/200 queries and 108 edge cases.
+
+| Costs included | Speedup over 200 queries vs. warm AVX-512 | Crossover |
+|---|---:|---:|
+| Already resident | **14.14×** | 1 query |
+| Add the 3.75 ms upload | **12.96×** | 3 queries |
+| Also add 123.69 ms for cold CUDA init and PTX JIT | **3.45×** | 58 queries |
+
+Crossover is the first query where cumulative GPU time beats cumulative CPU time in this query order. The harness sums per-query medians for crossover and times the uninterrupted stream for speedup.
+
+<details>
+<summary>Earlier kernel (61,469 B PTX) — per-density timings and 43-query cold crossover</summary>
+
 ### One-Time Costs & Device Status
 
 | Metric | Measurement |
@@ -143,6 +168,8 @@ Using the **same `bgrep` binary** (`bgrep --gpu-resident --bench --queries queri
 
 * **Parity (`MALLOW_GPU=1` vs `MALLOW_GPU=0`):** `diff -u` across all 200 `<query>\t<count>` lines exits `0` (**0 bytes different**, `0 mismatches across 200 queries`).
 * **CPU Fallback (`MALLOW_GPU=0`):** Cleanly reports `gpu_backend: cpu_fallback (MALLOW_GPU=0 or unavailable)`, routes to `mallow_avx512`, and passes 200 / 200 parity with 0 mismatches.
+
+</details>
 
 ---
 

@@ -8,34 +8,18 @@ You pick the instructions. Lean 4 checks the machine code. Your tests check the 
 
 ## Install
 
-The [installer](scripts/install.sh) downloads the prebuilt **v0.1.0** binary. Lean 4’s compiled proof checker runs inside `mallow`. No Lean install, no Homebrew, no source build.
+Give your agent a workload you can time and this prompt.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/futurepaul/mallow/main/scripts/install.sh | bash
-```
+> Read [`skills/mallow/SKILL.md`](skills/mallow/SKILL.md) and [`skills/benchmax/SKILL.md`](skills/benchmax/SKILL.md) in [https://github.com/futurepaul/mallow](https://github.com/futurepaul/mallow). Profile my app. Benchmax one hot loop in Mallow. Keep the fallback. Require `--deny-unsafe`, identical output and a faster app.
 
-- **Linux x86-64** needs glibc ≥ 2.36 and the system `libgmp.so.10`.
-- The **Apple Silicon** build for **macOS 15+** comes with [replaceable GMP](THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases).
+Put the [**prebuilt v0.1.0 binary from GitHub Releases**](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) on `PATH`. The compiled Lean 4 checker runs inside `mallow`. No Lean install, no Homebrew, no source build.
 
-<details>
-<summary>Inspect the installer first</summary>
+- **Linux x86-64** needs glibc ≥ 2.36 and `libgmp.so.10`.
+- The **macOS 15+ ARM64** (Apple Silicon) archive includes [replaceable GMP](THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases).
 
-```sh
-installer=$(mktemp) &&
-  curl -fsSL https://raw.githubusercontent.com/futurepaul/mallow/main/scripts/install.sh -o "$installer" &&
-  less "$installer"
-```
+From a clone, [`bash scripts/install.sh`](scripts/install.sh) checks the archive’s SHA-256 and installs the binary and both skills under `~/.local`.
 
-If you’re happy with it, run `bash "$installer"` in the same shell.
-
-</details>
-
-The installer checks the archive’s SHA-256, puts `mallow` in `~/.local/bin/` and installs both agent skills under `~/.local/share/mallow/skills/`.
-
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-mallow --version
-```
+[Get started](#get-started) · [FAQ](docs/faq.md) · [Try to break it](#try-to-break-it)
 
 ## Keep your program
 
@@ -49,13 +33,6 @@ Mallow is structured assembly. Write the loop in a `.mlw` file and link the obje
 ```
 
 Keep [`ByteKernels.Scalar`](examples/interop/blood/src/service.blood) around. It's pure Blood, so it doubles as the reference. The [interop tests](examples/interop/blood/src/interop_tests.blood) run both implementations at 11 lengths, including 63, 64 and 65.
-
-In your own project, hand your agent [skills/mallow/SKILL.md](skills/mallow/SKILL.md), [skills/benchmax/SKILL.md](skills/benchmax/SKILL.md) and a workload you can time.
-
-```text
-Read ~/.local/share/mallow/skills/mallow/SKILL.md and ~/.local/share/mallow/skills/benchmax/SKILL.md.
-Profile my app. Benchmax one hot loop in Mallow. Keep the fallback. Require --deny-unsafe, identical output and a faster app.
-```
 
 ## Try to break it
 
@@ -118,58 +95,55 @@ Now change both `vpaddb` instructions to `vpsubb`. Lean accepts it. Give it `dst
 
 | Shared memory | Barriers per round | Lean’s verdict |
 | --- | ---: | --- |
-| Reuse the same tile | 2 | Passes for non-wrapping grids |
+| Reuse the same tile | 2 | Passes |
 | Reuse it without the second barrier | 1 | Refused with `E0701` (write race). No PTX. |
-| Alternate halves with `(r & 1) << 6` | 1 | Passes the default build (`per-goal witness only`) |
+| Alternate `even` and `odd` tiles | 1 | Passes |
 
-Double the shared memory. Now the next round writes to the other half. By the time anyone can reuse the first half, everyone has crossed the barrier in the second. The default [race check](#what-to-watch-for) leaves the alternating kernel’s full launch grid unproved.
+The next round writes to the other tile. By the time anyone can reuse the first, everyone has crossed the next barrier. Both safe kernels pass `--require-ptx-race-static` for `non-wrapping grids (grid <= 67108864)`.
 
-**1.34×–1.36× faster** on an RTX 5070 Ti over 64 MiB and 256 rounds. The alternating version won **31/31** randomized, interleaved pairs in each session.
+**4.803 → 3.500 ms** for 256 rounds on an RTX 5070 Ti. The alternating kernel unrolls two rounds and rotates through 16 slots per half. It won **31/31** randomized pairs in each of two sessions. The ratios of medians were **1.3725×** and **1.3723×** (95% paired bootstrap CIs [1.3723, 1.3726] and [1.3722, 1.3726]).
 
-| Session | 2 barriers, median | 1 barrier, median | Speedup (95% paired bootstrap CI) |
-| --- | ---: | ---: | ---: |
-| 1 | 5.1034 ms | 3.7516 ms | **1.3603×** (1.3256–1.4324×) |
-| 2 | 4.8564 ms | 3.6194 ms | **1.3418×** (1.2620–1.3997×) |
-
-**0 bytes different** across all 67,108,864 bytes between GPU kernels. Both also matched the scalar CPU reference on the 4,194,304 bytes checked.
+**0 bytes different** across all 64 MiB (67,108,864 bytes). We compared the GPU kernels with each other and each with the scalar CPU reference.
 
 ## Same answers? How fast?
+
+### Keep the Rust
+
+[This RFC 4180 CSV structural scanner](examples/benchmax_rust/README.md) marks commas and newlines outside quotes. One `unsafe extern "C"` declaration, one call site. Set `MALLOW_BENCHMAX=0` for pure Rust. Take the mask off the AVX-512 tail load and the overread test gets `E0341`. No object.
+
+The scanner beat pure Rust (`cargo run --release`, `rustc -C target-cpu=native`) by **12.0×–16.3×** on a Ryzen 9 9950X3D and **16.2×–17.9×** on an Apple M4 Pro. We ran 31 interleaved pairs per buffer size (1, 4 and 16 MiB). **0 bytes different**.
 
 ### We kept your `bgrep`
 
 Same Blood `apps/bgrep`, same CLI. We [swapped the literal-counting loop](benchmarks/bgrep/bgrep_mallow.patch). Set `MALLOW_BGREP=0` to get the original back.
 
-The [three-way rematch](benchmarks/bgrep/README.md) ran stock `bgrep`, Mallow `bgrep` and `rg 16.0.0` on a Ryzen 9 9950X3D with `BGREP_NO_CACHE=1`. Times are medians in milliseconds over 31 paired, interleaved runs per workload. We randomized the order each round.
+**[Ryzen 9 9950X3D](benchmarks/bgrep/README.md).** On three compute-bound scans, **1.22×–1.27×** over `kgrep 0.1.3` with its faster native `+crt-static` build. Medians in milliseconds over 51 randomized, interleaved runs with `BGREP_NO_CACHE=1`.
 
-| Workload | Stock | Mallow | `rg` | vs. stock | vs. `rg` |
+| Workload | Stock | Mallow | `kgrep` | `rg 16.0.0` | vs. `kgrep` (95% CI) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `log_count_1t` (ERROR) | 7.70 | **5.56** | 8.49 | 1.38× | 1.53× |
-| `log_absent_1t` | 6.59 | 5.73 | 8.84 | 1.15× | 1.54× |
-| `log_common_1t` (INFO) | 9.33 | 8.33 | 24.11 | 1.12× | **2.89×** |
-| `log_dense_1t` | 8.60 | 6.62 | 26.94 | 1.30× | **4.07×** |
-| `tree_count_1t` | 24.57 | 23.96 | 35.92 | 1.03× | 1.50× |
-| `tree_count_mt` | 7.77 | 7.35 | 10.79 | 1.06× | 1.47× |
-| `log_regex_1t` (unchanged) | 7.24 | 7.29 | 10.98 | 0.99× | 1.51× |
+| `ERROR` | 3.20 | **2.64** | 3.34 | 4.26 | 1.27× [0.96, 1.47] |
+| `INFO` | 4.27 | **3.61** | 4.40 | 12.75 | 1.22× [1.16, 1.29] |
+| `2026-12-10` | 3.50 | **2.89** | 3.65 | 13.90 | 1.26× [1.08, 1.51] |
+| Absent | **2.02** | 2.08 | 2.09 | 2.87 | 1.00× [0.99, 1.04] |
+| 10,000 files, multithreaded | 5.92 | 6.00 | **2.35** | 8.42 | 0.39× [0.38, 0.41] |
 
-The 95% confidence intervals against stock include a tie for the absent search, both tree walks and regex. For `ERROR` the interval was 1.08–1.72×.
+The `ERROR` interval includes a tie. `kgrep` wins multithreaded small-file walks. Its Rust walker uses Linux `close_range` to give each worker a private file descriptor table. We kept the Blood walker too.
 
-**0 bytes different** on all 10 workloads and 54 edge cases. Exit statuses matched. We sorted directory output before comparing it. Another 8,424 guard-page tests found no mismatches or overreads.
+**0 bytes different** on 10 workloads and 60 edge cases. Exit statuses matched. We sorted directory output. On x86-64, [CFG-TV](#what-to-watch-for) compared 14/14 procedures, Mallow elided 360/360 bounds checks and 239,622 `PROT_NONE` guard-page tests found no mismatches or overreads.
 
-We built the CPU kernels with `--deny-unsafe --require-tv-all`. Lean checked the objects. The report showed 100% of bounds checks elided, 100% of procedures compared by [CFG-TV](#what-to-watch-for) and 0 trust boundaries. Remove the AVX-512 tail mask here too and you get `E0341`. No object.
+**[Apple M4 Pro, NEON](benchmarks/bgrep/arm64/README.md).** Over 31 interleaved runs, **2.39×** on dense `2026-12-10`, **1.76×** on common `INFO` and **1.08×** on `ERROR` versus stock `bgrep`. Up to **3.23×** versus `rg 14.1.1`. Linux and macOS produced bit-identical Mach-O objects with the same SHA-256. 39,112 guard-page calls, no overreads. **0 bytes different** on all eight workloads.
 
 ### We paid for the whole computer
 
-[`bgrep --gpu-resident`](benchmarks/bgrep/README.md) uploads `log50m.txt` once and keeps all 48.01 MiB in RTX 5070 Ti VRAM. The baseline was warm AVX-512 on the Ryzen, in the same binary and process. Across 200 interleaved queries, **0 bytes different**.
+[`bgrep --gpu-resident`](benchmarks/bgrep/README.md#all-legal-grids) uploads `log50m.txt` once and keeps all 48.01 MiB in RTX 5070 Ti VRAM. [`bgrep_ptx.mlw`](benchmarks/bgrep/bgrep_ptx.mlw) now passes `--require-ptx-race-static` with `ptx-race: all legal grids`.
 
-An absent search went from **2.241 ms to 0.104 ms** (21.58×, 484.7 GB/s). The CPU took **597.50 ms** for the full stream.
+An absent search took **0.096 ms** (525.0 GB/s). The stream of 200 interleaved queries took **41.19 ms** (244.5 GB/s). We timed warm Ryzen AVX-512 in the same process. **0 bytes different** on 200/200 queries and 108 edge cases.
 
-| What you pay for | 200 queries | Speedup | Crossover |
-| --- | ---: | ---: | ---: |
-| Already resident | 43.32 ms | **13.79×** | 1 query |
-| Add the 3.17 ms upload | 46.49 ms | **12.85×** | 2 queries |
-| Also add 124.05 ms for cold CUDA init and PTX JIT | 170.54 ms | **3.50×** | 43 queries |
-
-[`bgrep_ptx.mlw`](benchmarks/bgrep/bgrep_ptx.mlw) reports `ptx-race: per-goal witness only`. Check [your actual grid](skills/mallow/references/targets.md#check-one-exact-launch) with `mallow verify bgrep_ptx.ptx --against bgrep_ptx.mlw --launch grid.ptl1`.
+| What you pay for | Speedup over 200 queries | Crossover |
+| --- | ---: | ---: |
+| Already resident | **14.14×** | 1 query |
+| Add the 3.75 ms upload | **12.96×** | 3 queries |
+| Also add 123.69 ms for cold CUDA init and PTX JIT | **3.45×** | 58 queries |
 
 ### Bloodshot
 
@@ -223,6 +197,7 @@ mallow build --deny-unsafe --emit spv skills/mallow/examples/gpu_add.mlw -o add.
 
 | Start here | What you'll find |
 | --- | --- |
+| [FAQ](docs/faq.md) | What Lean proves, what you still have to test and how to start with an agent |
 | [Agent skill](skills/mallow/SKILL.md) | The language on one page, with six small kernels, each error and its fix |
 | [`examples/`](examples/find_byte.mlw), [`examples/interop/`](examples/interop/README.md) | Kernels to read, and one called from C11, Rust and Blood |
 | [`pkg/`](pkg/README.md) | Seven packages for bytes, search, audio, blur, bloom, film grading and [bit-exact 2D painting](pkg/paint/README.md) across all CPU & GPU targets, plus [`pkg/jit`](pkg/jit/README.md) for sandboxed native guests. They ship the exact bytes Lean accepted. |
@@ -320,4 +295,4 @@ To build a redistributable archive, run [`./scripts/build_release.sh`](scripts/b
 
 ## Your turn
 
-[Give your agent one hot loop](#keep-your-program). Keep the fallback. Make it beat the clock.
+[Give your agent one hot loop](#install). Keep the fallback. Make it beat the clock.

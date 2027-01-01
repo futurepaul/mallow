@@ -1,4 +1,5 @@
 import MallowCert.X86.Check
+import Std.Data.TreeSet.Basic
 
 /-! Untrusted proposal of dense x86 invariants. Only the existing closed checker
     decides whether to release a certificate. -/
@@ -22,7 +23,7 @@ private def flagIds : FlagFact → List ValId
 
 private def roots (a : AbsState) : List ValId :=
   (Reg.all.flatMap (fun r => a.regVals r :: lengthIds (a.regCaps r)) ++
-   a.slots.flatMap (fun s => s.vid :: lengthIds s.cap) ++ flagIds a.flags).eraseDups
+   a.slots.flatMap (fun s => s.vid :: lengthIds s.cap) ++ flagIds a.flags)
 
 /-- A hint maps target IDs back to predecessor IDs. The ABI inputs, including
     stack arguments, keep their names even when their registers are reused. -/
@@ -42,21 +43,36 @@ private def rename (pinned : Nat) (src tgt : AbsState) : Ren := Id.run do
 private def neighbours (a : AbsState) (live : List ValId) : List DiffEdge := Id.run do
   let mut upper : List (ValId × Nat × DiffEdge) := []
   let mut lower : List (ValId × Nat × DiffEdge) := []
-  for d in a.diffs do
+  -- Prefer an equally tight live witness. Otherwise each trip around a
+  -- loop can retain a different dead alias of the same live bound.
+  let (direct, rest) := a.diffs.partition fun d => live.contains d.lhs && live.contains d.rhs
+  for d in direct ++ rest do
     let l := live.contains d.lhs
     let r := live.contains d.rhs
-    if l && !r then
+    if l then
       let hi := (a.getInterval d.rhs).hi
       let k := hi.toNat - d.offset
       if hi != Interval.full.hi && hi.toNat ≥ d.offset && k < (a.getInterval d.lhs).hi.toNat &&
           !upper.any (fun p => p.1 == d.lhs && p.2.1 ≤ k) then
         upper := (d.lhs, k, d) :: upper.filter (·.1 != d.lhs)
-    if r && !l then
+    if r then
       let k := (a.getInterval d.lhs).lo.toNat + d.offset
       if k < 2^64 && k > (a.getInterval d.rhs).lo.toNat &&
           !lower.any (fun p => p.1 == d.rhs && p.2.1 ≥ k) then
         lower := (d.rhs, k, d) :: lower.filter (·.1 != d.rhs)
-  return (upper ++ lower).map (·.2.2)
+  return (upper.filterMap fun (_, _, d) => if live.contains d.rhs then none else some d) ++
+    (lower.filterMap fun (_, _, d) => if live.contains d.lhs then none else some d)
+
+/-- Facts are newest first. A full range also shadows any earlier entry. -/
+private def restrictFacts [BEq α] (ids : Std.HashSet ValId) (unknown : α)
+    (facts : List (ValId × α)) : List (ValId × α) := Id.run do
+  let mut todo := ids
+  let mut kept := []
+  for (v, x) in facts do
+    if todo.contains v then
+      todo := todo.erase v
+      if x != unknown then kept := (v, x) :: kept
+  return kept
 
 private def prune (a : AbsState) : AbsState := Id.run do
   -- Any incoming register may occur in the procedure's return contract.
@@ -67,19 +83,27 @@ private def prune (a : AbsState) : AbsState := Id.run do
   let near := (a.diffs.filter fun d => live.contains d.rhs).map (·.lhs)
   let sums := a.sums.filter fun s =>
     live.contains s.a || (live.contains s.b && (live.contains s.sum || near.contains s.sum))
-  let live := (live ++ scaledBy.map (·.idx) ++ sums.flatMap fun s => [s.a, s.b, s.sum]).eraseDups
-  let extra := neighbours a live
-  let mut ds := Core.DiffGraph.tighten a.diffs
-  for v in Core.DiffGraph.deadIds live ds do
-    ds := (Core.DiffGraph.eliminate ds v).take maxFacts
-  -- The shared eliminator can shortcut paths longer than the x86 checker searches.
-  let diffs := ds.filter (fun d => d.lhs != d.rhs && edgeLe d.lhs d.rhs d.offset a.diffs) ++ extra
-  let live := (live ++ extra.flatMap fun d => [d.lhs, d.rhs]).eraseDups
+  let live := live ++ scaledBy.map (·.idx) ++ sums.flatMap fun s => [s.a, s.b, s.sum]
+  let dead := Core.DiffGraph.deadIds live a.diffs
+  let mut diffs := a.diffs
+  let mut ids := live
+  if dead.isEmpty then
+    -- All retained edges are already direct witnesses.
+    if diffs.length > 32 then diffs := Core.DiffGraph.tighten diffs
+    diffs := diffs.filter fun d => d.lhs != d.rhs
+  else
+    let extra := neighbours a live
+    for v in dead do
+      diffs := (Core.DiffGraph.eliminate diffs v).take maxFacts
+    -- Only shortcuts can exceed the checker's path budget.
+    diffs := diffs.filter (fun d => d.lhs != d.rhs && edgeLe d.lhs d.rhs d.offset a.diffs) ++ extra
+    ids := live ++ extra.flatMap fun d => [d.lhs, d.rhs]
+  let wanted := Std.HashSet.ofList ids
   return { a with
-    intervals := live.filterMap fun v => (a.intervals.find? (·.1 == v)).filter (·.2 != Interval.full)
-    tnums := live.filterMap fun v => (a.tnums.find? (·.1 == v)).filter (·.2 != Tnum.unknown)
+    intervals := restrictFacts wanted Interval.full a.intervals
+    tnums := restrictFacts wanted Tnum.unknown a.tnums
     diffs := diffs.take maxFacts, sums, scaledBy, maskPrefixes
-    sext32 := a.sext32.filter live.contains }
+    sext32 := a.sext32.filter wanted.contains }
 
 private def joinCap (a b : RegCap) : RegCap :=
   if capSubsumed a b [] then b else if capSubsumed b a [] then a else
@@ -122,9 +146,20 @@ private def latchLimit (latch : Option Cond) (f : FlagFact) (v : ValId) : Option
   | some .leU => return k
   | _ => none
 
+/-- Compute maxDiffSlack's eight relaxations once per source, shared by
+    every candidate destination. relaxStep only ever prepends improvements. -/
+private def slacks (edges : List DiffEdge) (src : ValId) : List (ValId × Nat) := Id.run do
+  let mut best := [(src, 0)]
+  for _ in [:8] do
+    let next := relaxStep edges best
+    if next.length == best.length then break
+    best := next
+  return best
+
 /-- Project both edge sets through the join, including split aliases. An
     endpoint may have a direct edge on one side and only a path on the other. -/
 private def joinDiffs (ps : List Phi) (a b out : AbsState) (widen : Bool) : List DiffEdge := Id.run do
+  if a.diffs.isEmpty && b.diffs.isEmpty then return []
   let project (side : Phi → ValId) (v : ValId) :=
     v :: (ps.filter (fun p => side p == v)).map (·.id)
   let candidates (side : Phi → ValId) (ds : List DiffEdge) := ds.flatMap fun d =>
@@ -136,10 +171,19 @@ private def joinDiffs (ps : List Phi) (a b out : AbsState) (widen : Bool) : List
   let bounds := (lengths out).flatMap fun len => Reg.all.map fun r => (out.regVals r, len)
   let pairs := candidates Phi.left a.diffs ++ candidates Phi.right b.diffs ++ bounds
   let mut ds := []
-  for (x, y) in pairs.eraseDups do
-    if x == y then continue
-    let some i := maxDiffSlack (applyRen left x) (applyRen left y) a.diffs 8 | continue
-    let some j := maxDiffSlack (applyRen right x) (applyRen right y) b.diffs 8 | continue
+  let mut seen : Std.HashSet (ValId × ValId) := {}
+  let mut cache : Std.HashMap ValId (List (ValId × Nat) × List (ValId × Nat)) := {}
+  for (x, y) in pairs do
+    if x == y || seen.contains (x, y) then continue
+    seen := seen.insert (x, y)
+    let (ls, rs) ← match cache[x]? with
+      | some paths => pure paths
+      | none =>
+        let paths := (slacks a.diffs (applyRen left x), slacks b.diffs (applyRen right x))
+        cache := cache.insert x paths
+        pure paths
+    let some (_, i) := ls.find? (·.1 == applyRen left y) | continue
+    let some (_, j) := rs.find? (·.1 == applyRen right y) | continue
     -- Widen decreasing slack through powers of two. This preserves strict
     -- bounds on spills and useful gaps below a slice length, even if one
     -- arm found a stronger path through an impossible branch.
@@ -177,9 +221,10 @@ private def join (a b : AbsState) (widen : Bool) (latch : Option Cond) : AbsStat
     pending := a.pending.filter b.pending.contains
     spDelta := a.spDelta, initBytes := min a.initBytes b.initBytes
     nextVal := first + ps.length, intervals := [], tnums := [] }
-  let ids := (roots out ++ (a.intervals ++ b.intervals).map Prod.fst ++
-    (a.tnums ++ b.tnums).map Prod.fst ++ a.sext32).eraseDups
-  let mut joined := { out.flatten with diffs := joinDiffs ps a b out widen }
+  -- A non-phi name without a left fact joins to the unknown fact.
+  let ids := (ps.map (·.id) ++ a.intervals.map Prod.fst ++ a.tnums.map Prod.fst ++ a.sext32).eraseDups
+  let out := out.flatten
+  let mut joined := { out with diffs := joinDiffs ps a b out widen }
   for v in ids do
     let p := (ps.find? (·.id == v)).getD ⟨v, v, v⟩
     let iv := joinInterval widen (latchLimit latch b.flags p.right)
@@ -208,19 +253,18 @@ private def exposeSlack (raw post : AbsState) : AbsState := Id.run do
 private structure Edge where
   target : Nat
   branch : Bool
-  post : AbsState
+  post : Expanded
 
-/-- Use the public sparse expander with one explicit state and one hole to
-    run Check's private fallPost, including call summaries and stack effects. -/
-private def edges (globals : List GlobalSpec) (pc : Nat) (a : AbsState) (i : Insn) :
+private def edges (globals : List GlobalSpec) (pc : Nat) (a : Expanded) (i : Insn) :
     Option (List Edge) := do
   match i with
   | .ret | .trap => return []
   | .jmp t => return [⟨t, true, a⟩]
-  | .jcc c t => return [⟨pc+1, false, refineCond a c false⟩, ⟨t, true, refineCond a c true⟩]
-  | _ =>
-    let states ← expandInvs globals #[i, .nop] #[some a, none]
-    return [⟨pc+1, false, ← states[1]?⟩]
+  | .jcc c t =>
+    -- Refinement can change register capabilities.
+    return [⟨pc+1, false, { state := refineCond a.state c false }⟩,
+            ⟨t, true, { state := refineCond a.state c true }⟩]
+  | _ => return [⟨pc+1, false, ← a.fallStep globals i⟩]
 
 /-- A contradictory immediate comparison may move an interval endpoint
     outwards (there is no bottom state). Let the flags refine a separate
@@ -253,7 +297,7 @@ private def successors (pc : Nat) : Insn → List Nat
 /-- Iterative DFS marks actual back-edge targets, not every backwards jump
     in the layout. Each node contributes one exit and at most two entries. -/
 private def loops (prog : Array Insn) (preds : Array (List Nat)) :
-    Array Bool × Array Bool := Id.run do
+    Array Bool × Array Bool × Array Nat := Id.run do
   let mut order := []
   let mut heads := Array.replicate prog.size false
   let mut color := Array.replicate prog.size 0
@@ -285,7 +329,10 @@ private def loops (prog : Array Insn) (preds : Array (List Nat)) :
             component := component.push p
       if component.size > 1 then
         for v in component do cyclic := cyclic.set! v true
-  return (heads, cyclic)
+  -- Unreachable components fall back to layout order.
+  let mut rank := Array.replicate prog.size prog.size
+  for pc in order, k in [:prog.size] do rank := rank.set! pc k
+  return (heads, cyclic, rank)
 
 abbrev Failure := Nat × String
 
@@ -304,74 +351,93 @@ private def transferFailure : Insn → String
   | .setcc .. => "unsupported setcc"
   | _ => "cannot derive fall-through invariant within fact limit"
 
-/-- Deduplicated FIFO iteration. Reuse the exact transfer on straight runs,
-    prune every 32 PCs and at branches, then widen on the third visit to a
-    loop head. The visit budget bounds search even on malformed programs. -/
+/-- Only joins and split comparisons can change names. Keep their latest
+    incoming edges so that a later join never needs to reschedule its inputs. -/
+private def finish (entry : AbsState) (invs : Array (Option Expanded)) (hints : Array (List Edge)) :
+    Array AbsState × Array Ren × Array Ren := Id.run do
+  let states := invs.map fun a => (a.map Expanded.state).getD entry
+  let mut fall := Array.replicate states.size []
+  let mut branch := fall
+  for es in hints, pc in [:states.size] do
+    for e in es do
+      let ren := rename entry.nextVal e.post.state (states.getD e.target entry)
+      if e.branch then branch := branch.set! pc ren
+      else fall := fall.set! pc ren
+  return (states, fall, branch)
+
+/-- Reverse postorder brings all forward inputs to a join before its first
+    transfer. Back edges revisit only changed successors, with bounded fuel. -/
 private def solve (globals : List GlobalSpec) (entry : AbsState) (prog : Array Insn)
-    (preds : Array (List Nat)) (heads cyclic splits : Array Bool) :
-    Except Failure (Array AbsState) := do
+    (preds : Array (List Nat)) : Except Failure (Array AbsState × Array Ren × Array Ren) := do
   let n := prog.size
-  let mut invs := (Array.replicate n none).set! 0 (some entry)
+  let (heads, cyclic, rank) := loops prog preds
+  let mut invs : Array (Option Expanded) := Array.replicate n none
+  let mut hints := Array.replicate n []
   let mut visits := Array.replicate n 0
-  let mut queued := (Array.replicate n false).set! 0 true
-  let mut queue := #[0]
-  let mut head := 0
+  let mut queue : Std.TreeSet (Nat × Nat) lexOrd.compare := {}
   let mut seed := 0
   for _ in [:128 * n + 4096] do
-    if head == queue.size then
-      -- certifyProgram checks unreachable code too. Start each remaining
-      -- component from the ABI state and propagate it like any other root.
+    if queue.isEmpty then
+      -- certifyProgram checks unreachable code too.
       for pc in [seed:n] do
         seed := pc + 1
         if invs[pc]!.isNone then
-          invs := invs.set! pc (some entry)
-          queue := queue.push pc
+          invs := invs.set! pc (some { state := entry })
+          queue := queue.insert (rank[pc]!, pc)
           break
-      if head == queue.size then return invs.map (·.getD entry)
-    let pc := queue[head]!
-    head := head + 1
-    queued := queued.set! pc false
-    let some a := invs[pc]! | throw (pc, "missing predecessor state")
+      if queue.isEmpty then return finish entry invs hints
+    let key := queue.min!
+    queue := queue.erase key
+    let pc := key.2
+    let some initial := invs[pc]! | throw (pc, "missing predecessor state")
+    let mut a := initial
+    -- A later join can split a previously renamed alias. Reconcile the
+    -- cached inputs at the join, without replaying their predecessor PCs.
+    if visits[pc]! > 1 && (cyclic[pc]! || preds[pc]!.length > 2) then
+      for p in preds[pc]! do
+        for e in hints[p]! do
+          if e.target != pc then continue
+          let raw := e.post.state
+          if subsumes raw a.state (rename entry.nextVal raw a.state) then continue
+          a := { state := join a.state (prune raw) false none }
+          if !a.state.bounded then throw (p, s!"invariant at PC {pc} exceeds fact limit")
+          invs := invs.set! pc (some a)
     let some i := prog[pc]? | throw (pc, "missing instruction")
     let some outgoing := edges globals pc a i | throw (pc, transferFailure i)
+    let mut keep := []
     for e in outgoing do
       let t := e.target
-      let incoming := preds[t]!
-      let merge := !incoming.tail.isEmpty
-      let post := if merge || e.branch || t % 32 == 0 || !e.post.bounded then prune e.post else e.post
-      let post := if i matches .jcc .. then exposeSlack e.post post else post
-      let mut next := post
-      if let some old := invs[t]! then
-        let ren := if merge || t == 0 then rename entry.nextVal post old else []
-        if subsumes e.post old ren then continue
-        -- The supplied entry is part of the contract. Never weaken it.
+      let merge := !preds[t]!.tail.isEmpty
+      if merge || t == 0 then keep := e :: keep
+      let raw := e.post.state
+      if let some prev := invs[t]! then
+        let ren := if merge || t == 0 then rename entry.nextVal raw prev.state else []
+        if subsumes raw prev.state ren then continue
         if t == 0 then throw (pc, "back edge does not preserve the entry invariant")
-        if old.spDelta != post.spDelta then throw (pc, s!"inconsistent stack depth at PC {t}")
-        if merge then
-          -- A new bound from the preheader may describe an outer iteration.
-          -- Widen at the latch, without discarding those loop-invariant facts.
+        if prev.state.spDelta != raw.spDelta then throw (pc, s!"inconsistent stack depth at PC {t}")
+      let post := if merge || e.branch || t % 32 == 0 || !raw.bounded then prune raw else raw
+      let post := if i matches .jcc .. then exposeSlack raw post else post
+      let mut next := { e.post with state := post }
+      if merge then
+        if let some prev := invs[t]! then
           let widen := (heads[t]! && t ≤ pc && visits[t]! ≥ 2) || visits[t]! ≥ 16
           let latch := match i with
             | .jcc c _ => if e.branch && heads[t]! then some c else none
             | _ => none
-          next := join old post widen latch
-          -- A new alias partition may change hints on earlier incoming edges.
-          for p in incoming do
-            if p != pc && invs[p]!.isSome && !queued[p]! then
-              queued := queued.set! p true
-              queue := queue.push p
-      -- A single predecessor can reconsider the split whenever widening
-      -- changes its bounds, without merging an obsolete copy into a loop.
-      if !merge && splits[t]! then
+          next := { state := join prev.state post widen latch }
+      -- A single input can reconsider a split after widening without
+      -- merging an obsolete copy into the loop.
+      else
         let some target := prog[t]? | throw (pc, "missing successor")
-        if needsSplit target next cyclic[t]! entry.nextVal then next := splitCompared next
-      if !next.bounded then throw (pc, s!"invariant at PC {t} exceeds fact limit")
+        if needsSplit target post cyclic[t]! entry.nextVal then
+          next := { next with state := splitCompared post }
+          keep := e :: keep
+      if !next.state.bounded then throw (pc, s!"invariant at PC {t} exceeds fact limit")
       invs := invs.set! t (some next)
       visits := visits.modify t (· + 1)
-      if !queued[t]! then
-        queued := queued.set! t true
-        queue := queue.push t
-  throw (queue.getD head 0, "invariant inference did not converge")
+      queue := queue.insert (rank[t]!, t)
+    hints := hints.set! pc keep
+  throw ((queue.min?.map Prod.snd).getD 0, "invariant inference did not converge")
 
 end X86Infer
 
@@ -384,24 +450,7 @@ def inferProcCert.propose (maxRid : Nat) (globals : List GlobalSpec) (entry : Ab
   if prog.isEmpty then throw (0, "empty procedure")
   if !entry.wf || !entry.bounded then throw (0, "malformed or oversized entry invariant")
   let preds ← predecessors prog
-  let (heads, cyclic) := loops prog preds
-  let run := solve globals entry prog preds heads cyclic
-  let mut splits := Array.replicate prog.size false
-  let first ← run splits
-  -- A join can initially see a sentinel on one arm and later receive the
-  -- valid index. Splitting on that first visit loses the guard downstream.
-  for i in prog, a in first, pc in [:prog.size] do
-    if needsSplit i a cyclic[pc]! entry.nextVal then splits := splits.set! pc true
-  let invs ← if splits.contains true then run splits else pure first
-  let mut fallRens := Array.replicate prog.size []
-  let mut branchRens := Array.replicate prog.size []
-  for i in prog, a in invs, pc in [:prog.size] do
-    let some outgoing := edges globals pc a i | throw (pc, transferFailure i)
-    for e in outgoing do
-      let some target := invs[e.target]? | throw (pc, "missing successor invariant")
-      let ren := rename entry.nextVal e.post target
-      if e.branch then branchRens := branchRens.set! pc ren
-      else fallRens := fallRens.set! pc ren
+  let (invs, fallRens, branchRens) ← solve globals entry prog preds
   return { maxRid, globals, invs, fallRens, branchRens, callerArgs, arrays }
 
 /-- Infer a local certificate for the already annotated program. As in

@@ -331,7 +331,9 @@ theorem AbsState.flatten_eq (a : AbsState) : a.flatten = a := by
   simp only [AbsState.flatten, RegTables.read, RegTables.install, AbsState.mk.injEq, and_self, and_true]
   constructor <;> funext r <;> cases r <;> simp [Reg.toNat, Reg.all]
 
-private structure Expanded where
+/-- Untrusted transfer state shared by sparse expansion and inference.
+    Start with just the state whenever the register maps change externally. -/
+structure Expanded where
   state : AbsState
   tables : Option RegTables := none
 
@@ -348,9 +350,8 @@ private def Expanded.write (prev : Expanded) (dst : Reg) (post : AbsState) : Opt
     some ⟨t'.install post, some t'⟩
 
 /-- The state after falling through `ins`, or none if it cannot fall through.
-    This mirrors the postconditions of checkInsn and is only used to rebuild
-    invariants that a certificate leaves out. It is not trusted: checkInsn
-    compares every rebuilt invariant with its own postcondition. -/
+    Sparse expansion and inference both propose invariants this way.
+    checkInsn independently checks each against its own postcondition. -/
 private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) : Option Expanded :=
   let abs := prev.state
   let keep (post : AbsState) := some { prev with state := post }
@@ -460,6 +461,10 @@ private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) 
       let rid ← owned r
       keep { abs with liveRegs := rid :: abs.liveRegs, pending := abs.pending.filter (· != rid) }
   | .setcc .. | .jmp _ | .trap | .ret | .unsafeOp => none
+
+/-- Advance one instruction while retaining the register cache. -/
+def Expanded.fallStep (prev : Expanded) (globals : List GlobalSpec) (ins : Insn) : Option Expanded :=
+  fallPost globals prev ins
 
 def maxFacts : Nat := 4096
 

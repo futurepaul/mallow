@@ -421,8 +421,7 @@ run_cmd do
   let env ← getEnv
   let modules := [`MallowCert.WasmMach, `MallowCert.WasmMachine, `MallowCert.WasmCertify,
                   `MallowCert.WasmObject, `MallowCert.WasmFfi]
-  let mut count := 0
-  let mut native : NameSet := {}
+  let mut count : Nat := 0
   for (name, ci) in env.constants do
     let owned := match env.getModuleIdxFor? name with
       | some idx => modules.contains env.header.moduleNames[idx.toNat]!
@@ -432,18 +431,7 @@ run_cmd do
     unless ci.isTheorem do continue
     count := count + 1
     for ax in ← collectAxioms name do
-      if [``propext, ``Classical.choice, ``Quot.sound].contains ax then continue
-      -- As in Audit.lean, only the closed LRAT checks from Domain.lean
-      -- are permitted. No native evaluations of the Wasm checker itself.
-      let some (.axiomInfo ai) := env.find? ax | throwError "Forbidden dependency {ax}"
-      let some src := env.getModuleIdxFor? ax | throwError "No owner for {ax}"
-      unless env.header.moduleNames[src.toNat]! == `MallowCert.Domain &&
-          !ai.isUnsafe && ax.getPrefix.getString! == "bv_decide" &&
-          ax.getPrefix.getPrefix.getString! == "_native" && ax.getString!.startsWith "ax_" &&
-          ai.type.isAppOfArity ``Eq 3 && ai.type.getAppArgs[0]! == mkConst ``Bool &&
-          ai.type.getAppArgs[1]!.isAppOfArity ``Std.Tactic.BVDecide.Reflect.verifyBVExpr 2 &&
-          ai.type.appArg! == mkConst ``Bool.true do
+      unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
-      native := native.insert ax
   if count == 0 then throwError "Wasm audit did not run"
-  logInfo m!"Audited {count} Wasm theorems, {native.toList.length} Domain bv_decide checks, 0 forbidden axioms"
+  logInfo m!"Audited {count} Wasm theorems, 0 bv_decide checks, 0 forbidden axioms"

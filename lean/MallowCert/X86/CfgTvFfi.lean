@@ -742,7 +742,7 @@ private def readProc (nm : String) (lo hi : Nat) (code : Array MachInsn) : WireD
     | some (.frameSlot j) => if incoming ≤ j && ts[id]! != tyU64 && ts[id]! != tyI64 then n+4+id else id
     | _ => id
   let args := params.map raw
-  let nb ← count 8192
+  let nb ← count 65536
   guard (nb > 0)
   let mut lanes := []
   let mut scalars := []
@@ -767,7 +767,7 @@ private def readProc (nm : String) (lo hi : Nat) (code : Array MachInsn) : WireD
     let mut sizes : Std.HashMap Nat Nat := {}
     let mut budget := 4194304
     let mut prev := pc
-    let opCount ← count 8192
+    let opCount ← count 32768
     empty := empty.push (opCount == 0 && ps.isEmpty)
     for _ in [:opCount] do
       let atPC := lo + (← u32).toNat
@@ -848,7 +848,7 @@ private def readProc (nm : String) (lo hi : Nat) (code : Array MachInsn) : WireD
               budget := 4194304
     let piece := Block.mk (if first then ps else []) ops.reverse (← exitField n nb ren)
     if first then blocks := blocks.push piece else extra := extra.push (start,piece)
-  guard (blocks.size + extra.size ≤ 8192)
+  guard (blocks.size + extra.size ≤ 131072)
   for (pc,b) in extra do
     pcs := pcs.push pc
     blocks := blocks.push b

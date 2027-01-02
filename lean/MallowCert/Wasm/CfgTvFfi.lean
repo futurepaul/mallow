@@ -619,7 +619,7 @@ private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract
     homes := homes.push (if k == homeAbsent.toNat then none else some (.reg k))
   let args ← ids n
   guard (args.Nodup && args.map (fun a => valType ts[a]!) == f.sig.args)
-  let nb ← count 8192
+  let nb ← count 65536
   guard (nb > 0)
   let table := offsets f
   let mut pcs := #[]
@@ -639,7 +639,7 @@ private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract
     let mut prev := pc
     let mut sizes : Std.HashMap Nat Nat := {}
     let mut budget := 0
-    for _ in [:(← count 8192)] do
+    for _ in [:(← count 32768)] do
       let atPC ← readPC table
       guard (prev ≤ atPC)
       prev := atPC
@@ -672,7 +672,7 @@ private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract
     let (endOps,tail) ← readExit ts rt n nb
     let piece := Block.mk (if first then ps else []) (ops.reverse ++ endOps) tail
     if first then blocks := blocks.push piece else extra := extra.push (start,piece)
-  guard (blocks.size + extra.size ≤ 8192)
+  guard (blocks.size + extra.size ≤ 131072)
   for (pc,b) in extra do
     pcs := pcs.push pc
     blocks := blocks.push b

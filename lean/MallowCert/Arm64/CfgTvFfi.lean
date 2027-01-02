@@ -662,7 +662,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
       if depth ≤ slotOff j && [tyI8,tyI16,tyI32,tyBool].contains ts[id]! then n+4+id else id
     | _ => id
   let args := params.map raw
-  let nb ← count 8192
+  let nb ← count 65536
   guard (nb > 0)
   let mut lanes := []
   let mut scalars := []
@@ -688,7 +688,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
     -- the SELECT arms. Keep their replies local to this block.
     let mut pending : Std.HashMap Nat (List U) := {}
     let mut prev := pc
-    for _ in [:(← count 8192)] do
+    for _ in [:(← count 32768)] do
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
       let first ← byte

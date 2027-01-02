@@ -177,6 +177,8 @@ priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> (u8, str) {
     if pr.fuel_reg().is_some() { return (CFG_TV_SKIP_FUEL, "bounded fuel") }
     if pr.is_export && !pr.requires_preds.is_empty() { return (CFG_TV_SKIP_GUARD, "runtime guard") }
     if !pr.slots.is_empty() || !pr.views.is_empty() { return (CFG_TV_SKIP_STORAGE, "local storage or view") }
+    if pr.blocks.len() > 65536 { return (CFG_TV_SKIP_EXTENDED, "over 65536 CFG-TV blocks") }
+    if pr.blocks.any({ blk => blk.op_len > 32768 }) { return (CFG_TV_SKIP_EXTENDED, "over 32768 ops in block") }
     if pr.vals.any({ v => v.ty is .Prim(.F16 | .F32x4 | .U32x4) }) {
         return (CFG_TV_SKIP_TYPE, "unsupported float or vector type")
     }
@@ -569,6 +571,9 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
                 tail_table = .Some((index.idx, default_proc.clone(), targets.clone(), args.clone()))
             }
         }
+        if op_count > 32768 {
+            return X86CfgSource { reason: CFG_TV_SKIP_EXTENDED, why: "over 32768 ops in block", line: pr.span.line }
+        }
         x86_cfg_patch_count(mut out, op_count_pos, op_count)
         if tail_table is .Some((idx_v, def_p, tgts, targs)) {
             out.push(CFG_TV_EXIT_TAIL_CALL_TABLE)
@@ -618,6 +623,9 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             let true_moves = !edge_moves_are_noop(b, pr.edges[t].to.idx, pr.edges[t].args)
             x86_cfg_edge(mut out, b, pr.edges[f], mut extra, true_moves)?
         } else { out.push(CFG_TV_EXIT_UNREACHABLE) }
+    }
+    if pr.blocks.len() + extra.len() > 65536 {
+        return X86CfgSource { reason: CFG_TV_SKIP_EXTENDED, why: "over 65536 CFG-TV blocks", line: pr.span.line }
     }
     if !extra.is_empty() {
         let total = (pr.blocks.len() + extra.len()).to_u32()

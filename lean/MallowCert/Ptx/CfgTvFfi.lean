@@ -418,7 +418,7 @@ private def readBody (m : PtxModule) : WireDecode Witness := do
         params := bin d .ne d n :: low n n :: .const n 0 :: low d d :: params
       params := (narrow d n t).reverse ++ params
   guard (abi.reverse == m.params)
-  let nb ← count 8192
+  let nb ← count 65536
   let mut blocks := #[]
   let mut pcs := #[]
   let mut extra : Array (Nat × Block Fn) := #[]
@@ -463,7 +463,7 @@ private def readBody (m : PtxModule) : WireDecode Witness := do
     let some (moves,tail) := finish ts (← exitField n nb) | failure
     let part := Block.mk (if first then ps else []) (ops.reverse ++ moves) tail
     if first then blocks := blocks.push part else extra := extra.push (start,part)
-  guard (blocks.size + extra.size ≤ 8192)
+  guard (blocks.size + extra.size ≤ 131072)
   for (pc,b) in extra do
     blocks := blocks.push b
     pcs := pcs.push pc

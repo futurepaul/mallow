@@ -41,7 +41,8 @@ def Flow.source (a : Flow) : ScalarSrc → FlowLevel
     Reject private indexed stack writes (no statically known wipe range).
     Aligned scalar spills can be overwritten by any public qword. -/
 def allowed (a : Flow) (z : Aux) : Insn → Bool
-  | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .maskedMove .. => false
+  | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .maskedMove ..
+  | .kmovToGpr .. | .maskAlu .. | .vecToMask .. => false
   | .arrStore _ src _ => a.opt src == .pub
   | .vecStore _ m => !m.stack || a.inputs z == .pub
   | .ret => a.dirty.isEmpty
@@ -102,7 +103,7 @@ def update (a : Flow) (z : Aux) : Insn → Flow
   | .vecPtest .. => a.setF (a.inputs z)
   | .ucomis _ l r => a.setF (flowJoin (a.v l) (a.v r))
   | .nop | .assertFact .. | .jcc .. | .jmp .. | .ret | .trap | .bswap .. | .arrStore ..
-  | .kmovFromGpr .. | .maskedMove .. | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp => a
+  | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp => a
 
 abbrev Node := Nat × Flow
 abbrev Hints := Nat → Aux

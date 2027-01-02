@@ -79,6 +79,22 @@ theorem stepEffects_sound (ins : Insn) (family : ins.stepFamily = .effects) : St
   | kmovFromGpr w k r =>
       rw [h_ins] at hchk
       exact finishNext hchk (kmovPost_sound w k r hs)
+  | kmovToGpr w dst k =>
+      rw [h_ins] at hchk
+      simp only [Bool.and_eq_true, bne_iff_ne] at hchk
+      obtain ⟨hr, hn⟩ := hchk
+      simp only [beq_false_of_ne hr, Bool.false_eq_true, ↓reduceIte]
+      have hw : (if w == .w64 then Width.w64 else .w32) = .w32 ∨
+          (if w == .w64 then Width.w64 else .w32) = .w64 := by cases w <;> simp
+      have ht := vecResult_sound (if w == .w64 then .w64 else .w32) w.width (s.regs.get dst) (s.kregs k.index) hw
+      exact finishNext hn (writeFresh_sound (dst := dst) (cap := .scalar)
+        (keepFlags := true) hwf hs ht.1 ht.2 trivial (fun _ => rfl))
+  | maskAlu op w dst lhs rhs =>
+      rw [h_ins] at hchk
+      exact finishNext hchk (clearMask_sound dst (evalMaskAlu op w (s.kregs lhs.index) (s.kregs rhs.index)) s.vecCount hs)
+  | vecToMask dst =>
+      rw [h_ins] at hchk
+      exact finishNext hchk (clearMask_sound dst ((s.vecOracle s.vecCount).data.truncate 64) (s.vecCount + 1) hs)
   | maskedMove wr lane reg k z m =>
       rw [h_ins] at hchk
       obtain ⟨hc,hn⟩ := Bool.and_eq_true_iff.mp hchk

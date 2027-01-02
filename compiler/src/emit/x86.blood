@@ -3310,6 +3310,61 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             b.insns.push(.Bzhi { w: .W64, dst: .R11, src: .R11, count })
             b.insns.push(.KmovFromGpr { w, dst, src: .R11 })
         }
+        .MaskFromGpr { mask, src, bits } => {
+            let .Some(dst) = mallow.isa.mask_reg(mask) else { fail X86LowerError { message: "invalid mask register" } }
+            let sr = load_home_to_reg(mut b, b.homes[src.idx.to_u64()].primary, .R10)
+            let w: mallow.isa.MachMaskWidth = if bits == 16 { .W16 } else if bits == 32 { .W32 } else { .W64 }
+            b.insns.push(.KmovFromGpr { w, dst, src: sr })
+        }
+        .MaskToGpr { dst, mask, bits } => {
+            let .Some(src) = mallow.isa.mask_reg(mask) else { fail X86LowerError { message: "invalid mask register" } }
+            let _ = b.val_const.remove(dst.idx)
+            let dh = b.homes[dst.idx.to_u64()].primary
+            let dst_r = dh.reg_or(.Rax)
+            let w: mallow.isa.MachMaskWidth = if bits == 16 { .W16 } else if bits == 32 { .W32 } else { .W64 }
+            b.insns.push(.KmovToGpr { w, dst: dst_r, src })
+            store_reg_to_home(mut b, dst_r, dh)
+        }
+        .MaskAlu { mnemonic, dst, lhs, rhs, bits } => {
+            let .Some(d) = mallow.isa.mask_reg(dst) else { fail X86LowerError { message: "invalid mask register" } }
+            let .Some(l) = mallow.isa.mask_reg(lhs) else { fail X86LowerError { message: "invalid mask register" } }
+            let .Some(r) = mallow.isa.mask_reg(rhs ?? lhs) else { fail X86LowerError { message: "invalid mask register" } }
+            let stem: view str = mnemonic[0..mnemonic.len() - 1]
+            let .Some(op_k) = mallow.isa.mask_alu_op(stem.to_owned()) else { fail X86LowerError { message: "unsupported mask op '$mnemonic'" } }
+            let w: mallow.isa.MachMaskWidth = if bits == 16 { .W16 } else if bits == 32 { .W32 } else { .W64 }
+            b.insns.push(.MaskAlu { op: op_k, w, dst: d, lhs: l, rhs: r })
+        }
+        .SimdMaskOp { mnemonic, operands, mask, zeroing } => {
+            let .Some(k) = mallow.isa.mask_reg(mask) else { fail X86LowerError { message: "invalid mask register" } }
+            let is_compress = mnemonic == "vpcompressb" || mnemonic == "vpexpandb"
+            if b.recording {
+                let access: mallow.isa.X86OperandAccess = if is_compress {
+                    if zeroing { .Write } else { .ReadWrite }
+                } else { .Read }
+                x86_vector_row(mut b, oi, mnemonic, operands, access, true)?
+            }
+            let args = b.vectors.args[oi]
+            if is_compress {
+                let .Some(op_m) = mallow.isa.vec_mask_rr_op(mnemonic) else { fail X86LowerError { message: "unsupported masked op '$mnemonic'" } }
+                if args.len() != 2 { fail X86LowerError { message: "invalid $mnemonic operands" } }
+                let dst = vec_operand(args[0])?
+                let src = vec_operand(args[1])?
+                if dst.w != src.w { fail X86LowerError { message: "mismatched $mnemonic vector widths" } }
+                b.insns.push(.VecPure { op: .MaskRR { op: op_m, dst, src, mask: k, zeroing } })
+            } else if mnemonic == "vpmovb2m" {
+                if args.len() != 1 { fail X86LowerError { message: "invalid vpmovb2m operands" } }
+                let src = vec_operand(args[0])?
+                b.insns.push(.VecToMask { dst: k, src })
+            } else if mnemonic == "vpcmpeqb" || mnemonic == "vpcmpgtb" {
+                if args.len() != 2 { fail X86LowerError { message: "invalid $mnemonic operands" } }
+                let lhs = vec_operand(args[0])?
+                let rhs = vec_operand(args[1])?
+                if lhs.w != rhs.w { fail X86LowerError { message: "mismatched $mnemonic vector widths" } }
+                b.insns.push(.VecCmpMask { signed_gt: mnemonic == "vpcmpgtb", dst: k, lhs, rhs })
+            } else {
+                fail X86LowerError { message: "unsupported masked vector op '$mnemonic'" }
+            }
+        }
         .SimdLoad { mnemonic, aligned, base, index, scale, disp, bytes, .. }
         | .SimdStore { mnemonic, aligned, base, index, scale, disp, bytes, .. } => {
             let eff_scale = if scale == 0 { 1 } else { scale }
@@ -3745,7 +3800,7 @@ priv fn x86_vectors(pr: mallow.ir.IrProc, depths: Vec<u32>) -> X86Vectors {
 // Resolve the very row consumed by instruction selection. The generated
 // operand metadata distinguishes destructive destinations from tests.
 priv fn x86_vector_row(mut b: X86ProcBuilder, oi: u64, mnemonic: str, raw: Vec<str>,
-    access: mallow.isa.X86OperandAccess) fails { X86LowerError } {
+    access: mallow.isa.X86OperandAccess, force_evex: bool = false) fails { X86LowerError } {
     let row: Vec<VecArg> = []
     for operand in raw {
         let .Some(arg) = resolve_vec_reg(b.index, b.vectors.locals, operand)
@@ -3754,7 +3809,7 @@ priv fn x86_vector_row(mut b: X86ProcBuilder, oi: u64, mnemonic: str, raw: Vec<s
     }
     let vl = b.index.has_feature("avx512f") && b.index.has_feature("avx512vl") && mallow.isa.evex_vl_op(mnemonic)
         && (!mallow.isa.evex_bw_op(mnemonic) || b.index.has_feature("avx512bw"))
-    let evex = vl || row.any({ a => a.w is .W512 })
+    let evex = force_evex || vl || row.any({ a => a.w is .W512 })
     let constant = raw.len() == 3 && raw[1] == raw[2]
         && (mnemonic == "vpxor" || mnemonic == "vpxord" || mnemonic.starts_with("vpcmpeq"))
     b.vectors.flow.op()
@@ -4240,6 +4295,10 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64, globals:
             .RRRI { op: m, dst, lhs, rhs, imm } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(lhs)}, ${gas_vec(rhs)}, $imm"
             .Vpblendvb { dst, lhs, rhs, mask } => "vpblendvb ${gas_vec(dst)}, ${gas_vec(lhs)}, ${gas_vec(rhs)}, ${gas_vec(mask)}"
             .RRI { op: m, dst, src, imm } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}, $imm"
+            .MaskRR { op: m, dst, src, mask, zeroing } => {
+                let z = if zeroing { "{z}" } else { "" }
+                "${m.mnem()} ${gas_vec(dst)}{k${mask.number()}}$z, ${gas_vec(src)}"
+            }
         }
         .Bzhi { w, dst, src, count } => "bzhi ${w.reg_name(dst)}, ${w.reg_name(src)}, ${w.reg_name(count)}"
         .KmovFromGpr { w, dst, src } => {
@@ -4247,11 +4306,29 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64, globals:
             let width: mallow.isa.MachWidth = if w is .W64 { .W64 } else { .W32 }
             "kmov$suffix k${dst.number()}, ${width.reg_name(src)}"
         }
+        .KmovToGpr { w, dst, src } => {
+            let suffix = match w { .W16 => "w", .W32 => "d", .W64 => "q" }
+            let width: mallow.isa.MachWidth = if w is .W64 { .W64 } else { .W32 }
+            "kmov$suffix ${width.reg_name(dst)}, k${src.number()}"
+        }
+        .MaskAlu { op, w, dst, lhs, rhs } => {
+            let suffix = match w { .W16 => "w", .W32 => "d", .W64 => "q" }
+            if op is .Knot {
+                "${op.mnem()}$suffix k${dst.number()}, k${lhs.number()}"
+            } else {
+                "${op.mnem()}$suffix k${dst.number()}, k${lhs.number()}, k${rhs.number()}"
+            }
+        }
         .VecLoadMasked { op, dst, mask, zeroing, mem } => {
             let z = if zeroing { "{z}" } else { "" }
             "${op.mnem()} ${gas_vec(dst)}{k${mask.number()}}$z, ${gas_vec_mem(mem, globals)}"
         }
         .VecStoreMasked { op, src, mask, mem } => "${op.mnem()} ${gas_vec_mem(mem, globals)}{k${mask.number()}}, ${gas_vec(src)}"
+        .VecToMask { dst, src } => "vpmovb2m k${dst.number()}, ${gas_vec(src)}"
+        .VecCmpMask { signed_gt, dst, lhs, rhs } => {
+            let m = if signed_gt { "vpcmpgtb" } else { "vpcmpeqb" }
+            "$m k${dst.number()}, ${gas_vec(lhs)}, ${gas_vec(rhs)}"
+        }
         .Shrx { w, dst, src, count } => "shrx ${w.reg_name(dst)}, ${w.reg_name(src)}, ${w.reg_name(count)}"
         .Shlx { w, dst, src, count } => "shlx ${w.reg_name(dst)}, ${w.reg_name(src)}, ${w.reg_name(count)}"
         .Sarx { w, dst, src, count } => "sarx ${w.reg_name(dst)}, ${w.reg_name(src)}, ${w.reg_name(count)}"

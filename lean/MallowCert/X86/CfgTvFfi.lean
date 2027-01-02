@@ -307,6 +307,18 @@ private def readOp (ts : Array UInt8) (homes : Array (Option H)) (baseRid : Nat)
     guard (noMask.toNat < mask && mask ≤ 7 && [16,32,64].contains bits)
     return [.const (n+1) (BitVec.allOnes 64),.binop (n+2) (.bzhi .w64) (n+1) src,
       .call none (maskTag mask bits) [n+2]]
+  | x86OpMaskFromGpr =>
+    let src ← val
+    let mask := (← byte).toNat
+    let bits := (← byte).toNat
+    guard (noMask.toNat < mask && mask ≤ 7 && [16,32,64].contains bits)
+    return [.call none (maskTag mask bits) [src]]
+  | x86OpMaskToGpr =>
+    let d ← val
+    let mask := (← byte).toNat
+    let bits := (← byte).toNat
+    guard (noMask.toNat < mask && mask ≤ 7 && [16,32,64].contains bits)
+    return [.call (some d) (maskOutTag mask bits) []]
   | x86OpSpillArgs => return (← ids n 8).map (fun d => fromVec d)
   | x86OpReload => return [intoVec (← val)]
   | x86OpFromBits | x86OpToBits | x86OpSqrt | x86OpRound | x86OpTrunc =>

@@ -4327,8 +4327,11 @@ priv fn check_physical_vectors(mut lo: ProcLowerer, mnemonic: str, operands: Vec
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "vector register '$name' outside register bank 0..31"))
             continue
         }
+        let mask_dst = !operands.is_empty() && lo.masks.contains(operands[0].trim())
+        let evex_mask_cmp = (mnemonic == "vpcmpeqb" || mnemonic == "vpcmpgtb") && mask_dst
         let vl = lo.index.has_feature("avx512f") && lo.index.has_feature("avx512vl")
-            && mallow.isa.evex_vl_op(mnemonic) && (!mallow.isa.evex_bw_op(mnemonic) || lo.index.has_feature("avx512bw"))
+            && (mallow.isa.evex_vl_op(mnemonic) || mnemonic == "vpmovb2m" || evex_mask_cmp)
+            && ((!mallow.isa.evex_bw_op(mnemonic) && mnemonic != "vpmovb2m" && !evex_mask_cmp) || lo.index.has_feature("avx512bw"))
         if !lo.in_unsafe && n >= 16 && !vl
             && !operands.any({ op => physical_vector_bytes(op.trim()) == .Some(64) }) {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "register '$name' requires an EVEX instruction"))
@@ -4499,14 +4502,125 @@ priv fn lower_safe_x86_asm(
         }
         return true
     }
+    if mnemonic == "kmovw" || mnemonic == "kmovd" || mnemonic == "kmovq" {
+        let bits: u32 = if mnemonic == "kmovw" { 16 } else if mnemonic == "kmovd" { 32 } else { 64 }
+        if operands.len() == 2 {
+            let op0 = operands[0].trim()
+            let op1 = operands[1].trim()
+            if lo.masks.get_cloned(op0) is .Some(mask) {
+                let sname = unwrap_asm_var(op1)
+                if lo.locals.get_cloned(sname) is .Some(src) {
+                    let ty = val_type(lo, src)
+                    let ok_ty = if bits == 64 { ty is .Prim(.U64) }
+                        else if bits == 32 { ty is .Prim(.U32 | .U64) }
+                        else { ty is .Prim(.U16 | .U32 | .U64) }
+                    if ok_ty {
+                        emit_op(mut lo, .MaskFromGpr { mask, src, bits })
+                        return true
+                    }
+                }
+            } else if lo.masks.get_cloned(op1) is .Some(mask) {
+                let dname = unwrap_asm_var(op0)
+                if lo.locals.get_cloned(dname) is .Some(old_v) {
+                    let ty = val_type(lo, old_v)
+                    let ok_ty = if bits == 64 { ty is .Prim(.U64) }
+                        else if bits == 32 { ty is .Prim(.U32 | .U64) }
+                        else { ty is .Prim(.U16 | .U32 | .U64) }
+                    if ok_ty {
+                        let dst = alloc_val(mut lo, dname, ty, lo.vals[old_v.idx.to_u64()].is_saved)
+                        emit_op(mut lo, .MaskToGpr { dst, mask, bits })
+                        lo.locals.insert(dname, dst)
+                        return true
+                    }
+                }
+            }
+        }
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires a mask lease and a compatible unsigned integer local"))
+        return true
+    }
+    let mask_alu_spec: Option<(u32, bool)> = match mnemonic {
+        "kandw" | "korw" | "kxorw" => .Some((16, false))
+        "kandd" | "kord" | "kxord" => .Some((32, false))
+        "kandq" | "korq" | "kxorq" => .Some((64, false))
+        "knotw" => .Some((16, true))
+        "knotd" => .Some((32, true))
+        "knotq" => .Some((64, true))
+        _ => .None
+    }
+    if mask_alu_spec is .Some((bits, unary)) {
+        if unary {
+            if operands.len() == 2 && lo.masks.get_cloned(operands[0].trim()) is .Some(dst)
+                && lo.masks.get_cloned(operands[1].trim()) is .Some(lhs) {
+                emit_op(mut lo, .MaskAlu { mnemonic: mnemonic.clone(), dst, lhs, rhs: .None, bits })
+            } else {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires two mask leases"))
+            }
+        } else {
+            if operands.len() == 3 && lo.masks.get_cloned(operands[0].trim()) is .Some(dst)
+                && lo.masks.get_cloned(operands[1].trim()) is .Some(lhs)
+                && lo.masks.get_cloned(operands[2].trim()) is .Some(rhs) {
+                emit_op(mut lo, .MaskAlu { mnemonic: mnemonic.clone(), dst, lhs, rhs: .Some(rhs), bits })
+            } else {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires three mask leases"))
+            }
+        }
+        return true
+    }
+    if mnemonic == "vpmovb2m" {
+        if operands.len() == 2 && lo.masks.get_cloned(operands[0].trim()) is .Some(mask)
+            && !operands[1].contains("[") && vector_bytes(lo, operands[1]).is_some() {
+            emit_op(mut lo, .SimdMaskOp {
+                mnemonic: "vpmovb2m"
+                operands: [vector_operand(lo, operands[1])]
+                mask
+                zeroing: false
+            })
+        } else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "vpmovb2m requires a mask lease and a vector register"))
+        }
+        return true
+    }
+    if (mnemonic == "vpcmpeqb" || mnemonic == "vpcmpgtb") && operands.len() == 3
+        && lo.masks.get_cloned(operands[0].trim()) is .Some(mask) {
+        if !operands[1].contains("[") && !operands[2].contains("[")
+            && vector_bytes(lo, operands[1]) is .Some(bw) && vector_bytes(lo, operands[2]) == .Some(bw) {
+            emit_op(mut lo, .SimdMaskOp {
+                mnemonic: mnemonic.clone()
+                operands: [vector_operand(lo, operands[1]), vector_operand(lo, operands[2])]
+                mask
+                zeroing: false
+            })
+        } else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic into a mask requires two equal-width vector registers"))
+        }
+        return true
+    }
     if operands.len() == 2 && operands[0].contains("{") {
         let parts = operands[0].split("{")
         let first = parts[0].trim()
+        let zeroing = parts.len() == 3 && parts[2].replace(" ", "") == "z}"
+        let key = parts[1].trim()
+        if mnemonic == "vpcompressb" || mnemonic == "vpexpandb" {
+            let src = operands[1].trim()
+            if (parts.len() == 2 || zeroing) && key.ends_with("}")
+                && lo.masks.get_cloned(key[0..key.len()-1].trim()) is .Some(mask)
+                && !first.contains("[") && !src.contains("[")
+                && vector_bytes(lo, first) is .Some(bw) && vector_bytes(lo, src) == .Some(bw) {
+                check_physical_vectors(mut lo, mnemonic, [first.clone(), src.clone()], sp)
+                emit_op(mut lo, .SimdMaskOp {
+                    mnemonic: mnemonic.clone()
+                    operands: [vector_operand(lo, first), vector_operand(lo, src)]
+                    mask
+                    zeroing
+                })
+            } else {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires two equal-width vector registers and a mask lease"))
+            }
+            return true
+        }
         let store = first.contains("[")
         let vec = if store { operands[1].trim() } else { first.clone() }
         let addr = if store { first.clone() } else { operands[1].trim() }
-        let zeroing = parts.len() == 3 && parts[2].replace(" ", "") == "z}"
-        let key = parts[1].trim()
         if mallow.isa.mask_lane(mnemonic) > 0 && (parts.len() == 2 || (!store && zeroing))
             && key.ends_with("}") && lo.masks.get_cloned(key[0..key.len()-1].trim()) is .Some(mask)
             && vector_bytes(lo, vec) == .Some(64) && parse_simd_mem_operand(lo, addr) is .Some(mem) {
@@ -4523,6 +4637,10 @@ priv fn lower_safe_x86_asm(
         } else {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid masked ZMM move or unknown mask lease"))
         }
+        return true
+    }
+    if mnemonic == "vpcompressb" || mnemonic == "vpexpandb" {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires an opmask predicate {k} on the destination vector"))
         return true
     }
     if mnemonic == "prefetcht0" {

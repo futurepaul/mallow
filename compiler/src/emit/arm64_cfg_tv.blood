@@ -186,7 +186,8 @@ priv fn cfg_global(mut out: Vec<u8>, store: bool, d: u32, name: str, signed: boo
 priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp,
     scope: Option<ArmScope>, mi: u64) fails { ElfEmitError } {
     match op {
-        .Return { .. } | .CheckAssert { is_static: true, .. } | .SimdPure { .. } => out.push(CFG_TV_OP_NOP)
+        .Return { .. } | .CheckAssert { is_static: true, .. } | .SimdPure { .. }
+        | .MaskAlu { .. } | .SimdMaskOp { .. } => out.push(CFG_TV_OP_NOP)
         .SimdLoad { base, index, scale, disp, bytes, mask, mnemonic, .. }
         | .SimdStore { base, index, scale, disp, bytes, mask, mnemonic, .. } => {
             // Source memory request. An absent index names the block's zero.
@@ -208,6 +209,18 @@ priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrPro
         .PrefixMask { mask, src, bits } => {
             out.push(CFG_TV_X86_OP_PREFIX_MASK)
             out.push_u32_le(src.idx * 2)
+            out.push(mask)
+            out.push(bits.to_u8())
+        }
+        .MaskFromGpr { mask, src, bits } => {
+            out.push(CFG_TV_X86_OP_MASK_FROM_GPR)
+            out.push_u32_le(src.idx * 2)
+            out.push(mask)
+            out.push(bits.to_u8())
+        }
+        .MaskToGpr { dst, mask, bits } => {
+            out.push(CFG_TV_X86_OP_MASK_TO_GPR)
+            out.push_u32_le(dst.idx * 2)
             out.push(mask)
             out.push(bits.to_u8())
         }

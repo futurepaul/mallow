@@ -77,6 +77,11 @@ inductive VecRRROp where
   | vpaddsw | vpaddusb | vpsubsw | vpsubusb | vpmaxsb | vpminsb
   | vpminuw | vphaddd | vpsignw | vpsllvd | vpsravd | vpsrlvd
   | vpsraw | vaesenc | vaesenclast
+  | vpermb | vpermi2b
+  deriving BEq, Repr
+
+inductive VecMaskRROp where
+  | vpcompressb | vpexpandb
   deriving BEq, Repr
 
 /-- Unaligned reads with a register left operand, including VNNI m32bcst. -/
@@ -150,6 +155,7 @@ inductive VecPureOp where
   | rri (op : VecRRIOp) (dst src : VecOperand) (imm : UInt8)
   | rrri (op : VecRRRIOp) (dst lhs rhs : VecOperand) (imm : UInt8)
   | vpblendvb (dst lhs rhs mask : VecOperand)
+  | maskRR (op : VecMaskRROp) (dst src : VecOperand) (mask : MaskReg) (zeroing : Bool)
   deriving BEq, Repr
 
 inductive CallArg where
@@ -194,6 +200,8 @@ inductive MachInsn where
   | shlx (w : Width) (dst src count : Reg)
   | bzhi (w : Width) (dst src count : Reg)
   | kmovFromGpr (w : MaskWidth) (dst : MaskReg) (src : Reg)
+  | kmovToGpr (w : MaskWidth) (dst : Reg) (src : MaskReg)
+  | maskAlu (op : MaskAluOp) (w : MaskWidth) (dst lhs rhs : MaskReg)
   | shrx (w : Width) (dst src count : Reg)
   | sarx (w : Width) (dst src count : Reg)
   | imulReg (w : Width) (dst src : Reg)
@@ -221,6 +229,8 @@ inductive MachInsn where
   | ioReclaim (reg : Reg)
   | vecLoadMasked (op : VecLoadOp) (dst : VecOperand) (mask : MaskReg) (zeroing : Bool) (mem : Mach.VecMem)
   | vecStoreMasked (op : VecStoreOp) (src : VecOperand) (mask : MaskReg) (mem : Mach.VecMem)
+  | vecToMask (dst : MaskReg) (src : VecOperand)
+  | vecCmpMask (signedGt : Bool) (dst : MaskReg) (lhs rhs : VecOperand)
   | vecLoad (op : VecLoadOp) (aligned : Bool) (dst : VecOperand) (mem : Mach.VecMem)
   | vecStore (op : VecStoreOp) (aligned : Bool) (src : VecOperand) (mem : Mach.VecMem)
   | gprToVec (op : GprToVecOp) (dst : VecOperand) (src : Reg) (w : Width)
@@ -246,6 +256,9 @@ instance : WireField MaskReg := maskRegWire.asField
 
 def maskWidthWire := wireType% MaskWidth byte [0:w16(), 1:w32(), 2:w64()]
 instance : WireField MaskWidth := maskWidthWire.asField
+
+def maskAluOpWire := wireType% MaskAluOp byte [0:kand(), 1:kor(), 2:kxor(), 3:knot()]
+instance : WireField MaskAluOp := maskAluOpWire.asField
 
 def widthWire := wireType% Width byte [
   0:w8(), 1:w16(), 2:w32(), 3:w64()]
@@ -331,8 +344,11 @@ def vecRRROpWire := wireType% VecRRROp byte [
   73:vpmuludq(), 74:vpavgb(), 75:vpaddsw(), 76:vpaddusb(), 77:vpsubsw(),
   78:vpsubusb(), 79:vpmaxsb(), 80:vpminsb(), 81:vpminuw(), 82:vphaddd(),
   83:vpsignw(), 84:vpsllvd(), 85:vpsravd(), 86:vpsrlvd(), 87:vpsraw(),
-  88:vaesenc(), 89:vaesenclast()]
+  88:vaesenc(), 89:vaesenclast(), 90:vpermb(), 91:vpermi2b()]
 instance : WireField VecRRROp := vecRRROpWire.asField
+
+def vecMaskRROpWire := wireType% VecMaskRROp byte [0:vpcompressb(), 1:vpexpandb()]
+instance : WireField VecMaskRROp := vecMaskRROpWire.asField
 
 def vecRRIOpWire := wireType% VecRRIOp byte [
   0:vpshufd(), 1:vextracti128(), 2:vpslld(), 3:vpsrld(), 4:vpsrad(), 5:vpsllw(), 6:vpsrlw(), 7:vpsraw(),
@@ -393,7 +409,7 @@ def vecPureOpWire := wireType% VecPureOp byte [
   2:rrr(op, dst, lhs, rhs),
   3:rri(op, dst, src, imm), 4:sse(op, dst, src),
   5:rrri(op, dst, lhs, rhs, imm), 6:vpblendvb(dst, lhs, rhs, mask),
-  7:sha(op, dst, src)]
+  7:sha(op, dst, src), 8:maskRR(op, dst, src, mask, zeroing)]
 instance : WireField VecPureOp := vecPureOpWire.asField
 
 /-- Single-byte opcode tags emitted by the schema must decode back to the
@@ -415,6 +431,12 @@ theorem VecRROp.tag_roundtrip (op : VecRROp) : tagRoundtrip vecRROpWire op := by
   cases op <;> rfl
 
 theorem VecLoadOp.tag_roundtrip (op : VecLoadOp) : tagRoundtrip vecLoadOpWire op := by
+  cases op <;> rfl
+
+theorem VecMaskRROp.tag_roundtrip (op : VecMaskRROp) : tagRoundtrip vecMaskRROpWire op := by
+  cases op <;> rfl
+
+theorem MaskAluOp.tag_roundtrip (op : MaskAluOp) : tagRoundtrip maskAluOpWire op := by
   cases op <;> rfl
 
 set_option maxHeartbeats 2000000 in
@@ -478,6 +500,8 @@ def machInsnWire := wireType% MachInsn word [
   0x0043:sarx(w, dst, src, count),
   0x0044:bzhi(w, dst, src, count),
   0x0045:kmovFromGpr(w, dst, src),
+  0x0046:kmovToGpr(w, dst, src),
+  0x0047:maskAlu(op, w, dst, lhs, rhs),
   0x0050:imulReg(w, dst, src),
   0x0051:imulImm(w, dst, src, imm),
   0x0052:cqo(w),
@@ -508,17 +532,19 @@ def machInsnWire := wireType% MachInsn word [
   0x0095:vecPtestMem(lhs, mem),
   0x0096:vecAluMem(op, dst, lhs, mem),
   0x0097:vecLoadMasked(op, dst, mask, zeroing, mem),
-  0x0098:vecStoreMasked(op, src, mask, mem)]
+  0x0098:vecStoreMasked(op, src, mask, mem),
+  0x0099:vecToMask(dst, src),
+  0x009a:vecCmpMask(signedGt, dst, lhs, rhs)]
 instance : WireField MachInsn := machInsnWire.asField
 
 end Mach
 
 open Mach in
 def machSchema : List WireSchema := [
-  maskRegWire.schema, maskWidthWire.schema, regWire.schema, widthWire.schema, aluOpWire.schema, condWire.schema, vecRegWire.schema,
+  maskRegWire.schema, maskWidthWire.schema, maskAluOpWire.schema, regWire.schema, widthWire.schema, aluOpWire.schema, condWire.schema, vecRegWire.schema,
   vecWidthWire.schema, scalarOpWire.schema, vecLoadOpWire.schema, vecStoreOpWire.schema,
   gprToVecOpWire.schema, vecToGprOpWire.schema, vecRROpWire.schema, vecRRROpWire.schema,
-  vecRRIOpWire.schema, vecRRRIOpWire.schema, vecMemAluOpWire.schema, fenceOpWire.schema, vecOperandWire.schema, addressWire.schema,
+  vecMaskRROpWire.schema, vecRRIOpWire.schema, vecRRRIOpWire.schema, vecMemAluOpWire.schema, fenceOpWire.schema, vecOperandWire.schema, addressWire.schema,
   memWire.schema, vecMemWire.schema, sseOpWire.schema, shaOpWire.schema, vecPureOpWire.schema, callArgWire.schema, machInsnWire.schema]
 
 def machWireMagic : UInt32 := 0x314d574d -- "MWM1", little endian
@@ -625,6 +651,9 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
   | .shlx w d s c => .shlx w d s c
   | .bzhi w d s c => .bzhi w d s c
   | .kmovFromGpr w k r => .kmovFromGpr w k r
+  | .kmovToGpr w d k => .kmovToGpr w d k
+  | .maskAlu op w d l r => .maskAlu op w d l r
+  | .vecToMask k _ | .vecCmpMask _ k _ _ => .vecToMask k
   | .vecLoadMasked op d k z m => .maskedMove false op.maskLane d.index k z m.toMem
   | .vecStoreMasked op s k m => .maskedMove true op.maskLane s.index k false m.toMem
   | .shrx w d s c => .shrx w d s c
@@ -665,7 +694,7 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
     if op == .ucomiss || op == .ucomisd then .ucomis (op == .ucomisd) d.index s.index else .vecPure
   | .vecPure (.rr op _ _) => if op == .vptest then .vecPtest false none else .vecPure
   | .vecPure (.sha ..) | .vecPure .vzeroupper | .vecPure (.rrr ..) | .vecPure (.rri ..)
-  | .vecPure (.rrri ..) | .vecPure (.vpblendvb ..) => .vecPure
+  | .vecPure (.rrri ..) | .vecPure (.vpblendvb ..) | .vecPure (.maskRR ..) => .vecPure
   | .vecPtestMem _ m => .vecPtest false (some m.toMem)
 
 namespace Mach
@@ -717,7 +746,8 @@ def VecRRROp.evexOK : VecRRROp → Bool
   | .vpaddb | .vpaddw | .vpaddd | .vpsubb | .vpsubd | .vpmaddwd | .vpmaxsd | .vpminsd
   | .vaddps | .vsubps | .vmulps | .vminps | .vmaxps | .vfmadd231ps
   | .vpdpbusd | .vpmulld | .vpmaddubsw | .vpshufb | .vdivps | .vpermd
-  | .vpackssdw | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw | .vpsraw => true
+  | .vpackssdw | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw | .vpsraw
+  | .vpermb | .vpermi2b => true
   | _ => false
 
 def VecRRROp.widthOK (op : VecRRROp) (w : VecWidth) : Bool :=
@@ -802,6 +832,7 @@ def VecPureOp.valid : VecPureOp → Bool
     | .vpalignr | .vpblendd | .vpblendw => d.w == r.w
   | .vpblendvb d l r m =>
     d.vex && l.vex && r.vex && m.vex && d.w == l.w && d.w == r.w && d.w == m.w
+  | .maskRR _ d s k _ => k != .k0 && d.w == s.w
 
 def CallArg.valid : CallArg → Bool
   | .scalar => true
@@ -833,7 +864,10 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
   | .movImm w d n => d != .rsp && (w == .w64 || Mach.immOK w n)
   | .vecLoadMasked _ v k _ m | .vecStoreMasked _ v k m =>
     k != .k0 && v.w == .w512 && m.bytes == 64 && m.addr.valid
-  | .kmovFromGpr .. => true
+  | .kmovFromGpr .. | .vecToMask .. => true
+  | .kmovToGpr _ d _ => d != .rsp
+  | .maskAlu op _ _ l r => op != .knot || l == r
+  | .vecCmpMask _ _ l r => l.w == r.w
   | .assertOrder x y _ => x != .rsp && y != .rsp
   | .movReg _ d _ | .movsxReg _ _ d _ | .cmovReg _ _ d _ | .aluReg _ _ d _
   | .incDec _ _ d | .unaryNot d | .neg _ d | .bswap _ d | .scalarReg _ _ d _
@@ -988,6 +1022,7 @@ def VecPureOp.row : VecPureOp → SimdRow
   | .rri o d a k => ⟨.pure,spelling vecRRIOpWire o,[d.arg,a.arg,(k.toNat,0)],0,false⟩
   | .rrri o d a b k => ⟨.pure,spelling vecRRRIOpWire o,[d.arg,a.arg,b.arg,(k.toNat,0)],0,false⟩
   | .vpblendvb d a b k => ⟨.pure,"vpblendvb",[d.arg,a.arg,b.arg,k.arg],0,false⟩
+  | .maskRR o d s k z => ⟨.pure,spelling vecMaskRROpWire o,[d.arg,s.arg],k.index,z⟩
   | .sha o d a => ⟨.pure,spelling shaOpWire o,[d.arg,a.arg] ++
       (if o == .sha256rnds2 then [(0,16)] else []),0,false⟩
   | .sse o d a => ⟨.pure,spelling sseOpWire o,[d.arg,a.arg],0,false⟩
@@ -1058,14 +1093,33 @@ def SimdRow.eval (row : SimdRow) (bank : VecBank) (masks : MaskBank) (mem : V)
   | .pure,[] =>
     guard (row.name == "vzeroupper")
     return {bank := fun r => if r.val < 16 then zeroExtend ((bank r).truncate 128) else bank r}
-  | .pure,[(d,_),(a,_),(b,_),(k,0)] =>
-    guard (row.name == "vpclmulqdq")
-    return put d (product64 k (reg a) (reg b))
+  | .pure,[(d,n),(a,_),(b,_),(k,0)] =>
+    if row.name == "vpclmulqdq" then return put d (product64 k (reg a) (reg b))
+    guard (row.name == "vpalignr")
+    return put d (palignr (width n) (reg a) (reg b) k)
   | .pure,[(d,n),(a,_),(b,bw)] =>
     if bw == 0 then return put d (← immediate (width n) row.name (reg a) b)
-    let (l,op) ← bin row.name
-    return put d (binary (width n) l op (reg a) (reg b))
-  | .pure,[(d,n),(a,_)] => return put d (← unary (width n) row.name (reg a))
+    match bin row.name with
+    | some (l,op) => return put d (binary (width n) l op (reg a) (reg b))
+    | none =>
+      if row.name == "vpshufb" then return put d (pshufb (width n) (reg a) (reg b))
+      if row.name == "vpermb" then return put d (permb (width n) (reg a) (reg b))
+      guard (row.name == "vpermi2b")
+      -- Intel SDM VPERMI2B (66 0F 38 75): d = indices (overwritten), a = table1, b = table2.
+      return put d (permi2b (width n) (reg a) (reg d) (reg b))
+  | .pure,[(d,n),(a,_)] =>
+    if row.name == "vpcompressb" then
+      return put d (compressb (width n) (masks row.mask) row.zeroing (reg d) (reg a))
+    if row.name == "vpexpandb" then
+      return put d (expandb (width n) (masks row.mask) row.zeroing (reg d) (reg a))
+    if row.name == "vpcmpeqb" then
+      return {bank,data := zeroExtend (cmpbMask (width n) false (reg d) (reg a))}
+    if row.name == "vpcmpgtb" then
+      return {bank,data := zeroExtend (cmpbMask (width n) true (reg d) (reg a))}
+    return put d (← unary (width n) row.name (reg a))
+  | .pure,[(a,n)] =>
+    guard (row.name == "vpmovb2m")
+    return {bank,data := zeroExtend (movb2m (width n) (reg a))}
   | .load,[(d,n),(a,_)] =>
     let (l,op) ← bin row.name
     return put d (binary (width n) l op (reg a) mem)
@@ -1100,13 +1154,20 @@ def MachInsn.simdRow : MachInsn → Option Mach.SimdRow
   | .vecStoreMasked o a k _ => some ⟨.store,Mach.spelling Mach.vecStoreOpWire o,[a.arg],k.index,false⟩
   | .gprToVec o d _ _ => some ⟨.input,Mach.spelling Mach.gprToVecOpWire o,[d.arg],0,false⟩
   | .vecToGpr o _ a .. => some ⟨.output,Mach.spelling Mach.vecToGprOpWire o,[a.arg],0,false⟩
+  | .vecToMask k s => some ⟨.pure,"vpmovb2m",[s.arg],k.index,false⟩
+  | .vecCmpMask gt k l r => some ⟨.pure,if gt then "vpcmpgtb" else "vpcmpeqb",[l.arg,r.arg],k.index,false⟩
+  | .maskAlu op w d l r =>
+    let sfx := match w with | .w16 => "w" | .w32 => "d" | .w64 => "q"
+    let bits := w.width.bits
+    let args := if op == .knot then [(l.index.val,bits)] else [(l.index.val,bits),(r.index.val,bits)]
+    some ⟨.pure,Mach.spelling Mach.maskAluOpWire op ++ sfx,args,d.index,false⟩
   | _ => none
 
 /-- Masked moves use maskedLanes in the safety machine, which checks
 each enabled address independently. Never read a disabled lane here. -/
 def Mach.SimdRow.resolve (row : Mach.SimdRow) (ins : MachInsn) (s : MachineState)
     (maxRid : Nat) : Option VecResult := do
-  guard (row.mask == 0)
+  guard (row.form == .pure || row.mask == 0)
   let mem ← match ins with
     | .vecLoad _ _ _ m | .vecAluMem _ _ _ m => s.vectorRead m.toMem maxRid
     | _ => some 0

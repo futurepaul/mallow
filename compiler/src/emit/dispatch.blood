@@ -104,7 +104,8 @@ priv fn infer_x86_features(ir: mallow.ir.IrModule, root: str, mut features: Vec<
                         _ => { if mnemonic.starts_with("v") { features.push("avx") } }
                     }
                 } else if op is .SimdPure { .. } | .SimdLoad { .. } | .SimdStore { .. }
-                    | .SimdFromGpr { .. } | .SimdToGpr { .. } | .PrefixMask { .. } {
+                    | .SimdFromGpr { .. } | .SimdToGpr { .. } | .PrefixMask { .. }
+                    | .MaskFromGpr { .. } | .MaskToGpr { .. } | .MaskAlu { .. } | .SimdMaskOp { .. } {
                     features.push("avx")
                 }
             }
@@ -118,7 +119,8 @@ priv fn valid_feature(tier: DispatchTierKind, f: str) -> bool {
         .X86Avx512 | .X86Avx2 => {
             f == "avx" || f == "avx2" || f == "bmi2" || f == "fma"
                 || f == "popcnt" || f == "sse4.2" || f == "bmi1" || f == "lzcnt"
-                || (tier is .X86Avx512 && (f == "avx512f" || f == "avx512bw" || f == "avx512vl"))
+                || (tier is .X86Avx512 && (f == "avx512f" || f == "avx512bw" || f == "avx512vl"
+                    || f == "avx512vbmi" || f == "avx512vbmi2"))
         }
         .Arm64Neon => f == "neon"
         .Wasm32 => f == "simd128"
@@ -445,7 +447,9 @@ priv const ARM64_GUARD: str = "defined(__aarch64__) || defined(_M_ARM64)"
 
 // No feature-specific intrinsics in the baseline translation unit. Guard
 // XGETBV itself before executing it, including when running inside a VM.
-priv fn cpu_probe() -> str {
+priv fn cpu_probe(vbmi: bool) -> str {
+    let ext_enum = if vbmi { ",\n       MW_VBMI = 512, MW_VBMI2 = 1024" } else { "" }
+    let ext_check = if vbmi { "\n    if (c & (1u << 1)) caps |= MW_VBMI;\n    if (c & (1u << 6)) caps |= MW_VBMI2;" } else { "" }
     """
     #if defined(__x86_64__) || defined(_M_X64)
     #include <stdatomic.h>
@@ -472,7 +476,7 @@ priv fn cpu_probe() -> str {
     }
     #endif
     enum { MW_READY = 1, MW_AVX2 = 2, MW_AVX512 = 4, MW_FMA = 8, MW_VL = 16,
-           MW_POPCNT = 32, MW_CRC32 = 64, MW_BMI1 = 128, MW_LZCNT = 256 };
+           MW_POPCNT = 32, MW_CRC32 = 64, MW_BMI1 = 128, MW_LZCNT = 256$ext_enum };
     static unsigned mw_detect(void) {
         unsigned b, c, caps = MW_READY;
         if (mw_cpuid(0, &b, &c) < 7) return caps;
@@ -494,7 +498,7 @@ priv fn cpu_probe() -> str {
         if (b & (1u << 5)) caps |= MW_AVX2;
         const unsigned zmm = (1u << 16) | (1u << 30);
         if ((state & 0xE6u) == 0xE6u && (b & zmm) == zmm) caps |= MW_AVX512;
-        if (b & (1u << 31)) caps |= MW_VL;
+        if (b & (1u << 31)) caps |= MW_VL;$ext_check
         return caps;
     }
     static unsigned mw_caps(mw_dispatch_tier best) {
@@ -544,6 +548,8 @@ priv fn required_caps(t: DispatchTarget) -> str {
     if t.tier is .X86Avx512 && t.features.contains("avx2") { mask.push(" | MW_AVX2") }
     if t.features.contains("fma") { mask.push(" | MW_FMA") }
     if t.features.contains("avx512vl") { mask.push(" | MW_VL") }
+    if t.features.contains("avx512vbmi") { mask.push(" | MW_VBMI") }
+    if t.features.contains("avx512vbmi2") { mask.push(" | MW_VBMI2") }
     if t.features.contains("popcnt") { mask.push(" | MW_POPCNT") }
     if t.features.contains("sse4.2") { mask.push(" | MW_CRC32") }
     if t.features.contains("bmi1") { mask.push(" | MW_BMI1") }
@@ -676,16 +682,18 @@ pub fn emit_c_dispatch_source(plan: DispatchPlan) -> str {
     let prefix = "mw_${plan.name}"
     let out = "#include \"${plan.name}_dispatch.h\"\n"
     let simd = false
+    let vbmi = false
     let gpu = false
     for pr in plan.procs {
         for t in pr.tiers {
             if t.tier is .X86Avx2 | .X86Avx512 { simd = true }
+            if t.features.contains("avx512vbmi") || t.features.contains("avx512vbmi2") { vbmi = true }
             if t.tier is .GpuPtx { gpu = true }
         }
     }
     out.push(env_probe())
     out.push("\n")
-    if simd { out.push(cpu_probe()); out.push("\n") }
+    if simd { out.push(cpu_probe(vbmi)); out.push("\n") }
     if gpu {
         out.push("""
             #include <stdatomic.h>

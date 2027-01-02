@@ -230,3 +230,86 @@ test "x86 CFG-TV rejects direct-store conversion precision and width mutations w
         }
     }
 }
+
+test "x86 CFG-TV certifies VBMI, VBMI2 and opmask ops and rejects mutations with fresh safety" {
+    provide { mallow.verify.MwCert } {
+        let src = """
+            target x86_64(+avx512f, +avx512bw, +avx512vl, +avx512vbmi, +avx512vbmi2);
+            export proc vbmi_kernel(src: slice<u8>, dst: mut slice<u8>, m: u64) -> u64 {
+                if src.len < 192 || dst.len < 128 { return 0; }
+                lease a: v512;
+                lease b: v512;
+                lease c: v512;
+                lease out: v512;
+                lease k1: mask;
+                lease k2: mask;
+                lease k3: mask;
+                lease res: u64 = 0;
+                vmovdqu8 a, [src.ptr + 0];
+                vmovdqu8 b, [src.ptr + 64];
+                vmovdqu8 c, [src.ptr + 128];
+                vpermb out, b, a;
+                vpermi2b out, b, c;
+                vpmovb2m k1, a;
+                vpcmpeqb k2, out, c;
+                kmovq k3, m;
+                kandq k1, k1, k3;
+                kxorq k2, k2, k1;
+                knotq k3, k2;
+                vpcompressb a{k1}{z}, out;
+                vpexpandb b{k2}, a;
+                vmovdqu8 [dst.ptr + 0], a;
+                vmovdqu8 [dst.ptr + 64], b;
+                kmovq res, k3;
+                vzeroupper;
+                return res;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert c.diags.is_empty()
+        let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        assert v.diags.is_empty()
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let xm0 = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let good = certify_with_policy(c.ir, xm0, policy)?
+        assert good.cfg.checked_procs == 1 && good.cfg.skipped_procs == 0
+
+        for kind in 0..10 {
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let .Safe(body) = xm.procs[0].body.clone() else { assert false; return }
+            let changed = false
+            for i in 0..body.len() {
+                let ins = body[i].clone()
+                if kind == 0 && ins is .VecPure { op: .RRR { op: .Vpermb, dst, lhs, rhs } } {
+                    body[i] = .VecPure { op: .RRR { op: .Vpshufb, dst, lhs, rhs } }
+                } else if kind == 1 && ins is .VecPure { op: .RRR { op: .Vpermb, dst, lhs, rhs } } {
+                    body[i] = .VecPure { op: .RRR { op: .Vpermi2b, dst, lhs, rhs } }
+                } else if kind == 2 && ins is .VecPure { op: .MaskRR { op: .Vpcompressb, dst, src: s, mask, zeroing } } {
+                    body[i] = .VecPure { op: .MaskRR { op: .Vpexpandb, dst, src: s, mask, zeroing } }
+                } else if kind == 3 && ins is .VecPure { op: .MaskRR { op: .Vpcompressb, dst, src: s, mask, zeroing: true } } {
+                    body[i] = .VecPure { op: .MaskRR { op: .Vpcompressb, dst, src: s, mask, zeroing: false } }
+                } else if kind == 4 && ins is .VecPure { op: .MaskRR { op: .Vpexpandb, dst, src: s, mask, zeroing: false } } {
+                    body[i] = .VecPure { op: .MaskRR { op: .Vpexpandb, dst, src: s, mask, zeroing: true } }
+                } else if kind == 5 && ins is .MaskAlu { op: .Kand, w, dst, lhs, rhs } {
+                    body[i] = .MaskAlu { op: .Kor, w, dst, lhs, rhs }
+                } else if kind == 6 && ins is .MaskAlu { op: .Kxor, w, dst, lhs, rhs } {
+                    body[i] = .MaskAlu { op: .Kand, w, dst, lhs, rhs }
+                } else if kind == 7 && ins is .VecCmpMask { signed_gt: false, dst, lhs, rhs } {
+                    body[i] = .VecCmpMask { signed_gt: true, dst, lhs, rhs }
+                } else if kind == 8 && ins is .KmovFromGpr { w: .W64, dst, src: s } {
+                    body[i] = .KmovFromGpr { w: .W32, dst, src: s }
+                } else if kind == 9 && ins is .KmovToGpr { w: .W64, dst, src: s } {
+                    body[i] = .KmovToGpr { w: .W32, dst, src: s }
+                } else { continue }
+                changed = true
+                break
+            }
+            assert changed
+            xm.procs[0].body = .Safe(move body)
+            let elf = emit_x86_elf64(xm)?
+            let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+            assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
+        }
+    }
+}

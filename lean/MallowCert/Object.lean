@@ -134,7 +134,7 @@ private def vector (op : UInt16) (pp : UInt8) (d : VecOperand) (v : UInt8) (m : 
     (w := false) (tupleBytes : Int64 := 64) (compact := false) : Encoding :=
   let high := match m with | .reg i => decide (i ≥ 16) | .mem _ => false
   let ll : UInt8 := if d.w == .w512 then 0x40 else if d.w == .w256 then 0x20 else 0
-  if d.w == .w512 || vr d ≥ 16 || v ≥ 16 || high || op == 0x250 then
+  if d.w == .w512 || vr d ≥ 16 || v ≥ 16 || high || op == 0x250 || op == 0x28d || op == 0x275 then
     evex op pp w (vr d) v m tupleBytes 0 false (ll ||| if op == 0x250 && tupleBytes == 4 then 16 else 0)
   else vex op pp false (d.w == .w256) (vr d) v m compact
 
@@ -219,6 +219,7 @@ private def rrr : VecRRROp → UInt16
   | .vpsignw => 0x209 | .vpsllvd => 0x247 | .vpsravd => 0x246 | .vpsrlvd => 0x245
   | .vpsraw => 0x1e1
   | .vaesenc => 0x2dc | .vaesenclast => 0x2dd
+  | .vpermb => 0x28d | .vpermi2b => 0x275
 
 private def rrrPrefix : VecRRROp → UInt8
   | .vmovsd => 3
@@ -257,6 +258,11 @@ private def pureVec : VecPureOp → Encoding
   | .vpblendvb d l r mask =>
     let e := vex 0x34c 1 false (d.w == .w256) (vr d) (vr l) (.reg (vr r))
     { e with bytes := e.bytes.push (vr mask <<< 4) }
+  | .maskRR op d s k z =>
+    let ll : UInt8 := if d.w == .w512 then 0x40 else if d.w == .w256 then 0x20 else 0
+    match op with
+    | .vpcompressb => evex 0x263 1 false (vr s) 0 (.reg (vr d)) 64 k.index.val.toUInt8 z ll
+    | .vpexpandb => evex 0x262 1 false (vr d) 0 (.reg (vr s)) 64 k.index.val.toUInt8 z ll
   | .rri op d s n =>
     let shift := fun code digit =>
       if d.vex && s.vex then vex code 1 false (s.w == .w256) digit (vr d) (.reg (vr s)) (code == 0x173)
@@ -333,6 +339,8 @@ private def encodable : MachInsn → Bool
   | .vecStore op a s m => (s.w == .w512 || s.vex || op == .vmovups || op == .vmovaps) && op.valid a s.w m.bytes
   | .vecLoadMasked op v k _ m => k != .k0 && v.w == .w512 && m.bytes == 64 && op.maskLane > 0
   | .vecStoreMasked op v k m => k != .k0 && v.w == .w512 && m.bytes == 64 && op.maskLane > 0
+  | .maskAlu op _ _ l r => op != .knot || l == r
+  | .vecCmpMask _ _ l r => l.w == r.w
   | .gprToVec op d _ w => d.vex && d.w == .w128 && match op with
     | .cvtsi2ss | .cvtsi2sd => w.wide
     | .movd | .vmovd => w == .w32
@@ -397,6 +405,21 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
     if w != .w64 && gpr r < 8 then
       return modrm ⟨#[0xc5, if w == .w16 then 0xf8 else 0xfb, 0x92]⟩ k.index.val.toUInt8 (rm r)
     return vex 0x192 (if w == .w16 then 0 else 3) (w == .w64) false k.index.val.toUInt8 0 (rm r)
+  | .kmovToGpr w d k =>
+    return vex 0x193 (if w == .w16 then 0 else 3) (w == .w64) false (gpr d) 0 (.reg k.index.val.toUInt8) true
+  | .maskAlu op w d l r =>
+    let code : UInt16 := match op with
+      | .kand => 0x141 | .kor => 0x145 | .kxor => 0x147 | .knot => 0x144
+    let pp : UInt8 := if w == .w32 then 1 else 0
+    let v : UInt8 := if op == .knot then 0 else l.index.val.toUInt8
+    let m : UInt8 := if op == .knot then l.index.val.toUInt8 else r.index.val.toUInt8
+    return vex code pp (w != .w16) (op != .knot) d.index.val.toUInt8 v (.reg m) true
+  | .vecToMask d s =>
+    let ll : UInt8 := if s.w == .w512 then 0x40 else if s.w == .w256 then 0x20 else 0
+    return evex 0x229 2 false d.index.val.toUInt8 0 (.reg (vr s)) 64 0 false ll
+  | .vecCmpMask gt d l r =>
+    let ll : UInt8 := if l.w == .w512 then 0x40 else if l.w == .w256 then 0x20 else 0
+    return evex (if gt then 0x164 else 0x174) 1 false d.index.val.toUInt8 (vr l) (.reg (vr r)) 64 0 false ll
   | .vecLoadMasked op v k z m =>
     return evex (if op == .vmovups then 0x110 else 0x16f)
       (if op == .vmovups then 0 else if op == .vmovdqu8 then 3 else 2)

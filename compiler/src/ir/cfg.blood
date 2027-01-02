@@ -185,6 +185,10 @@ pub enum IrOp {
         disp: i64
     }
     PrefixMask { mask: u8, src: ValId, bits: u32 }
+    MaskFromGpr { mask: u8, src: ValId, bits: u32 }
+    MaskToGpr { dst: ValId, mask: u8, bits: u32 }
+    MaskAlu { mnemonic: str, dst: u8, lhs: u8, rhs: Option<u8>, bits: u32 }
+    SimdMaskOp { mnemonic: str, operands: Vec<str>, mask: u8, zeroing: bool }
     SimdFromGpr { mnemonic: str, dst_vec: str, src: ValId }
     SimdToGpr { mnemonic: str, dst: ValId, src_vec: str, out_bytes: u32 }
     SimdPure { mnemonic: str, operands: Vec<str> }
@@ -462,6 +466,16 @@ priv fn format_ir_op(op: IrOp) -> str {
             "simd_store $mnemonic [v${base.idx}${ix_s}+$disp]$k (${bytes}B) = $src_vec"
         }
         .PrefixMask { mask, src, bits } => "prefix_mask$bits k$mask, v${src.idx}"
+        .MaskFromGpr { mask, src, bits } => "mask_from_gpr$bits k$mask, v${src.idx}"
+        .MaskToGpr { dst, mask, bits } => "v${dst.idx} = mask_to_gpr$bits k$mask"
+        .MaskAlu { mnemonic, dst, lhs, rhs, .. } => {
+            if rhs is .Some(r) { "mask_alu $mnemonic k$dst, k$lhs, k$r" }
+            else { "mask_alu $mnemonic k$dst, k$lhs" }
+        }
+        .SimdMaskOp { mnemonic, mask, zeroing, .. } => {
+            let z = if zeroing { "{z}" } else { "" }
+            "simd_mask_op $mnemonic k$mask$z"
+        }
         .SimdFromGpr { mnemonic, dst_vec, src } => "simd_from_gpr $mnemonic $dst_vec, v${src.idx}"
         .SimdToGpr { mnemonic, dst, src_vec, out_bytes } => "v${dst.idx} = simd_to_gpr $mnemonic $src_vec (${out_bytes}B)"
         .SimdPure { mnemonic, .. } => "simd_pure $mnemonic"

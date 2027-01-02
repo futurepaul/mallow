@@ -137,10 +137,12 @@ def aux : MachInsn → Aux
   | .vecPure (.rri _ d r _) => {dst := some d.index,src := [r.index]}
   | .vecPure (.rrr op d l r) =>
     {dst := some d.index,src := [l.index,r.index] ++
-      (if op == .vfmadd231ps || op == .vpdpbusd then [d.index] else []),
+      (if op == .vfmadd231ps || op == .vpdpbusd || op == .vpermi2b then [d.index] else []),
      allowed := op != .vdivss && op != .vdivps}
   | .vecPure (.rrri _ d l r _) => {dst := some d.index,src := [l.index,r.index]}
   | .vecPure (.vpblendvb d l r k) => {dst := some d.index,src := [l.index,r.index,k.index]}
+  | .vecPure (.maskRR _ d r _ z) =>
+    {dst := some d.index,src := [r.index] ++ (if z then [] else [d.index]),allowed := false}
   | .vecPure .vzeroupper => {upper := true}
   | _ => {}
 

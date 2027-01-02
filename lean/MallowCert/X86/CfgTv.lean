@@ -367,6 +367,7 @@ def compareTag (dbl : Bool) := if dbl then "\x00ucomisd" else "\x00ucomiss"
 def inputTag := "\x00toVec"
 def outputTag (bytes : Nat) := s!"\x00fromVec:{bytes}"
 def maskTag (k bits : Nat) := s!"\x00kmov:{k}:{bits}"
+def maskOutTag (k bits : Nat) := s!"\x00kmovOut:{k}:{bits}"
 
 /-- Project a scalar float layout load with a folded index. The machine
     must supply the complete tuple (base, zero, one, index*stride+offset).
@@ -391,7 +392,7 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
   let put := fun (d : Reg) (x : E) => next (a.put d (some x))
   let write := fun (d : Reg) (x : E) => next (a.forget.put d (some x))
   match i with
-  | .nop | .vecPure => return next a
+  | .nop | .vecPure | .maskAlu .. | .vecToMask _ => return next a
   | .vecPtest _ none => return next a.forget
   | .ucomis dbl .. =>
     return .effect (.call (compareTag dbl)) [] (pc+1)
@@ -404,6 +405,8 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
   | .bzhi w d s c => return write d (bin (.bzhi w) (← a.reg s) (← a.reg c))
   | .kmovFromGpr w k src =>
     return .effect (.call (maskTag k.index.val w.width.bits)) [← a.reg src] (pc+1) a
+  | .kmovToGpr w dst k =>
+    return .effect (.call (maskOutTag k.index.val w.width.bits)) [] (pc+1) (a.put dst (some (.reply req.1)))
   | .vecLoad _ m =>
     if m.stack then return next a
     return .effect (.call (vecTag false m.size.bytes 0 0)) (← vecArgs a m.addr) (pc+1) a
@@ -501,7 +504,7 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
 
 def silent : Insn → Prop
   | .vecLoad _ m | .vecStore _ m => m.stack
-  | .ucomis .. | .gprToVec .. | .vecToGpr .. | .kmovFromGpr .. | .maskedMove .. => False
+  | .ucomis .. | .gprToVec .. | .vecToGpr .. | .kmovFromGpr .. | .kmovToGpr .. | .maskedMove .. => False
   | .loadMem .. | .movzxMem .. | .movsxMem .. | .storeReg .. | .lea .. | .callSafe .. | .ret => False
   | _ => True
 
@@ -520,6 +523,8 @@ def observe (s : MachineState) (i : Insn) (e : Event) (args : List Word) : Prop 
   | .vecToGpr _ _ bits, .call f, [] => f = outputTag bits.bytes
   | .kmovFromGpr w k src, .call f, [x] =>
     f = maskTag k.index.val w.width.bits ∧ s.regs.get src = x
+  | .kmovToGpr w _ k, .call f, [] =>
+    f = maskOutTag k.index.val w.width.bits
   | .vecLoad _ m, .call f, xs => f = vecTag false m.size.bytes 0 0 ∧ vecAddress s m.addr xs
   | .vecStore _ m, .call f, xs => f = vecTag true m.size.bytes 0 0 ∧ vecAddress s m.addr xs
   | .maskedMove wr lane _ k _ m, .call f, xs =>
@@ -539,7 +544,7 @@ def observe (s : MachineState) (i : Insn) (e : Event) (args : List Word) : Prop 
 def response (_ : MachineState) (i : Insn) (t : MachineState) : Word :=
   match i with
   | .ucomis .. => packCC t.flags
-  | .vecToGpr d .. | .loadMem _ d _ | .movzxMem _ d _ | .movsxMem _ d _ | .lea _ d _ => t.regs.get d
+  | .vecToGpr d .. | .kmovToGpr _ d _ | .loadMem _ d _ | .movzxMem _ d _ | .movsxMem _ d _ | .lea _ d _ => t.regs.get d
   | _ => t.regs.get .rax
 
 def transitions (prog : Array Insn) (rid : Nat) (s : MachineState) (i : Insn) (t : MachineState) :=
@@ -788,7 +793,7 @@ theorem lift_ok {i req tr pc}
     simp only [model,h.flags hf]
     rw [positive_ok c]
     cases (positive c).2 <;> cases evalCond (positive c).1 s.flags <;> rfl
-  case vecPure =>
+  case vecPure | maskAlu | vecToMask =>
     simp [lift] at ok
     subst tr; cases run
     exact ⟨trivial,rfl,h.reg,h.slot,h.flags⟩
@@ -834,6 +839,14 @@ theorem lift_ok {i req tr pc}
     obtain ⟨x,hx,rfl⟩ := ok
     cases run
     exact ⟨⟨rfl,h.reg hx⟩,rfl,fun _ => ⟨h.reg,h.slot,h.flags⟩⟩
+  case kmovToGpr =>
+    simp [lift] at ok
+    subst tr
+    split at run
+    · contradiction
+    cases run
+    refine ⟨rfl,rfl,fun reply => ?_⟩
+    exact ⟨((h.advance _).reply reply).reg,h.slot,h.flags⟩
   case vecLoad aligned m =>
     split at run
     · cases run
@@ -1082,7 +1095,8 @@ def packed : MachInsn → Bool
   | .vecPure (.rrr o ..) => match o with
     | .vaddss | .vsubss | .vmulss | .vminss | .vmaxss | .vdivss | .vmovss | .vmovsd => false
     | _ => true
-  | .vecPure .. | .vecAluMem .. | .vecLoadMasked .. | .vecStoreMasked .. => true
+  | .vecPure .. | .vecAluMem .. | .vecLoadMasked .. | .vecStoreMasked ..
+  | .vecToMask .. | .vecCmpMask .. | .maskAlu .. => true
   | .vecLoad o _ _ m => !m.toMem.stack && !(o matches .movss | .movsd | .vmovss | .vmovsd)
   | .vecStore o _ _ m => !m.toMem.stack && !(o matches .movss | .movsd | .vmovss | .vmovsd)
   | .vecToGpr .vpmovmskb .. => true
@@ -1141,6 +1155,7 @@ private theorem pure_projection {i : MachInsn} {name d a b}
   cases i <;> simp only [MachInsn.simdRow,Option.some.injEq,Mach.SimdRow.mk.injEq] at eq <;>
     try contradiction
   all_goals try simp at eq
+  case maskAlu => have h := eq.2.1; split at h <;> simp at h
   case vecPure op =>
     refine ⟨op,rfl,?_⟩
     cases op <;> first | rfl | simp [Mach.VecPureOp.row] at eq

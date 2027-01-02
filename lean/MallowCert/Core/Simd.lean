@@ -248,6 +248,361 @@ theorem lane_chunk {i} (hi : i < 16) (j : Nat) :
   simp [lane,chunk,zeroExtend,LaneWidth.bits,show i*8+k < 512 by omega,
     show i*8+k < 128 by omega,show 128*j+(i*8+k) = (16*j+i)*8+k by omega]
 
+/-- 16-byte lane-local byte LUT (`vpshufb`). If `idx_i[7] == 1` the output lane
+is zeroed; otherwise it reads byte `idx_i & 0xF` from the same 128-bit lane of `tbl`. -/
+def pshufb (w : SimdWidth) (tbl idx : V) : V :=
+  ofLanes w .b8 fun i =>
+    let b := lane .b8 idx i
+    if b.msb then 0 else lane .b8 tbl ((i / 16) * 16 + b.toNat % 16)
+
+theorem lane_pshufb (tbl idx : V) {i} (hi : i < count w .b8) :
+    lane .b8 (pshufb w tbl idx) i =
+      if (lane .b8 idx i).msb then 0
+      else lane .b8 tbl ((i / 16) * 16 + (lane .b8 idx i).toNat % 16) :=
+  lane_ofLanes w .b8 _ hi
+
+theorem pshufb_high_bit_zero (tbl idx : V) {i} (hi : i < count w .b8)
+    (hmsb : (lane .b8 idx i).msb = true) :
+    lane .b8 (pshufb w tbl idx) i = 0 := by
+  rw [lane_pshufb w tbl idx hi, hmsb]; rfl
+
+theorem pshufb_lane_bounds (idx : V) {i} (hi : i < count w .b8) :
+    let srcIdx := (i / 16) * 16 + (lane .b8 idx i).toNat % 16
+    srcIdx < count w .b8 ∧ srcIdx / 16 = i / 16 := by
+  have hm : (lane .b8 idx i).toNat % 16 < 16 := Nat.mod_lt _ (by decide)
+  cases w <;> simp only [count, SimdWidth.bits, LaneWidth.bits] at hi ⊢ <;> omega
+
+theorem pshufb_lane_local (tbl idx : V) {j i} (hj : j < count w .b8 / 16) (hi : i < 16) :
+    lane .b8 (pshufb w tbl idx) (16 * j + i) =
+      lane .b8 (pshufb .v128 (chunk tbl j) (chunk idx j)) i := by
+  have hlt : 16 * j + i < count w .b8 := by
+    cases w <;> simp only [count, SimdWidth.bits, LaneWidth.bits] at hj ⊢ <;> omega
+  have hdiv : (16 * j + i) / 16 = j := by omega
+  have hdiv0 : i / 16 = 0 := by omega
+  have hm : (lane .b8 idx (16 * j + i)).toNat % 16 < 16 := Nat.mod_lt _ (by decide)
+  rw [lane_pshufb w tbl idx hlt, lane_pshufb .v128 (chunk tbl j) (chunk idx j) hi,
+      lane_chunk idx hi, hdiv, hdiv0, Nat.zero_mul, Nat.zero_add,
+      lane_chunk tbl hm, Nat.mul_comm j 16]
+
+/-- Full-width cross-lane byte LUT (`vpermb`, AVX-512 VBMI). -/
+def permb (w : SimdWidth) (idx tbl : V) : V :=
+  ofLanes w .b8 fun i => lane .b8 tbl ((lane .b8 idx i).toNat % count w .b8)
+
+theorem lane_permb (idx tbl : V) {i} (hi : i < count w .b8) :
+    lane .b8 (permb w idx tbl) i = lane .b8 tbl ((lane .b8 idx i).toNat % count w .b8) :=
+  lane_ofLanes w .b8 _ hi
+
+theorem permb_cross_lane (idx tbl : V) {i} (hi : i < count w .b8)
+    (hb : (lane .b8 idx i).toNat < count w .b8) :
+    lane .b8 (permb w idx tbl) i = lane .b8 tbl (lane .b8 idx i).toNat := by
+  rw [lane_permb w idx tbl hi, Nat.mod_eq_of_lt hb]
+
+theorem permb_id (tbl : V) :
+    permb w (ofLanes w .b8 fun i => BitVec.ofNat LaneWidth.b8.bits i) tbl = zeroExtend (tbl.truncate w.bits) := by
+  rw [← ofLanes_lane w .b8 tbl]
+  unfold permb
+  apply ofLanes_congr
+  intro i hi
+  rw [lane_ofLanes w .b8 _ hi]
+  have h256 : i < 256 := by cases w <;> simp only [count, SimdWidth.bits, LaneWidth.bits] at hi <;> omega
+  have hnat : (BitVec.ofNat LaneWidth.b8.bits i).toNat = i := by
+    change (BitVec.ofNat 8 i).toNat = i
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt h256]
+  rw [hnat, Nat.mod_eq_of_lt hi]
+
+theorem permb_comp (idx2 idx1 tbl : V) :
+    permb w idx2 (permb w idx1 tbl) = permb w (permb w idx2 idx1) tbl := by
+  unfold permb
+  apply ofLanes_congr
+  intro i hi
+  have hpos : 0 < count w .b8 := by cases w <;> decide
+  have hm : (lane .b8 idx2 i).toNat % count w .b8 < count w .b8 := Nat.mod_lt _ hpos
+  rw [lane_ofLanes w .b8 _ hm, lane_ofLanes w .b8 _ hi]
+
+/-- 2-register full-width byte LUT (`vpermi2b`, AVX-512 VBMI):
+bit `log2(N)` selects `src1` vs `src2` and the low `log2(N)` bits index the byte. -/
+def permi2b (w : SimdWidth) (src1 idx src2 : V) : V :=
+  ofLanes w .b8 fun i =>
+    let n := count w .b8
+    let k := (lane .b8 idx i).toNat % (2 * n)
+    if k < n then lane .b8 src1 k else lane .b8 src2 (k - n)
+
+/-- ARM64 NEON 2-register 128-bit byte table lookup (`tbl2`). -/
+def neonTbl2 (src1 src2 idx : V) : V :=
+  ofLanes .v128 .b8 fun i =>
+    let k := (lane .b8 idx i).toNat
+    if k < 16 then lane .b8 src1 k
+    else if k < 32 then lane .b8 src2 (k - 16)
+    else 0
+
+theorem lane_permi2b (src1 idx src2 : V) {i} (hi : i < count w .b8) :
+    lane .b8 (permi2b w src1 idx src2) i =
+      let k := (lane .b8 idx i).toNat % (2 * count w .b8)
+      if k < count w .b8 then lane .b8 src1 k else lane .b8 src2 (k - count w .b8) :=
+  lane_ofLanes w .b8 _ hi
+
+theorem permi2b_eq_neonTbl2 (src1 idx src2 : V)
+    (hin : ∀ i, i < 16 → (lane .b8 idx i).toNat < 32) :
+    permi2b .v128 src1 idx src2 = neonTbl2 src1 src2 idx := by
+  unfold permi2b neonTbl2
+  apply ofLanes_congr
+  intro i hi
+  have hlt : (lane .b8 idx i).toNat < 32 := hin i hi
+  change (if (lane .b8 idx i).toNat % 32 < 16 then lane .b8 src1 ((lane .b8 idx i).toNat % 32)
+          else lane .b8 src2 ((lane .b8 idx i).toNat % 32 - 16)) =
+         (if (lane .b8 idx i).toNat < 16 then lane .b8 src1 (lane .b8 idx i).toNat
+          else if (lane .b8 idx i).toNat < 32 then lane .b8 src2 ((lane .b8 idx i).toNat - 16)
+          else 0)
+  rw [Nat.mod_eq_of_lt hlt]
+  simp [hlt]
+
+/-- Active lane positions `< n` in ascending order for opmask `mask`. -/
+def activePositions (mask : Mask) (n : Nat) : List Nat :=
+  (List.range n).filter mask.getLsbD
+
+/-- Number of active bits in `mask` at positions `< n`. -/
+def popcountLo (mask : Mask) (n : Nat) : Nat :=
+  (activePositions mask n).length
+
+theorem activePositions_succ (mask : Mask) (n : Nat) :
+    activePositions mask (n + 1) =
+      activePositions mask n ++ (if mask.getLsbD n then [n] else []) := by
+  simp only [activePositions, List.range_succ, List.filter_append, List.filter_cons, List.filter_nil]
+
+theorem popcountLo_le (mask : Mask) (n : Nat) : popcountLo mask n ≤ n := by
+  unfold popcountLo activePositions
+  exact Nat.le_trans (List.length_filter_le _ _) (by simp)
+
+theorem activePositions_mem {mask : Mask} {n j : Nat} :
+    j ∈ activePositions mask n ↔ j < n ∧ mask.getLsbD j = true := by
+  simp [activePositions]
+
+theorem activePositions_pairwise (mask : Mask) (n : Nat) :
+    (activePositions mask n).Pairwise (· < ·) := by
+  induction n with
+  | zero => simp [activePositions]
+  | succ n ih =>
+    rw [activePositions_succ]
+    cases mask.getLsbD n
+    · simpa using ih
+    · simp only [↓reduceIte, List.pairwise_append, List.pairwise_singleton, List.mem_singleton,
+        forall_eq]
+      exact ⟨ih, trivial, fun a ha => (activePositions_mem.mp ha).1⟩
+
+theorem activePositions_strictMono (mask : Mask) (n : Nat) {i₁ i₂ : Nat}
+    (hlt : i₁ < i₂) (hi₂ : i₂ < (activePositions mask n).length) :
+    (activePositions mask n)[i₁]'(Nat.lt_trans hlt hi₂) < (activePositions mask n)[i₂]'hi₂ :=
+  List.pairwise_iff_getElem.mp (activePositions_pairwise mask n) i₁ i₂ (Nat.lt_trans hlt hi₂) hi₂ hlt
+
+theorem popcountLo_at_active (mask : Mask) (n : Nat) {i : Nat}
+    (hi : i < (activePositions mask n).length) :
+    popcountLo mask ((activePositions mask n)[i]'hi) = i := by
+  induction n with
+  | zero => simp [activePositions] at hi
+  | succ n ih =>
+    have hsucc := activePositions_succ mask n
+    cases hm : mask.getLsbD n
+    · have hlen : i < (activePositions mask n).length := by
+        rw [hsucc, hm] at hi; simpa using hi
+      have heq : (activePositions mask (n + 1))[i]'hi = (activePositions mask n)[i]'hlen := by
+        simp [hsucc, hm]
+      rw [heq]
+      exact ih hlen
+    · by_cases hlt : i < (activePositions mask n).length
+      · have heq : (activePositions mask (n + 1))[i]'hi = (activePositions mask n)[i]'hlt := by
+          simp [hsucc, hm, List.getElem_append_left hlt]
+        rw [heq]
+        exact ih hlt
+      · have heq_len : (activePositions mask (n + 1)).length = (activePositions mask n).length + 1 := by
+          simp [hsucc, hm]
+        have hi_eq : i = (activePositions mask n).length := by omega
+        have heq : (activePositions mask (n + 1))[i]'hi = n := by
+          simp [hsucc, hm, hi_eq]
+        rw [heq, hi_eq]
+        rfl
+
+theorem activePositions_allOnes (n : Nat) (hn : n ≤ 64) :
+    activePositions (BitVec.allOnes 64) n = List.range n := by
+  unfold activePositions
+  apply List.filter_eq_self.mpr
+  intro j hj
+  have hlt : j < 64 := Nat.lt_of_lt_of_le (List.mem_range.mp hj) hn
+  simp only [BitVec.getLsbD_allOnes, hlt, decide_true]
+
+/-- `AVX-512 VBMI2` `vpcompressb`: packs bytes of `src` where `mask` bit `j = 1`
+contiguously into low lanes `0 .. popcount(mask)-1` and zeros or merges the rest. -/
+def compressb (w : SimdWidth) (mask : Mask) (zeroing : Bool) (dst src : V) : V :=
+  ofLanes w .b8 fun i =>
+    match (activePositions mask (count w .b8))[i]? with
+    | some j => lane .b8 src j
+    | none => if zeroing then 0 else lane .b8 dst i
+
+theorem lane_compressb_active (mask : Mask) (zeroing : Bool) (dst src : V) {i}
+    (hi : i < popcountLo mask (count w .b8)) :
+    lane .b8 (compressb w mask zeroing dst src) i =
+      lane .b8 src ((activePositions mask (count w .b8))[i]'hi) := by
+  have hlt : i < count w .b8 := Nat.lt_of_lt_of_le hi (popcountLo_le mask _)
+  unfold compressb
+  rw [lane_ofLanes w .b8 _ hlt, List.getElem?_eq_getElem hi]
+
+theorem lane_compressb_tail (mask : Mask) (zeroing : Bool) (dst src : V) {i}
+    (hi : i < count w .b8) (hge : popcountLo mask (count w .b8) ≤ i) :
+    lane .b8 (compressb w mask zeroing dst src) i = if zeroing then 0 else lane .b8 dst i := by
+  unfold compressb
+  rw [lane_ofLanes w .b8 _ hi, List.getElem?_eq_none hge]
+
+theorem compressb_order_preserving (mask : Mask) (zeroing : Bool) (dst src : V) {i₁ i₂}
+    (hlt : i₁ < i₂) (hi₂ : i₂ < popcountLo mask (count w .b8)) :
+    ∃ j₁ j₂, j₁ < j₂ ∧ j₂ < count w .b8 ∧ mask.getLsbD j₁ = true ∧ mask.getLsbD j₂ = true ∧
+      lane .b8 (compressb w mask zeroing dst src) i₁ = lane .b8 src j₁ ∧
+      lane .b8 (compressb w mask zeroing dst src) i₂ = lane .b8 src j₂ := by
+  have hi₁ : i₁ < popcountLo mask (count w .b8) := Nat.lt_trans hlt hi₂
+  refine ⟨(activePositions mask (count w .b8))[i₁]'hi₁,
+          (activePositions mask (count w .b8))[i₂]'hi₂,
+          activePositions_strictMono mask _ hlt hi₂,
+          (activePositions_mem.mp (List.getElem_mem hi₂)).1,
+          (activePositions_mem.mp (List.getElem_mem hi₁)).2,
+          (activePositions_mem.mp (List.getElem_mem hi₂)).2,
+          lane_compressb_active w mask zeroing dst src hi₁,
+          lane_compressb_active w mask zeroing dst src hi₂⟩
+
+theorem compressb_allOnes (zeroing : Bool) (dst src : V) :
+    compressb w (BitVec.allOnes 64) zeroing dst src = zeroExtend (src.truncate w.bits) := by
+  have hle : count w .b8 ≤ 64 := by cases w <;> decide
+  rw [← ofLanes_lane w .b8 src]
+  unfold compressb
+  apply ofLanes_congr
+  intro i hi
+  rw [activePositions_allOnes _ hle, List.getElem?_range hi]
+
+/-- `AVX-512 VBMI2` `vpexpandb`: scatters contiguous low lanes of `src` to active
+lanes of `mask`, zeroing or merging inactive lanes. -/
+def expandb (w : SimdWidth) (mask : Mask) (zeroing : Bool) (dst src : V) : V :=
+  ofLanes w .b8 fun i =>
+    if mask.getLsbD i then lane .b8 src (popcountLo mask i)
+    else if zeroing then 0 else lane .b8 dst i
+
+theorem lane_expandb (mask : Mask) (zeroing : Bool) (dst src : V) {i} (hi : i < count w .b8) :
+    lane .b8 (expandb w mask zeroing dst src) i =
+      if mask.getLsbD i then lane .b8 src (popcountLo mask i)
+      else if zeroing then 0 else lane .b8 dst i :=
+  lane_ofLanes w .b8 _ hi
+
+theorem expandb_allOnes (zeroing : Bool) (dst src : V) :
+    expandb w (BitVec.allOnes 64) zeroing dst src = zeroExtend (src.truncate w.bits) := by
+  have hle : count w .b8 ≤ 64 := by cases w <;> decide
+  rw [← ofLanes_lane w .b8 src]
+  unfold expandb
+  apply ofLanes_congr
+  intro i hi
+  have hi64 : i < 64 := Nat.lt_of_lt_of_le hi hle
+  have hpc : popcountLo (BitVec.allOnes 64) i = i := by
+    unfold popcountLo
+    rw [activePositions_allOnes i (Nat.le_of_lt hi64), List.length_range]
+  simp only [BitVec.getLsbD_allOnes, hi64, decide_true, ↓reduceIte, hpc]
+
+theorem compressb_expandb_roundtrip (mask : Mask) (src : V) :
+    compressb w mask true 0 (expandb w mask true 0 src) =
+      ofLanes w .b8 fun i => if i < popcountLo mask (count w .b8) then lane .b8 src i else 0 := by
+  unfold compressb
+  apply ofLanes_congr
+  intro i hi
+  by_cases hact : i < (activePositions mask (count w .b8)).length
+  · have hact' : i < popcountLo mask (count w .b8) := hact
+    rw [List.getElem?_eq_getElem hact, ite_eq_left hact']
+    dsimp only
+    have hmem := activePositions_mem.mp (List.getElem_mem hact)
+    rw [lane_expandb w mask true 0 src hmem.1, hmem.2, ite_eq_left rfl,
+        popcountLo_at_active mask (count w .b8) hact]
+  · have hact' : ¬(i < popcountLo mask (count w .b8)) := hact
+    rw [List.getElem?_eq_none (Nat.le_of_not_lt hact), ite_eq_right hact']
+    rfl
+
+theorem lane_compressb_expandb_roundtrip (mask : Mask) (src : V) {i}
+    (hi : i < popcountLo mask (count w .b8)) :
+    lane .b8 (compressb w mask true 0 (expandb w mask true 0 src)) i = lane .b8 src i := by
+  have hlt : i < count w .b8 := Nat.lt_of_lt_of_le hi (popcountLo_le mask _)
+  rw [compressb_expandb_roundtrip w mask src, lane_ofLanes w .b8 _ hlt, ite_eq_left hi]
+
+/-- `vpmovb2m`: extracts the sign bit of each byte lane into opmask `k`, zeroing upper bits. -/
+def movb2m (w : SimdWidth) (src : V) : Mask :=
+  ofBits 64 fun i => i < count w .b8 && (lane .b8 src i).msb
+
+theorem movb2m_bit (src : V) {i} (hi : i < 64) :
+    (movb2m w src).getLsbD i = (i < count w .b8 && (lane .b8 src i).msb) :=
+  bit_ofBits _ hi
+
+theorem movb2m_eq_movemask (src : V) : movb2m w src = movemask w src := rfl
+
+/-- `vpcmpeqb` / `vpcmpgtb` directly into opmask `k`, zeroing upper bits above `count w .b8`. -/
+def cmpbMask (w : SimdWidth) (signedGt : Bool) (lhs rhs : V) : Mask :=
+  ofBits 64 fun i => i < count w .b8 &&
+    if signedGt then (lane .b8 rhs i).slt (lane .b8 lhs i)
+    else lane .b8 lhs i == lane .b8 rhs i
+
+theorem cmpbMask_bit (signedGt : Bool) (lhs rhs : V) {i} (hi : i < 64) :
+    (cmpbMask w signedGt lhs rhs).getLsbD i =
+      (i < count w .b8 &&
+        if signedGt then (lane .b8 rhs i).slt (lane .b8 lhs i)
+        else lane .b8 lhs i == lane .b8 rhs i) :=
+  bit_ofBits _ hi
+
+theorem cmpbMask_eq_cmpEqMask (lhs rhs : V) :
+    cmpbMask w false lhs rhs = cmpEqMask w .b8 lhs rhs := rfl
+
+theorem cmpbMask_eq_movb2m_binary (signedGt : Bool) (lhs rhs : V) :
+    cmpbMask w signedGt lhs rhs =
+      movb2m w (binary w .b8 (if signedGt then .cmpgtS else .cmpeq) lhs rhs) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [cmpbMask_bit w signedGt lhs rhs hi, movb2m_bit w _ hi]
+  by_cases hlt : i < count w .b8
+  · simp only [hlt, decide_true, Bool.true_and, lane_binary w .b8 lhs rhs _ hlt]
+    cases signedGt <;> simp only [Bool.false_eq_true, ↓reduceIte, Bin.scalar]
+    · by_cases heq : (lane .b8 lhs i == lane .b8 rhs i) = true
+      · simp [heq]; rfl
+      · simp [heq]
+    · by_cases hgt : (lane .b8 rhs i).slt (lane .b8 lhs i) = true
+      · simp [hgt]; rfl
+      · simp [hgt]
+  · simp [hlt]
+
+/-- 16-byte lane-local byte slide (`vpalignr dst, hi, lo, imm`). -/
+def palignr (w : SimdWidth) (hi lo : V) (imm : Nat) : V :=
+  ofLanes w .b8 fun i =>
+    let blk := i / 16
+    let pos := i % 16 + imm
+    if pos < 16 then lane .b8 lo (blk * 16 + pos)
+    else if pos < 32 then lane .b8 hi (blk * 16 + (pos - 16))
+    else 0
+
+/-- ARM64 NEON 128-bit byte slide (`ext dst, lo, hi, #imm`). -/
+def neonExt (hi lo : V) (imm : Nat) : V :=
+  ofLanes .v128 .b8 fun i =>
+    let pos := i + imm
+    if pos < 16 then lane .b8 lo pos
+    else if pos < 32 then lane .b8 hi (pos - 16)
+    else 0
+
+theorem lane_palignr (hi lo : V) (imm : Nat) {i} (hlt : i < count w .b8) :
+    lane .b8 (palignr w hi lo imm) i =
+      let blk := i / 16
+      let pos := i % 16 + imm
+      if pos < 16 then lane .b8 lo (blk * 16 + pos)
+      else if pos < 32 then lane .b8 hi (blk * 16 + (pos - 16))
+      else 0 :=
+  lane_ofLanes w .b8 _ hlt
+
+theorem palignr_v128_eq_neonExt (hi lo : V) (imm : Nat) (_himm : imm < 16) :
+    palignr .v128 hi lo imm = neonExt hi lo imm := by
+  unfold palignr neonExt
+  apply ofLanes_congr
+  intro i hlt
+  change i < 16 at hlt
+  have hd : i / 16 = 0 := by omega
+  have hm : i % 16 = i := Nat.mod_eq_of_lt hlt
+  simp [hd, hm]
+
 /-- Every byte of a ZMM result agrees with its XMM chunk and with the
 corresponding scalar calculation. Includes noncommutative operations. -/
 theorem byte_chunks (op : Bin) {j i} (hj : j < 4) (hi : i < 16) :

@@ -53,6 +53,8 @@ def exportCfgTvBlood : String :=
     ("CFG_TV_OP_SIMD_FROM_GPR", opSimdFromGpr),
     ("CFG_TV_OP_SIMD_TO_GPR", opSimdToGpr),
     ("CFG_TV_X86_OP_PREFIX_MASK", x86OpPrefixMask),
+    ("CFG_TV_X86_OP_MASK_TO_GPR", x86OpMaskToGpr),
+    ("CFG_TV_X86_OP_MASK_FROM_GPR", x86OpMaskFromGpr),
     ("CFG_TV_X86_OP_SPILL_ARGS", x86OpSpillArgs),
     ("CFG_TV_X86_OP_RELOAD", x86OpReload),
     ("CFG_TV_X86_OP_STORE_FLOAT", x86OpStoreFloat),

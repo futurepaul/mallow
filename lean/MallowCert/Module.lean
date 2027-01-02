@@ -92,7 +92,7 @@ def arrayLayout (b : ProcBundle) : Bool :=
           | .cmpMem .. | .setcc .. | .unary64 .. | .rotateCL .. | .cmpReg .. | .cmpImm ..
           | .testReg .. | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackLoad ..
           | .arrLoad .. | .arrStore .. | .bswap .. | .count .. | .crc32 .. | .aluMem ..
-          | .vecLoad .. | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx ..
+          | .vecLoad .. | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .shrx ..
           | .shlx .. | .sarx .. | .stackZero .. | .adjRsp .. | .callSafe .. | .ioSubmit .. | .ioReclaim ..
           | .mul .. | .xchg .. | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
         | _, _ => false)
@@ -124,7 +124,7 @@ def validInstructions (b : ProcBundle) : Bool :=
     | .unary64 .. | .rotateCL .. | .cmpReg .. | .cmpImm .. | .testReg .. | .cqo .. | .divU ..
     | .divS .. | .jmp .. | .jcc .. | .arrLoad .. | .arrStore .. | .bswap .. | .count ..
     | .crc32 .. | .aluMem .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest ..
-    | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx .. | .stackZero .. | .adjRsp .. | .callSafe ..
+    | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx .. | .stackZero .. | .adjRsp .. | .callSafe ..
     | .mul .. | .xchg .. | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
 
 def checkEntry (b : ProcBundle) : Bool :=
@@ -364,7 +364,7 @@ def checkLink (m : ProgramModule) (b : ProcBundle) (pc : Nat) : Bool :=
     | .setcc .. | .unary64 .. | .rotateCL .. | .cmpReg .. | .cmpImm .. | .testReg .. | .cqo ..
     | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackStore .. | .stackLoad .. | .arrLoad ..
     | .arrStore .. | .bswap .. | .count .. | .crc32 .. | .aluMem .. | .vecLoad .. | .vecStore ..
-    | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx ..
+    | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx ..
     | .stackZero .. | .adjRsp .. | .ioSubmit .. | .ioReclaim ..
     | .mul .. | .xchg .. | .neg .. | .callerStackLoad .. | .trap | .unsafeOp => true
   | _, _, _ => false
@@ -392,7 +392,7 @@ def checkStackAt (m : ProgramModule) (b : ProcBundle) (pc : Nat) : Bool :=
     | .setcc .. | .unary64 .. | .rotateCL .. | .cmpReg .. | .cmpImm .. | .testReg .. | .cqo ..
     | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackStore .. | .stackLoad .. | .arrLoad ..
     | .arrStore .. | .bswap .. | .count .. | .crc32 .. | .aluMem .. | .vecLoad .. | .vecStore ..
-    | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx ..
+    | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx ..
     | .stackZero .. | .adjRsp .. | .ioSubmit .. | .ioReclaim ..
     | .mul .. | .xchg .. | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
   | _, _ => false

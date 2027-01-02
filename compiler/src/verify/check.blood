@@ -615,6 +615,8 @@ pub fn step_op(
         avx512bw: idx.has_feature("avx512bw")
         avx512vl: idx.has_feature("avx512vl")
         avx512vnni: idx.has_feature("avx512vnni")
+        avx512vbmi: idx.has_feature("avx512vbmi")
+        avx512vbmi2: idx.has_feature("avx512vbmi2")
         f16c: idx.has_feature("f16c")
         avx: idx.has_feature("avx")
         aes: idx.has_feature("aes")
@@ -624,7 +626,7 @@ pub fn step_op(
     let zmm = match op {
         .SimdLoad { dst_vec: v, .. } | .SimdStore { src_vec: v, .. }
         | .SimdFromGpr { dst_vec: v, .. } | .SimdToGpr { src_vec: v, .. } => zmm_operand(pr, v)
-        .SimdPure { operands, .. } => operands.any({ v => zmm_operand(pr, v) })
+        .SimdPure { operands, .. } | .SimdMaskOp { operands, .. } => operands.any({ v => zmm_operand(pr, v) })
         _ => false
     }
     if check_mode && op is .SimdLoad { mnemonic, .. } | .SimdPure { mnemonic, .. }
@@ -1149,6 +1151,55 @@ pub fn step_op(
             } else if check_mode {
                 diags.push(mallow.diag.Diag.at("E0341", span, "prefix_mask needs k1..k7 and a count in 0..255 (BZHI reads the low byte)"))
             }
+        }
+        .MaskFromGpr { mask, src, bits } => {
+            let _ = st.mask_prefixes.remove(mask)
+            if check_mode {
+                if !features.avx512f || (bits > 16 && !features.avx512bw) {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "kmov into opmask requires +avx512f, plus +avx512bw for kmovd/kmovq"))
+                }
+                check_scalar_store_cap(st.caps.get_cloned(src.idx) ?? .RawPtr, span, "kmov", mut diags)
+            }
+        }
+        .MaskToGpr { dst, bits, .. } => {
+            if check_mode {
+                if !features.avx512f || (bits > 16 && !features.avx512bw) {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "kmov from opmask requires +avx512f, plus +avx512bw for kmovd/kmovq"))
+                }
+            }
+            let d = dst.idx
+            st.caps.insert(d, .Int)
+            st.pool_tags.insert(d, .Untagged)
+            if bits <= 16 {
+                st.dbm.set_bounds(d, 0, 65_535)
+                st.tnums.insert(d, Tnum.u16_any())
+            } else {
+                apply_hardware_bounds(mut st, pr, d, if bits <= 32 { 32 } else { 64 })
+            }
+        }
+        .MaskAlu { mnemonic, dst, bits, .. } => {
+            let _ = st.mask_prefixes.remove(dst)
+            if check_mode {
+                if !features.avx512f || (bits > 16 && !features.avx512bw) {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires +avx512f, plus +avx512bw for 32/64-bit masks"))
+                }
+            }
+        }
+        .SimdMaskOp { mnemonic, operands, mask, .. } => {
+            let is_vbmi2 = mnemonic == "vpcompressb" || mnemonic == "vpexpandb"
+            if !is_vbmi2 { let _ = st.mask_prefixes.remove(mask) }
+            if check_mode {
+                if is_vbmi2 {
+                    if !features.avx512f || !features.avx512vbmi2 || (!zmm && !features.avx512vl) {
+                        diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires +avx512f and +avx512vbmi2, plus +avx512vl for narrow vectors"))
+                    }
+                } else {
+                    if !features.avx512f || !features.avx512bw || (!zmm && !features.avx512vl) {
+                        diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires +avx512f and +avx512bw, plus +avx512vl for narrow vectors"))
+                    }
+                }
+            }
+            if zmm || operands.any({ v => wide_operand(pr, v) }) { st.ymm_live = true }
         }
         // A prefetch hint cannot fault and changes no architectural state.
         .SimdLoad { mnemonic: "prefetcht0", .. } => {}
@@ -3495,6 +3546,17 @@ priv fn vector_effect(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mall
         }
         .Return { value: .Some(v) } if pr.target is .Arm64 && pr.vals[v.idx.to_u64()].ty is .Prim(.V128) => {
             sources.push(pr.vals[v.idx.to_u64()].name.clone())
+        }
+        .SimdMaskOp { mnemonic, operands, zeroing, .. } => {
+            if mnemonic == "vpcompressb" || mnemonic == "vpexpandb" {
+                if !operands.is_empty() {
+                    effect.writes = vector_lease(mut regs, operands[0])
+                    if !zeroing { sources.push(operands[0].clone()) }
+                }
+                if operands.len() > 1 { sources.push(operands[1].clone()) }
+            } else {
+                for raw in operands { sources.push(raw.clone()) }
+            }
         }
         .SimdPure { mnemonic, operands } => {
             // Identical inputs to these instructions produce a constant.

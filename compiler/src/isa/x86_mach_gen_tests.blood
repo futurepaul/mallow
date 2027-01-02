@@ -49,6 +49,8 @@ priv fn wire_examples() -> Vec<MachInsn> {
         .Sarx { w: .W64, dst: .Rbp, src: .Rsi, count: .R8 },
         .Bzhi { w: .W64, dst: .R10, src: .R9, count: .R8 },
         .KmovFromGpr { w: .W32, dst: .K7, src: .R10 },
+        .KmovToGpr { w: .W64, dst: .R11, src: .K6 },
+        .MaskAlu { op: .Kand, w: .W64, dst: .K3, lhs: .K1, rhs: .K2 },
         .ImulReg { w: .W32, dst: .Rax, src: .Rcx },
         .ImulImm { w: .W64, dst: .Rax, src: .Rbx, imm: -3 },
         .Cqo { w: .W64 },
@@ -85,6 +87,8 @@ priv fn wire_examples() -> Vec<MachInsn> {
         .VecPure { op: .RRR { op: .Vpxor, dst: ymm, lhs: ymm, rhs: ymm } },
         .VecPtestMem { lhs: ymm, mem: vector_mem },
         .VecAluMem { op: .Vpaddb, dst: ymm, lhs: ymm, mem: vector_mem },
+        .VecToMask { dst: .K4, src: zmm },
+        .VecCmpMask { signed_gt: false, dst: .K5, lhs: zmm, rhs: zmm },
     ]
 }
 
@@ -271,7 +275,7 @@ priv fn check_vec_metadata(m: str) {
     for _ in 0..spec.min_ops.to_u64() { operands.push("xmm0") }
     let all = X86Features {
         bmi2: false, avx2: true, avx512f: true, avx512bw: true, avx512vl: true,
-        avx512vnni: true, f16c: true, avx: true, sha: true, aes: true, pclmulqdq: true
+        avx512vnni: true, avx512vbmi: true, avx512vbmi2: true, f16c: true, avx: true, sha: true, aes: true, pclmulqdq: true
     }
     let none = X86Features { bmi2: false, avx2: false }
     let span = mallow.diag.Span.zero()
@@ -348,6 +352,19 @@ test "x86_mach_gen vector register metadata and width combinations agree with li
             assert sha_op(op.mnem()) == .Some(op)
             check_vec_metadata(op.mnem())
             check_vec_width(.Sha { op, dst: x, src: x }, true)
+        }
+        for op in all_vec_mask_rr_ops() {
+            assert vec_mask_rr_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            for dst in regs {
+                for src in regs {
+                    check_vec_width(.MaskRR { op, dst, src, mask: .K1, zeroing: true }, dst.w == src.w)
+                    check_vec_width(.MaskRR { op, dst, src, mask: .K0, zeroing: false }, false)
+                }
+            }
+        }
+        for op in all_mask_alu_ops() {
+            assert mask_alu_op(op.mnem()) == .Some(op)
         }
         for op in all_sse_ops() {
             assert sse_op(op.mnem()) == .Some(op)

@@ -4,6 +4,15 @@ import MallowCert.Core.Simd
 #print axioms MallowCert.Core.Simd.byte_chunks
 #print axioms MallowCert.Core.Simd.lane_binary
 #print axioms MallowCert.Core.Simd.lane_masked
+#print axioms MallowCert.Core.Simd.pshufb_lane_local
+#print axioms MallowCert.Core.Simd.permb_id
+#print axioms MallowCert.Core.Simd.permi2b_eq_neonTbl2
+#print axioms MallowCert.Core.Simd.compressb_order_preserving
+#print axioms MallowCert.Core.Simd.compressb_allOnes
+#print axioms MallowCert.Core.Simd.compressb_expandb_roundtrip
+#print axioms MallowCert.Core.Simd.movb2m_eq_movemask
+#print axioms MallowCert.Core.Simd.cmpbMask_eq_movb2m_binary
+#print axioms MallowCert.Core.Simd.palignr_v128_eq_neonExt
 
 section
 open MallowCert.Core.Simd
@@ -15,6 +24,19 @@ open MallowCert.Core.Simd
 #guard movemask .v128 0x807f == 2
 #guard cmpEqMask .v512 .b8 0x100 0 == 0xfffffffffffffffd
 #guard product64 0 3 3 == 5
+#guard pshufb .v128 0x33221100 0x80020001 == 0x00220011
+#guard permb .v256 0x000110 ((0xaa <<< (16 * 8)) ||| (0xbb <<< 8)) == 0xbbaa
+#guard permi2b .v128 0x1100 0x1001 0x3344 == 0x4411
+#guard compressb .v128 0b1010 true 0xdeadbeef 0x44332211 == 0x4422
+#guard compressb .v128 0b1010 false 0xaabbccdd 0x44332211 == 0xaabb4422
+#guard expandb .v128 0b1010 true 0xdeadbeef 0x4422 == 0x44002200
+#guard expandb .v128 0b1010 false 0xaabbccdd 0x4422 == 0x44bb22dd
+#guard compressb .v128 0b1010 true 0 (expandb .v128 0b1010 true 0 0x4422) == 0x4422
+#guard movb2m .v128 0x807f == 2
+#guard cmpbMask .v128 false 0x1122 0x1133 == 0xfffe
+#guard cmpbMask .v128 true 0x7f80 0x0000 == 0x0002
+#guard palignr .v128 0xaa 0x2211 1 == ((0xaa <<< (15 * 8)) ||| 0x22)
+#guard palignr .v128 0xaa 0x2211 1 == neonExt 0xaa 0x2211 1
 end
 
 open Lean in

@@ -164,6 +164,59 @@ private def byteTail : Bool := Id.run do
 
 #guard byteTail
 
+def maskTransfer (k : MaskReg) (w := MaskWidth.w64) (dst := Reg.rax) :=
+  let ir : Proc := ⟨[0],#[⟨[],[.call none (maskTag 1 64) [0],
+    .call (some 1) (maskOutTag 1 64) []],.ret (some 1)⟩]⟩
+  checkX86CfgTv ir #[.kmovFromGpr .w64 .k1 .rdi,.maskAlu .kand .w64 .k1 .k1 .k1,.kmovToGpr w dst k,.ret]
+    ⟨0,4,#[⟨0,[(0,.reg .rdi)]⟩],#[]⟩
+
+theorem mask_transfer_ok : maskTransfer .k1 = true := by decide +kernel
+theorem rejects_wrong_mask_reg : maskTransfer .k2 = false := by decide +kernel
+theorem rejects_wrong_mask_width : maskTransfer .k1 .w32 = false := by decide +kernel
+theorem rejects_wrong_mask_dst : maskTransfer .k1 .w64 .rcx = false := by decide +kernel
+
+-- End-to-end concrete execution through stepScalar covering VBMI, VBMI2,
+-- opmask comparisons, vpmovb2m, opmask bitwise ALU, and kmovToGpr.
+private def vbmiPipeline : Bool := Id.run do
+  let z0 : Mach.VecOperand := ⟨.v0,.w512⟩
+  let z1 : Mach.VecOperand := ⟨.v1,.w512⟩
+  let z2 : Mach.VecOperand := ⟨.v2,.w512⟩
+  let z3 : Mach.VecOperand := ⟨.v3,.w512⟩
+  let initial : MachineState := {
+    pc := 0, regs := ⟨fun _ => 0⟩, flags := {}, mem := ⟨fun _ => none,0⟩
+    vregs := fun i =>
+      if i == 0 then 0x44332211
+      else if i == 1 then 0x00010203
+      else if i == 2 then 0x80008080
+      else 0xaabbccdd }
+  let code : Array MachInsn := #[
+    .vecPure (.rrr .vpermb z3 z1 z0),
+    .vecToMask .k1 z2,
+    .vecCmpMask false .k2 z3 z0,
+    .maskAlu .kor .w64 .k3 .k1 .k2,
+    .maskAlu .knot .w64 .k4 .k1 .k1,
+    .vecPure (.maskRR .vpcompressb z1 z0 .k1 true),
+    .vecPure (.maskRR .vpexpandb z2 z1 .k1 true),
+    .vecPure (.rrr .vpermi2b z1 z0 z3),
+    .kmovToGpr .w64 .rax .k1,
+    .kmovToGpr .w16 .rcx .k4]
+  let mut s := initial
+  for _ in [:code.size] do
+    let .next s' := stepScalar code s 0 | return false
+    s := s'
+  return (s.vregs 3).truncate 32 == 0x11223344 &&
+    Core.Simd.lane .b8 (s.vregs 3) 4 == 0x11 &&
+    s.kregs 1 == 0b1011 &&
+    s.kregs 2 == 0 &&
+    s.kregs 3 == 0b1011 &&
+    -- vpermi2b z1, z0, z3: z1 held 0x00442211 (idx0=0x11->z0[17]=0, idx1=0x22->z0[34]=0, idx2=0x44->z3[4]=0x11)
+    Core.Simd.lane .b8 (s.vregs 1) 2 == 0x11 &&
+    s.vregs 2 == 0x44002211 &&
+    s.regs.get .rax == 0b1011 &&
+    s.regs.get .rcx == (0xffff &&& ~~~0b1011)
+
+#guard vbmiPipeline
+
 end MallowCert.X86.Cfg.Audit
 
 #print axioms MallowCert.x86_checkObject_cfg_tv_sound

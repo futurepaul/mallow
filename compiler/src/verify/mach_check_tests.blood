@@ -1158,6 +1158,12 @@ test "Lean checks direct ELF bytes for the full safe corpus" {
                 mask: .K7, zeroing: true, mem: mallow.isa.MachVecMem { addr, bytes: 64 } },
             .VecStoreMasked { op: .Vmovdqu8, src: mallow.isa.MachVecOperand { reg: .V31, w: .W512 },
                 mask: .K7, mem: mallow.isa.MachVecMem { addr, bytes: 64 } },
+            .VecToMask { dst: .K5, src: mallow.isa.MachVecOperand { reg: .V31, w: .W512 } },
+            .VecCmpMask { signed_gt: false, dst: .K6,
+                lhs: mallow.isa.MachVecOperand { reg: .V31, w: .W512 },
+                rhs: mallow.isa.MachVecOperand { reg: .V31, w: .W512 } },
+            .MaskAlu { op: .Kand, w: .W64, dst: .K5, lhs: .K5, rhs: .K6 },
+            .KmovToGpr { w: .W64, dst: .R8, src: .K5 },
             .Ret,
         ]
         record_object_tags(mut tags, body)
@@ -1557,6 +1563,57 @@ test "T2.4B calls clobber even a known empty prefix" {
         assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0341")
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
         assert check_both(c.ir, xm)? is .Rejected
+    }
+}
+
+test "VBMI/VBMI2/opmask feature gates and prefix_mask invalidation fail closed" {
+    provide { MwCert } {
+        // Every instruction that overwrites an opmask must drop its proven prefix_mask bound
+        // in both Blood verification (E0341) and Lean certification.
+        for clobber in [
+            "kmovq km, n;",
+            "kandq km, km, km;",
+            "knotq km, km;",
+            "vpmovb2m km, z;",
+            "vpcmpeqb km, z, z;",
+            "vpcmpgtb km, z, z;",
+        ] {
+            let src = """
+                target x86_64(+avx512f, +avx512bw, +bmi2);
+                export proc stale_mask(dst: mut slice<u8>) {
+                    lease n: u64 = 0;
+                    lease z: v512;
+                    vpxord z, z, z;
+                    lease km: mask;
+                    prefix_mask km, n;
+                    $clobber
+                    vmovdqu8 z {km}{z}, [dst.ptr];
+                    vzeroupper;
+                }
+                """
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0341")
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            assert check_both(c.ir, xm)? is .Rejected
+        }
+        // Missing VBMI / VBMI2 / VL / BW feature gates fail closed with E0302.
+        let gate_cases: Vec<(str, str)> = [
+            ("+avx512f, +avx512bw", "lease a: v512; vpxord a, a, a; vpermb a, a, a; vzeroupper;"),
+            ("+avx512f, +avx512vbmi", "lease a: v256; vpxor a, a, a; vpermb a, a, a; vzeroupper;"),
+            ("+avx512f, +avx512vbmi", "lease a: v512; lease k: mask; vpxord a, a, a; lease x: u64 = 1; kmovw k, x; vpcompressb a{k}{z}, a; vzeroupper;"),
+            ("+avx512f, +avx512vbmi2", "lease a: v128; lease k: mask; vpxor a, a, a; lease x: u64 = 1; kmovw k, x; vpexpandb a{k}{z}, a; vzeroupper;"),
+            ("+avx512f", "lease k: mask; lease x: u64 = 1; kmovq k, x;"),
+            ("+avx512f", "lease k: mask; lease x: u64 = 1; kmovw k, x; kandq k, k, k;"),
+            ("+avx512f", "lease a: v512; lease k: mask; vpxord a, a, a; vpmovb2m k, a; vzeroupper;"),
+            ("+avx512f, +avx512bw", "lease a: v128; lease k: mask; vpxor a, a, a; vpmovb2m k, a; vzeroupper;"),
+        ]
+        for (feats, body) in gate_cases {
+            let src = "target x86_64($feats); export proc g() { $body }"
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0302")
+        }
     }
 }
 

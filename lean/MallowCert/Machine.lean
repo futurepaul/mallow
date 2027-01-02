@@ -362,6 +362,17 @@ inductive MaskWidth where
 def MaskWidth.width : MaskWidth → Width
   | .w16 => .w16 | .w32 => .w32 | .w64 => .w64
 
+inductive MaskAluOp where
+  | kand | kor | kxor | knot
+  deriving DecidableEq, Repr, BEq
+
+def evalMaskAlu (op : MaskAluOp) (w : MaskWidth) (a b : BitVec 64) : BitVec 64 :=
+  readBits w.width <| match op with
+    | .kand => a &&& b
+    | .kor  => a ||| b
+    | .kxor => a ^^^ b
+    | .knot => ~~~a
+
 /-- BitVec shifts saturate at 64. BZHI reads just the low byte of the index. -/
 def bzhiBits (w : Width) (src count : BitVec 64) : BitVec 64 :=
   readBits w src &&& ~~~(0xffffffffffffffff#64 <<< (count &&& 255#64))
@@ -512,6 +523,9 @@ inductive Insn where
   | gprToVec (src : Reg)
   | bzhi (w : Width) (dst src count : Reg)
   | kmovFromGpr (w : MaskWidth) (dst : MaskReg) (src : Reg)
+  | kmovToGpr (w : MaskWidth) (dst : Reg) (src : MaskReg)
+  | maskAlu (op : MaskAluOp) (w : MaskWidth) (dst lhs rhs : MaskReg)
+  | vecToMask (dst : MaskReg)
   | maskedMove (write : Bool) (lane : Nat) (reg : Fin 32) (mask : MaskReg) (zeroing : Bool) (mem : VecMem)
   | shrx (w : Width) (dst src count : Reg)
   | shlx (w : Width) (dst src count : Reg)
@@ -546,7 +560,7 @@ def Insn.stackSafe : Insn → Bool
   | .nop | .assertFact .. | .movImm .. | .movzxMem .. | .movsxMem .. | .loadMem .. | .storeImm ..
   | .aluImm .. | .incDec .. | .setcc .. | .unary64 .. | .rotateCL .. | .cqo .. | .jmp ..
   | .jcc .. | .stackLoad .. | .bswap .. | .aluMem .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis ..
-  | .vecPtest .. | .vecToGpr .. | .stackZero .. | .adjRsp .. | .callSafe .. | .ioSubmit .. | .ioReclaim ..
+  | .vecPtest .. | .vecToGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .stackZero .. | .adjRsp .. | .callSafe .. | .ioSubmit .. | .ioReclaim ..
   | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
 
 abbrev VecBank := Fin 32 → BitVec 512
@@ -1089,6 +1103,16 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
           let v := bzhiBits w (s.regs.get src) (s.regs.get count)
           .next { s with pc := s.pc+1, regs := s.regs.set dst v, flags := bzhiFlags w v (s.regs.get count) }
       | .kmovFromGpr w k r => .next (s.kmov w k r)
+      | .kmovToGpr w dst k =>
+          if dst == .rsp then .fault else
+          let dstW := if w == .w64 then Width.w64 else .w32
+          .next { s with pc := s.pc+1, regs := s.regs.write dst dstW (readBits w.width (s.kregs k.index)) }
+      | .maskAlu op w dst lhs rhs =>
+          let v := evalMaskAlu op w (s.kregs lhs.index) (s.kregs rhs.index)
+          .next { s with pc := s.pc+1, kregs := fun i => if i == dst.index then v else s.kregs i }
+      | .vecToMask dst =>
+          let m := (s.vecOracle s.vecCount).data.truncate 64
+          .next { s with pc := s.pc+1, kregs := fun i => if i == dst.index then m else s.kregs i, vecCount := s.vecCount+1 }
       | .maskedMove wr lane reg k z m =>
           match maskedLanes maxRid wr lane reg k z m (m.size.bytes / lane) s with
           | none => .fault

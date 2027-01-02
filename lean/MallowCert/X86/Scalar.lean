@@ -228,7 +228,7 @@ def Insn.validWidths : Insn → Bool
   | .count _ _ src => src.width.wide
   | .maskedMove wr lane _ k z m =>
       k != .k0 && (!wr || !z) && m.size == .w512 && [1,4,8].contains lane
-  | .kmovFromGpr .. => true
+  | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. => true
   | .setcc .. => false
   | .nop | .unary64 .. | .jmp .. | .jcc .. | .stackStore .. | .stackLoad .. | .arrStore ..
   | .crc32 .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest .. | .gprToVec .. | .stackZero .. | .adjRsp ..

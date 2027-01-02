@@ -254,6 +254,11 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
         | .bzhi w d r c =>
             d != .rsp && checkNext (pc+1) (bzhiPost abs w d r c) fallRen
         | .kmovFromGpr w k r => checkNext (pc+1) (kmovPost abs w k r) fallRen
+        | .kmovToGpr w dst _ =>
+            let dstW := if w == .w64 then Width.w64 else .w32
+            dst != .rsp &&
+              checkNext (pc+1) (abs.writeFresh dst (movzxMemIv dstW w.width) (movzxMemTnum dstW w.width) .scalar true) fallRen
+        | .maskAlu _ _ dst _ _ | .vecToMask dst => checkNext (pc+1) (clearMask abs dst) fallRen
         | .maskedMove wr lane _ k _ m =>
             checkMasked abs wr lane k m && checkNext (pc+1) abs fallRen
         | .shrx w dst src count =>
@@ -443,6 +448,10 @@ private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) 
   | .vecToGpr dst w bits => write dst (abs.writeFresh dst (movzxMemIv w bits) (movzxMemTnum w bits) .scalar true)
   | .bzhi w d r c => write d (bzhiPost abs w d r c)
   | .kmovFromGpr w k r => keep (kmovPost abs w k r)
+  | .kmovToGpr w dst _ =>
+      let dstW := if w == .w64 then Width.w64 else .w32
+      write dst (abs.writeFresh dst (movzxMemIv dstW w.width) (movzxMemTnum dstW w.width) .scalar true)
+  | .maskAlu _ _ dst _ _ | .vecToMask dst => keep (clearMask abs dst)
   | .shrx w dst src count =>
       let k := abs.getInterval (abs.regVals count)
       write dst (shift w dst src count (if k.lo == k.hi then (abs.getInterval (abs.regVals src)).shrConstBits k.lo w else aluRegIv w))
@@ -535,7 +544,7 @@ def Insn.stepFamily : Insn → StepFamily
   | .bswap .. | .count .. | .crc32 .. | .aluMem .. | .shrx ..
   | .shlx .. | .sarx .. => .scalar
   | .ucomis .. | .vecPure | .gprToVec .. | .vecLoad .. | .vecPtest ..
-  | .vecToGpr .. | .vecStore .. | .bzhi .. | .kmovFromGpr .. | .maskedMove ..
+  | .vecToGpr .. | .vecStore .. | .bzhi .. | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove ..
   | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret
   | .unsafeOp => .effects
 
@@ -574,13 +583,13 @@ def fuelRegular : Insn → Bool
   | .lea _ d _ | .aluReg _ _ d _ | .aluImm _ _ d _ | .imulReg _ d _
   | .imulImm _ d _ _ | .neg _ d | .incDec _ _ d | .unary64 d _ | .rotateCL _ _ d
   | .stackLoad d .. | .callerStackLoad _ d _ | .arrLoad _ d _ | .bswap _ d
-  | .count _ d _ | .crc32 d _ | .aluMem _ d _ | .vecToGpr d _ _
+  | .count _ d _ | .crc32 d _ | .aluMem _ d _ | .vecToGpr d _ _ | .kmovToGpr _ d _
   | .bzhi _ d .. | .shrx _ d .. | .shlx _ d .. | .sarx _ d .. => decide (.rbp ≠ d)
   | .xchg _ l r => decide (.rbp ≠ l ∧ .rbp ≠ r)
   | .nop | .storeReg .. | .storeImm .. | .mul .. | .cmpMem .. | .cmpReg .. | .cmpImm ..
   | .testReg .. | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackStore ..
   | .arrStore .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest ..
-  | .gprToVec .. | .kmovFromGpr .. | .maskedMove .. | .adjRsp .. | .ret => true
+  | .gprToVec .. | .kmovFromGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .adjRsp .. | .ret => true
   | .callSafe .. | .trap | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .assertFact ..
   | .stackZero .. | .setcc .. => false
 

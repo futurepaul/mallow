@@ -84,6 +84,24 @@ test "dispatch GPU length validation, priority and shared ABI manifest" {
     assert source.contains("defined(__aarch64__)") && source.contains("defined(__wasm32__)")
 }
 
+test "dispatch validates and emits CPUID probes for +avx512vbmi and +avx512vbmi2" {
+    let base = probe_entry(.X86Base, "basic")
+    let vbmi_bad_base = dispatch_entry("probe", .X86Base, "b_vbmi",
+        "target x86_64(+avx512vbmi); export proc b_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
+    let vbmi_bad_avx2 = dispatch_entry("probe", .X86Avx2, "a_vbmi",
+        "target x86_64(+avx2,+avx512vbmi2); export proc a_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
+    rejects([vbmi_bad_base], "unsupported feature")
+    rejects([base.clone(), vbmi_bad_avx2], "unsupported feature")
+    let vbmi_ok = dispatch_entry("probe", .X86Avx512, "wide_vbmi",
+        "target x86_64(+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+avx512vbmi2); export proc wide_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
+    let .Ok(plan) = build_dispatch_plan("vbmi_demo", [base, vbmi_ok]) else { assert false; return }
+    let src = emit_c_dispatch_source(plan)
+    assert src.contains("MW_VBMI = 512, MW_VBMI2 = 1024")
+    assert src.contains("if (c & (1u << 1)) caps |= MW_VBMI;")
+    assert src.contains("if (c & (1u << 6)) caps |= MW_VBMI2;")
+    assert src.contains("MW_AVX512 | MW_VL | MW_VBMI | MW_VBMI2")
+}
+
 priv fn dispatch_run(dir: str, tool: str, move args: Vec<str>) -> str
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
     let cmd = std.sys.command(tool)

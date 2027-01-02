@@ -178,6 +178,28 @@ theorem bzhiPost_sound {maxRid globals s a env} (w : Width) (d r c : Reg)
     · exact base.maskPrefixes p hm
   · exact base
 
+def clearMask (a : AbsState) (k : MaskReg) : AbsState :=
+  { a with maskPrefixes := a.maskPrefixes.filter (fun p => decide (p.k ≠ some k)) }
+
+theorem clearMask_sound {maxRid globals s a env} (k : MaskReg) (v : BitVec 64) (vc : Nat)
+    (hs : Satisfies maxRid globals s a env) :
+    Satisfies maxRid globals
+      { s with pc := s.pc + 1, kregs := fun i => if i == k.index then v else s.kregs i, vecCount := vc }
+      (clearMask a k) env := by
+  refine { hs with maskPrefixes := fun p hp => ?_ }
+  obtain ⟨hm, hne⟩ := List.mem_filter.mp hp
+  have pre := hs.maskPrefixes p hm
+  unfold MaskPrefixFact.holds at pre ⊢
+  cases he : p.k with
+  | none => rw [he] at pre; exact pre
+  | some l =>
+    have ne : l.index ≠ k.index := by
+      have : l ≠ k := by intro h; exact of_decide_eq_true hne (by rw [he, h])
+      cases l <;> cases k <;> first | contradiction | decide
+    rw [he] at pre
+    simp only [Option.map, beq_false_of_ne ne, Bool.false_eq_true, ↓reduceIte]
+    exact pre
+
 def kmovPost (a : AbsState) (w : MaskWidth) (k : MaskReg) (r : Reg) : AbsState :=
   let added := a.maskPrefixes.filterMap fun p =>
     if p.k.isNone && p.vid == a.regVals r && w.width.bits ≤ p.bits then

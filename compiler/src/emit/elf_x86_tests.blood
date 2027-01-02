@@ -1794,6 +1794,66 @@ test "T2.4B GNU as and Lean agree for both BZHI widths, all KMOVs, masks, merge 
     }
 }
 
+@timeout(ms: 60000)
+test "GNU as and Lean agree for VBMI, VBMI2, opmask ALU, kmovToGpr, vpmovb2m and byte mask compares" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir(
+            "target x86_64(+avx512f, +avx512bw, +avx512vl, +avx512vbmi, +avx512vbmi2); export proc forms() {}", .None)
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let tmp = std.r#test.TempDir.with_prefix("mw_vbmi_bytes_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let body: Vec<mallow.isa.MachInsn> = []
+        let widths: Vec<mallow.isa.MachMaskWidth> = [.W16, .W32, .W64]
+        let gprs: Vec<mallow.isa.MachReg> = [.Rax, .Rcx, .Rdx, .R8, .R9, .R10, .R11]
+        let kregs: Vec<mallow.isa.MachMaskReg> = [.K1, .K3, .K5, .K7]
+        for w in widths {
+            for r in gprs {
+                for k in kregs {
+                    body.push(.KmovToGpr { w, dst: r, src: k })
+                }
+            }
+            for k1 in kregs {
+                for k2 in kregs {
+                    body.push(.MaskAlu { op: .Kand, w, dst: k1, lhs: k2, rhs: .K6 })
+                    body.push(.MaskAlu { op: .Kor, w, dst: k1, lhs: k2, rhs: .K4 })
+                    body.push(.MaskAlu { op: .Kxor, w, dst: k1, lhs: k2, rhs: .K2 })
+                    body.push(.MaskAlu { op: .Knot, w, dst: k1, lhs: k2, rhs: k2 })
+                }
+            }
+        }
+        let vwidths: Vec<mallow.isa.MachVecWidth> = [.W128, .W256, .W512]
+        let vregs: Vec<mallow.isa.MachVecReg> = [.V0, .V7, .V9, .V16, .V22, .V31]
+        for vw in vwidths {
+            for r1 in vregs {
+                let d = mallow.isa.MachVecOperand { reg: r1, w: vw }
+                let s = mallow.isa.MachVecOperand { reg: .V18, w: vw }
+                let t = mallow.isa.MachVecOperand { reg: .V30, w: vw }
+                body.push(.VecToMask { dst: .K5, src: d })
+                body.push(.VecCmpMask { signed_gt: false, dst: .K3, lhs: d, rhs: s })
+                body.push(.VecCmpMask { signed_gt: true, dst: .K6, lhs: d, rhs: t })
+                body.push(.VecPure { op: .RRR { op: .Vpermb, dst: d, lhs: s, rhs: t } })
+                body.push(.VecPure { op: .RRR { op: .Vpermi2b, dst: d, lhs: s, rhs: t } })
+                for z in [false, true] {
+                    body.push(.VecPure { op: .MaskRR { op: .Vpcompressb, dst: d, src: s, mask: .K7, zeroing: z } })
+                    body.push(.VecPure { op: .MaskRR { op: .Vpexpandb, dst: d, src: s, mask: .K4, zeroing: z } })
+                }
+            }
+        }
+        body.push(.Ret)
+        let count = body.len()
+        xm.procs[0].body = .Safe(body)
+        let cert = serialize_lean_cert(c.ir, xm)?
+        assert mallow.verify.check_cert_wire_inproc(policy, cert.cert_wire) is .Ok
+        let elf = deterministic_object(xm)?
+        assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
+        std.sys.Fs.write("$dir/direct.o", elf)?
+        compare_gas(dir, xm, count)?
+    }
+}
+
 test "T2.4B direct Lean-checked ELF masked tails touch neither guard page for all lengths 0..129" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_mask_guard_")?

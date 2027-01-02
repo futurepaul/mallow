@@ -200,7 +200,9 @@ priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> (u8, str) {
             }
             .CheckAssert { is_static, .. } => if !is_static && !dead[oi] { return (CFG_TV_SKIP_GUARD, "runtime guard") }
             .SimdLoad { .. } | .SimdStore { .. } | .SimdPure { .. }
-            | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } => {}
+            | .PrefixMask { .. } | .MaskFromGpr { .. } | .MaskToGpr { .. }
+            | .MaskAlu { .. } | .SimdMaskOp { .. }
+            | .SimdFromGpr { .. } | .SimdToGpr { .. } => {}
             .InlineAsm { .. } => return (CFG_TV_SKIP_ASM, "inline assembly")
             .ScalarBitOp { op, .. } => if !(op == "bswap" || op == "lzcnt" || op == "clz" || op == "tzcnt" || op == "popcnt") {
                 return (CFG_TV_SKIP_INTRINSIC, "instruction intrinsic")
@@ -402,8 +404,26 @@ priv fn x86_cfg_patch_count(mut out: Vec<u8>, pos: u64, count: u32) {
 // and the assigned locations from the allocator, before instruction selection
 // discards the distinction between pure operations and memory-source ALUs.
 priv fn x86_cfg_simd(mut out: Vec<u8>, b: X86ProcBuilder, oi: u64, op: mallow.ir.IrOp) {
+    if op is .MaskAlu { mnemonic, dst, lhs, rhs, bits } {
+        out.push(CFG_TV_OP_SIMD)
+        out.push(CFG_TV_OP_NOP)
+        out.push(0)
+        cfg_name(mut out, mnemonic)
+        out.push(dst)
+        out.push(0)
+        if rhs is .Some(r) {
+            out.push(2)
+            out.push(lhs); out.push(bits.to_u8())
+            out.push(r); out.push(bits.to_u8())
+        } else {
+            out.push(1)
+            out.push(lhs); out.push(bits.to_u8())
+        }
+        return
+    }
     let (name, form, mask, zeroing) = match op {
         .SimdPure { mnemonic, .. } => (mnemonic.clone(), CFG_TV_OP_NOP, CFG_TV_NO_MASK, false)
+        .SimdMaskOp { mnemonic, mask, zeroing, .. } => (mnemonic.clone(), CFG_TV_OP_NOP, mask, zeroing)
         .SimdLoad { mnemonic: "prefetcht0", .. } => return
         .SimdLoad { mnemonic, mask, zeroing, .. } => (mnemonic.clone(), CFG_TV_OP_SIMD_LOAD, mask ?? CFG_TV_NO_MASK, zeroing)
         .SimdStore { mnemonic, mask, .. } => (mnemonic.clone(), CFG_TV_OP_SIMD_STORE, mask ?? CFG_TV_NO_MASK, false)

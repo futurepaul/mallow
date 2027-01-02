@@ -18,7 +18,7 @@ namespace Mach
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 4096 in
 deriving instance DecidableEq for VecReg, VecWidth, ScalarOp, VecLoadOp, VecStoreOp, GprToVecOp, VecToGprOp,
-  VecRROp, VecRRROp, VecMemAluOp, VecRRIOp, VecRRRIOp, FenceOp, VecOperand, Address,
+  VecRROp, VecRRROp, VecMaskRROp, VecMemAluOp, VecRRIOp, VecRRRIOp, FenceOp, VecOperand, Address,
   Mem, VecMem, SseOp, ShaOp, VecPureOp, CallArg, MachInsn
 end Mach
 
@@ -216,6 +216,10 @@ private def simple : List Pattern :=
     fun _ => .stackLoad r 0 true, fun _ => .stackStore r 0 true,
     fun f => .movImm .w64 r (little f.bytes (f.bytes.size-8) 8).toInt64]) ++
   ((values maskWidthWire).map fun w f => .kmovFromGpr w (masks[f.r]?.getD .k0) (gp f.m)) ++
+  ((values maskWidthWire).map fun w f => .kmovToGpr w (gp f.r) (masks[f.m]?.getD .k0)) ++
+  ((values maskWidthWire).flatMap fun w => (values maskAluOpWire).map fun op f =>
+    .maskAlu op w (masks[f.r]?.getD .k0)
+      (if op == .knot then masks[f.m]?.getD .k0 else masks[f.v]?.getD .k0) (masks[f.m]?.getD .k0)) ++
   ((values sseOpWire).map fun op f => .vecPure (.sse op (vec f.r .w128) (vec f.m .w128))) ++
   ((values shaOpWire).map fun op f => .vecPure (.sha op (vec f.r .w128) (vec f.m .w128)))
 
@@ -227,6 +231,13 @@ private def vectorPatterns (w : Mach.VecWidth) : List Pattern := Id.run do
   for op in values vecRRROpWire do
     let rw := if op.countShift then Mach.VecWidth.w128 else w
     ps := (fun f => .vecPure (.rrr op (vec f.r w) (vec f.v w) (vec f.m rw))) :: ps
+  for op in values vecMaskRROpWire do
+    ps := (fun f => match op with
+      | .vpcompressb => .vecPure (.maskRR op (vec f.m w) (vec f.r w) f.k f.z)
+      | .vpexpandb => .vecPure (.maskRR op (vec f.r w) (vec f.m w) f.k f.z)) :: ps
+  ps := (fun f => .vecToMask (masks[f.r]?.getD .k0) (vec f.m w)) :: ps
+  for gt in [false,true] do
+    ps := (fun f => .vecCmpMask gt (masks[f.r]?.getD .k0) (vec f.v w) (vec f.m w)) :: ps
   for op in values vecMemAluOpWire do
     for n in [w.bytes,4] do
       ps := (fun f => .vecAluMem op (vec f.r w) (vec f.v w) (f.mem n)) :: ps

@@ -125,6 +125,8 @@ private def vecAPIs : List String :=
    vecAPI "vec_store_op" Mach.vecStoreOpWire.schema,
    vecAPI "vec_rr_op" Mach.vecRROpWire.schema,
    vecAPI "vec_rrr_op" Mach.vecRRROpWire.schema,
+   vecAPI "vec_mask_rr_op" Mach.vecMaskRROpWire.schema,
+   vecAPI "mask_alu_op" Mach.maskAluOpWire.schema,
    String.intercalate "\n" (["pub fn MachVecRRROp.compact_vex(op: MachVecRRROp) -> bool {",
      "    match op {"] ++ compact ++ ["        _ => false", "    }", "}"]),
    vecAPI "vec_mem_alu_op" Mach.vecMemAluOpWire.schema,
@@ -431,7 +433,7 @@ private inductive X86InsnClass where
   deriving BEq, ToExpr
 
 private inductive X86Feature where
-  | Base | Bmi2 | Avx2 | Evex | Vnni | F16c | Sha | Aes | Pclmulqdq
+  | Base | Bmi2 | Avx2 | Evex | Vnni | Vbmi | Vbmi2 | F16c | Sha | Aes | Pclmulqdq
   deriving BEq, ToExpr
 
 private inductive X86OperandAccess where
@@ -513,6 +515,8 @@ private def rrr : VecRRROp → Spec
   | .vpdpbusd => { three with feature := .Vnni, access := .ReadWrite }
   | .vpackssdw => { three with bw := true }
   | .vaesenc | .vaesenclast => { three with feature := .Aes }
+  | .vpermb => { three with feature := .Vbmi }
+  | .vpermi2b => { three with feature := .Vbmi, access := .ReadWrite }
   | .vmovss => { floatMove := true } -- only the two-operand memory form is inline
   | .vmovsd | .vdivss => { three with kind := .Internal }
   | .vpsignb | .vpacksswb | .vpermd | .vpmullw | .vpackuswb | .vpcmpgtb | .vpcmpgtd
@@ -532,7 +536,7 @@ private def rri : VecRRIOp → Spec
 private def four : Spec := { lo := 4, hi := 4 }
 
 private def vecRows : List (String × Spec) :=
-  entries vecRROpWire rr ++ entries vecRRROpWire rrr ++ entries vecRRIOpWire rri ++
+  entries vecRROpWire rr ++ entries vecRRROpWire rrr ++ entries vecMaskRROpWire (fun _ => { feature := .Vbmi2 }) ++ entries vecRRIOpWire rri ++
   entries vecRRRIOpWire (fun op => match op with
     | .vpclmulqdq => { four with feature := .Pclmulqdq }
     | .vinserti128 | .vperm2i128 | .vpalignr | .vpblendd | .vpblendw => four) ++
@@ -587,6 +591,7 @@ private def selected (rows : List (String × α)) (p : α → Bool) :=
 -- ZMM sources) and narrow high-bank operands. Zero is a legal immediate here.
 private def forms :=
   entries vecRROpWire (fun op d s => VecPureOp.rr op d s) ++
+  entries vecMaskRROpWire (fun op d s => VecPureOp.maskRR op d s .k1 true) ++
   entries vecRRIOpWire (fun op d s => VecPureOp.rri op d s 0) ++
   entries vecRRROpWire (fun op d s => VecPureOp.rrr op d d s) ++
   entries vecRRRIOpWire (fun op d s => VecPureOp.rrri op d d s 0)

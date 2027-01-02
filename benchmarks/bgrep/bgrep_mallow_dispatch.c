@@ -428,26 +428,22 @@ static uint64_t bgrep_rare_byte_adaptive(
     return count;
 }
 
-uint64_t bgrep_mallow_count_lit_lines(
+size_t bgrep_mallow_find_nul(uint32_t tier, const uint8_t *buf, size_t len) {
+    if (len == 0u) return 0u;
+    if (tier == 3u) return (size_t)bgrep_find_byte_avx512(buf, len, 0u);
+    if (tier == 2u) return (size_t)bgrep_find_byte_avx2(buf, len, 0u);
+    const uint8_t *p = (const uint8_t *)memchr(buf, 0, len);
+    return p ? (size_t)(p - buf) : len;
+}
+
+uint64_t bgrep_mallow_count_lit_lines_tier(
+    uint32_t tier,
     const uint8_t *hay, size_t hay_len,
     const uint8_t *needle, size_t nlen,
     uint64_t k1, uint64_t k2, uint64_t single_k
 ) {
-    uint32_t tier = bgrep_mallow_active_tier();
     if (tier == 0u) return UINT64_MAX;
     if (nlen == 0u || hay_len < nlen) return 0u;
-
-#if defined(__linux__)
-    /* Prefault large read-only mappings once to avoid per-page fault overhead without re-walking warm resident buffers. */
-    static __thread const uint8_t *g_last_prefault_ptr = NULL;
-    static __thread size_t g_last_prefault_len = 0u;
-    if (hay_len >= (1u << 20) && (((uintptr_t)hay & 4095u) == 0u) &&
-        (hay != g_last_prefault_ptr || hay_len != g_last_prefault_len)) {
-        (void)madvise((void *)hay, hay_len, MADV_POPULATE_READ);
-        g_last_prefault_ptr = hay;
-        g_last_prefault_len = hay_len;
-    }
-#endif
 
     if (tier >= 2u) {
         if (nlen == 1u) {
@@ -492,4 +488,28 @@ uint64_t bgrep_mallow_count_lit_lines(
     }
 
     return bgrep_count_lit_lines_base(hay, hay_len, needle, nlen, k1, k2);
+}
+
+uint64_t bgrep_mallow_count_lit_lines(
+    const uint8_t *hay, size_t hay_len,
+    const uint8_t *needle, size_t nlen,
+    uint64_t k1, uint64_t k2, uint64_t single_k
+) {
+    uint32_t tier = bgrep_mallow_active_tier();
+    if (tier == 0u) return UINT64_MAX;
+    if (nlen == 0u || hay_len < nlen) return 0u;
+
+#if defined(__linux__)
+    /* Prefault large read-only mappings once to avoid per-page fault overhead without re-walking warm resident buffers. */
+    static __thread const uint8_t *g_last_prefault_ptr = NULL;
+    static __thread size_t g_last_prefault_len = 0u;
+    if (hay_len >= (1u << 20) && (((uintptr_t)hay & 4095u) == 0u) &&
+        (hay != g_last_prefault_ptr || hay_len != g_last_prefault_len)) {
+        (void)madvise((void *)hay, hay_len, MADV_POPULATE_READ);
+        g_last_prefault_ptr = hay;
+        g_last_prefault_len = hay_len;
+    }
+#endif
+
+    return bgrep_mallow_count_lit_lines_tier(tier, hay, hay_len, needle, nlen, k1, k2, single_k);
 }

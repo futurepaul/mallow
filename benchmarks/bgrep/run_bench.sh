@@ -43,14 +43,26 @@ nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>
 
 echo ""
 echo "=== 2. Lean Certification, Build, and Independent Artifact Verification ==="
+IOURING_DIR="$(cd "$SCRIPT_DIR/../../pkg/iouring" && pwd)"
 for tier in avx512 avx2 base; do
     src="$SCRIPT_DIR/bgrep_${tier}.mlw"
     obj="$WORKDIR/bgrep_${tier}.o"
+    "$MALLOW" fmt --check "$src"
     "$MALLOW" check --deny-unsafe --certify-inproc --tv-report --assumptions "$src"
     "$MALLOW" build --deny-unsafe --require-tv-all --emit elf -o "$obj" "$src"
     "$MALLOW" verify "$obj" --against "$src"
 done
 
+"$MALLOW" fmt --check "$IOURING_DIR/src/ring_ops.mlw"
+"$MALLOW" check --deny-unsafe --certify-inproc --tv-report --assumptions "$IOURING_DIR/src/ring_ops.mlw"
+"$MALLOW" build --deny-unsafe --require-tv-all --emit elf -o "$WORKDIR/ring_ops.o" "$IOURING_DIR/src/ring_ops.mlw"
+"$MALLOW" verify "$WORKDIR/ring_ops.o" --against "$IOURING_DIR/src/ring_ops.mlw"
+
+"$MALLOW" fmt --check "$IOURING_DIR/edge/linux_iouring_syscalls.mlw"
+"$MALLOW" check --assumptions "$IOURING_DIR/edge/linux_iouring_syscalls.mlw"
+"$MALLOW" build --allow-unsafe --emit elf -o "$WORKDIR/linux_iouring_syscalls.o" "$IOURING_DIR/edge/linux_iouring_syscalls.mlw"
+
+"$MALLOW" fmt --check "$SCRIPT_DIR/bgrep_ptx.mlw"
 "$MALLOW" check --deny-unsafe --target ptx --certify-inproc --require-ptx-race-static --require-tv-all --assumptions "$SCRIPT_DIR/bgrep_ptx.mlw"
 "$MALLOW" build --deny-unsafe --target ptx --require-ptx-race-static --require-tv-all --emit ptx -o "$WORKDIR/bgrep_ptx.ptx" "$SCRIPT_DIR/bgrep_ptx.mlw"
 "$MALLOW" verify "$WORKDIR/bgrep_ptx.ptx" --against "$SCRIPT_DIR/bgrep_ptx.mlw" --target ptx --require-tv-all
@@ -81,7 +93,7 @@ echo ""
 echo "=== 5. Apply Minimal Patch & Build Mallow-Accelerated bgrep ==="
 (cd "$WORKDIR" && patch -p1 < "$SCRIPT_DIR/bgrep_mallow.patch")
 mkdir -p "$WORKDIR/apps/bgrep/mallow"
-cp "$SCRIPT_DIR/bgrep_mallow_dispatch.c" "$SCRIPT_DIR/bgrep_gpu_dispatch.c" "$WORKDIR/apps/bgrep/mallow/"
+cp "$SCRIPT_DIR/bgrep_mallow_dispatch.c" "$SCRIPT_DIR/bgrep_iouring_walk.c" "$SCRIPT_DIR/bgrep_gpu_dispatch.c" "$WORKDIR/apps/bgrep/mallow/"
 python3 - "$WORKDIR/bgrep_ptx.ptx" "$WORKDIR/apps/bgrep/mallow/bgrep_ptx_embed.h" <<'PY'
 import sys
 ptx = open(sys.argv[1], "rb").read()
@@ -94,8 +106,16 @@ with open(sys.argv[2], "w") as f:
     f.write(f"static const size_t BGREP_PTX_SIZE = {len(ptx)}u;\n#endif\n")
 PY
 ar rcs "$WORKDIR/apps/bgrep/mallow/libbgrep_mallow.a" \
-    "$WORKDIR/bgrep_avx512.o" "$WORKDIR/bgrep_avx2.o" "$WORKDIR/bgrep_base.o"
+    "$WORKDIR/bgrep_avx512.o" "$WORKDIR/bgrep_avx2.o" "$WORKDIR/bgrep_base.o" \
+    "$WORKDIR/ring_ops.o" "$WORKDIR/linux_iouring_syscalls.o"
 (cd "$WORKDIR" && "$BLOOD" build apps/bgrep --release -o "$WORKDIR/bgrep-mallow")
+echo "=== Shared-library audit (ldd bgrep-mallow) ==="
+LDD_OUT="$(ldd "$WORKDIR/bgrep-mallow")"
+echo "$LDD_OUT"
+if echo "$LDD_OUT" | grep -vE 'linux-vdso|libc\.so\.6|ld-linux|^[[:space:]]*$' | grep -q .; then
+    echo "ERROR: unexpected shared-library dependency in bgrep-mallow!" >&2
+    exit 1
+fi
 
 echo ""
 echo "=== 6. Generate Official Blood bench/README.md Corpus (log50m.txt + 10k tree/) ==="
@@ -194,6 +214,7 @@ TREE = os.path.join(WDIR, "corpus", "tree")
 SRC = [os.path.join(WDIR, "std"), os.path.join(WDIR, "pkg"), os.path.join(WDIR, "apps")]
 env = dict(os.environ, BGREP_NO_CACHE="1")
 env.pop("MALLOW_BGREP", None)
+env.pop("MALLOW_IOURING", None)
 env.pop("MALLOW_CPU_TIER", None)
 
 def run_full(cmd, e=env):
@@ -226,11 +247,56 @@ with tempfile.TemporaryDirectory() as td:
             if KGREP:
                 rk = run_full([KGREP] + args)
                 assert rs == rk, f"Stock vs kgrep edge parity failure: {fn} {q}"
-            for e_test in [env, dict(env, MALLOW_CPU_TIER="avx2"), dict(env, MALLOW_CPU_TIER="base"), dict(env, MALLOW_BGREP="0")]:
+            for e_test in [env, dict(env, MALLOW_CPU_TIER="avx2"), dict(env, MALLOW_CPU_TIER="base"), dict(env, MALLOW_BGREP="0"), dict(env, MALLOW_IOURING="0")]:
                 rm = run_full([MALLOW] + args, e_test)
                 assert rs == rm, f"Edge parity failure: {fn} {q}"
-edge_tools = "stock == mallow(avx512/avx2/base/MALLOW_BGREP=0) == kgrep == rg" if KGREP else "stock == mallow(avx512/avx2/base/MALLOW_BGREP=0) == rg"
+edge_tools = "stock == mallow(avx512/avx2/base/MALLOW_BGREP=0/MALLOW_IOURING=0) == kgrep == rg" if KGREP else "stock == mallow(avx512/avx2/base/MALLOW_BGREP=0/MALLOW_IOURING=0) == rg"
 print(f"EDGE-CASE & TIER PARITY: PASS (60 cases, 0 bytes different: {edge_tools})")
+
+# Directory-walk edge-case parity (hidden, .gitignore, UTF-16 BOM, early/late NUL, symlinks, >64K lines)
+with tempfile.TemporaryDirectory() as td:
+    os.makedirs(os.path.join(td, "clean", "sub1"))
+    os.makedirs(os.path.join(td, "clean", "sub2"))
+    open(os.path.join(td, "clean", "sub1", "a.txt"), "wb").write(b"hello NEEDLE world\nno match\nNEEDLE\n")
+    open(os.path.join(td, "clean", "sub1", ".hidden"), "wb").write(b"NEEDLE hidden\n")
+    open(os.path.join(td, "clean", "sub2", "big.txt"), "wb").write(b"x" * 65533 + b"NEEDLE\n" + b"y" * 65530 + b"\nNEEDLE")
+    open(os.path.join(td, "clean", "sub2", "longline.txt"), "wb").write(b"a" * 200000 + b"NEEDLE" + b"b" * 100000 + b"\n")
+    open(os.path.join(td, "clean", "sub2", "early_nul.bin"), "wb").write(b"NEEDLE\n\x00NEEDLE\n")
+    os.makedirs(os.path.join(td, "late", "d1"))
+    open(os.path.join(td, "late", "d1", "late_nul.bin"), "wb").write(b"NEEDLE\n" + b"a" * 70000 + b"\x00NEEDLE\n")
+    os.makedirs(os.path.join(td, "ig", "sub"))
+    open(os.path.join(td, "ig", "sub", ".gitignore"), "wb").write(b"skip.txt\n")
+    open(os.path.join(td, "ig", "sub", "skip.txt"), "wb").write(b"NEEDLE\n")
+    open(os.path.join(td, "ig", "sub", "keep.txt"), "wb").write(b"NEEDLE\n")
+    os.makedirs(os.path.join(td, "bom", "d"))
+    open(os.path.join(td, "bom", "d", "u16.txt"), "wb").write(b"\xff\xfe" + "NEEDLE\n".encode("utf-16-le"))
+    os.makedirs(os.path.join(td, "sym", "d"))
+    open(os.path.join(td, "sym", "d", "real.txt"), "wb").write(b"NEEDLE\n")
+    os.symlink(os.path.join(td, "sym", "d", "real.txt"), os.path.join(td, "sym", "d", "link.txt"))
+    walk_edges = [
+        ["--no-config", "-j1", "-c", "NEEDLE", os.path.join(td, "clean")],
+        ["--no-config", "-c", "NEEDLE", os.path.join(td, "clean")],
+        ["--no-config", "-j1", "-c", "--hidden", "NEEDLE", os.path.join(td, "clean")],
+        ["--no-config", "-c", "--hidden", "NEEDLE", os.path.join(td, "clean")],
+        ["--no-config", "-c", "-I", "NEEDLE", os.path.join(td, "clean")],
+        ["--no-config", "-c", "--include-zero", "NEEDLE", os.path.join(td, "clean")],
+        ["--no-config", "-j1", "-c", "NEEDLE", os.path.join(td, "late")],
+        ["--no-config", "-c", "NEEDLE", os.path.join(td, "late")],
+        ["--no-config", "-j1", "-c", "NEEDLE", os.path.join(td, "ig")],
+        ["--no-config", "-c", "NEEDLE", os.path.join(td, "ig")],
+        ["--no-config", "-c", "--no-ignore", "NEEDLE", os.path.join(td, "ig")],
+        ["--no-config", "-j1", "-c", "NEEDLE", os.path.join(td, "bom")],
+        ["--no-config", "-c", "NEEDLE", os.path.join(td, "bom")],
+        ["--no-config", "-j1", "-c", "NEEDLE", os.path.join(td, "sym")],
+        ["--no-config", "-c", "NEEDLE", os.path.join(td, "sym")],
+        ["--no-config", "-c", "NEEDLE", os.path.join(td, "clean"), os.path.join(td, "ig"), os.path.join(td, "bom")],
+    ]
+    for eargs in walk_edges:
+        rr = run_full([RG] + eargs)
+        for ev in [env, dict(env, MALLOW_BGREP="0"), dict(env, MALLOW_IOURING="0")]:
+            rm = run_full([MALLOW] + eargs, ev)
+            assert rm[0] == rr[0] and sorted(rm[1].splitlines()) == sorted(rr[1].splitlines()), f"Walk edge parity failure: {eargs}"
+print(f"WALK EDGE-CASE PARITY: PASS ({len(walk_edges)} directory edge cases x 3 modes, 0 bytes different vs rg)")
 
 workloads = [
     ("log_count_1t (ERROR)",       ["--no-config", "-j1", "-c", "ERROR", LOG]),
@@ -249,21 +315,22 @@ for name, args in workloads:
     rs = run_full([STOCK] + args)
     rm = run_full([MALLOW] + args)
     r0 = run_full([MALLOW] + args, dict(env, MALLOW_BGREP="0"))
+    ri0 = run_full([MALLOW] + args, dict(env, MALLOW_IOURING="0"))
     rr = run_full([RG] + args)
     rk = run_full([KGREP] + args) if KGREP else None
     if "tree_" in name or "repo_" in name:
-        assert rs[0] == rm[0] == r0[0] == rr[0]
-        assert sorted(rs[1].splitlines()) == sorted(rm[1].splitlines()) == sorted(r0[1].splitlines()) == sorted(rr[1].splitlines())
+        assert rs[0] == rm[0] == r0[0] == ri0[0] == rr[0]
+        assert sorted(rs[1].splitlines()) == sorted(rm[1].splitlines()) == sorted(r0[1].splitlines()) == sorted(ri0[1].splitlines()) == sorted(rr[1].splitlines())
         if rk is not None:
             assert rs[0] == rk[0] and sorted(rs[1].splitlines()) == sorted(rk[1].splitlines()), f"kgrep parity failure on {name}"
     else:
-        assert rs == rm == r0 == rr, f"Parity failure on {name}"
+        assert rs == rm == r0 == ri0 == rr, f"Parity failure on {name}"
         if rk is not None:
             assert rs == rk, f"kgrep parity failure on {name}"
 if KGREP:
-    print("WORKLOAD PARITY: PASS (10/10 workloads 0 bytes different: stock == mallow == MALLOW_BGREP=0 == kgrep == rg)\n")
+    print("WORKLOAD PARITY: PASS (10/10 workloads 0 bytes different: stock == mallow == MALLOW_BGREP=0 == MALLOW_IOURING=0 == kgrep == rg)\n")
 else:
-    print("WORKLOAD PARITY: PASS (10/10 workloads 0 bytes different: stock == mallow == MALLOW_BGREP=0 == rg)\n")
+    print("WORKLOAD PARITY: PASS (10/10 workloads 0 bytes different: stock == mallow == MALLOW_BGREP=0 == MALLOW_IOURING=0 == rg)\n")
 
 def run_wait4(cmd):
     t0 = time.perf_counter()
@@ -313,14 +380,78 @@ for name, args in workloads:
         print(f"{name:<27} | {ws:6.2f} {wm:6.2f} {wr:6.2f} | {ws/wm:5.2f}x [{ls:4.2f}, {hs:4.2f}] | {wr/wm:5.2f}x [{lr:4.2f}, {hr:4.2f}] | {cs/cm:6.2f}x")
 PY
 
+echo ""
+echo "=== 8. Syscall Audit on tree_count_1t (10,000 files) ==="
+cat > "$WORKDIR/count_syscalls.c" <<'EOF'
+#define _GNU_SOURCE
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <sys/user.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdint.h>
+
+static uint64_t counts[512];
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (ptrace(PTRACE_TRACEME, 0, 0, 0) < 0) _exit(126);
+        raise(SIGSTOP);
+        execvp(argv[1], argv + 1);
+        _exit(127);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFSTOPPED(status)) return 126;
+    ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD);
+    int entering = 1;
+    uint64_t total = 0;
+    for (;;) {
+        ptrace(PTRACE_SYSCALL, pid, 0, 0);
+        if (waitpid(pid, &status, 0) < 0) break;
+        if (WIFEXITED(status) || WIFSIGNALED(status)) break;
+        if (WIFSTOPPED(status) && (WSTOPSIG(status) == (SIGTRAP | 0x80))) {
+            if (entering) {
+                struct user_regs_struct regs;
+                ptrace(PTRACE_GETREGS, pid, 0, &regs);
+                uint64_t nr = regs.orig_rax;
+                if (nr < 512) counts[nr]++;
+                total++;
+            }
+            entering = !entering;
+        }
+    }
+    fprintf(stderr, "total=%lu openat=%lu read=%lu close=%lu getdents64=%lu fstatfs=%lu io_uring_enter=%lu\n",
+            (unsigned long)total, (unsigned long)counts[SYS_openat], (unsigned long)counts[SYS_read],
+            (unsigned long)counts[SYS_close], (unsigned long)counts[SYS_getdents64],
+            (unsigned long)counts[SYS_fstatfs], (unsigned long)counts[426]);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+EOF
+if gcc -O2 "$WORKDIR/count_syscalls.c" -o "$WORKDIR/count_syscalls" 2>/dev/null; then
+    printf "  bgrep-stock      : "
+    BGREP_NO_CACHE=1 "$WORKDIR/count_syscalls" "$WORKDIR/bgrep-stock" --no-config -j1 -c NEEDLE_A "$WORKDIR/corpus/tree" >/dev/null || true
+    printf "  bgrep-mallow     : "
+    BGREP_NO_CACHE=1 "$WORKDIR/count_syscalls" "$WORKDIR/bgrep-mallow" --no-config -j1 -c NEEDLE_A "$WORKDIR/corpus/tree" >/dev/null || true
+    printf "  MALLOW_IOURING=0 : "
+    BGREP_NO_CACHE=1 MALLOW_IOURING=0 "$WORKDIR/count_syscalls" "$WORKDIR/bgrep-mallow" --no-config -j1 -c NEEDLE_A "$WORKDIR/corpus/tree" >/dev/null || true
+    if [ -n "$KGREP_BIN" ]; then
+        printf "  kgrep            : "
+        BGREP_NO_CACHE=1 "$WORKDIR/count_syscalls" "$KGREP_BIN" --no-config -j1 -c NEEDLE_A "$WORKDIR/corpus/tree" >/dev/null || true
+    fi
+fi
+
 if [ "$SKIP_GPU" = "1" ]; then
     echo ""
-    echo "=== 8. Part B skipped (SKIP_GPU=1) ==="
+    echo "=== 9. Part B skipped (SKIP_GPU=1) ==="
     exit 0
 fi
 
 echo ""
-echo "=== 8. Part B — Resident-VRAM GPU Escalation (200 interleaved queries) ==="
+echo "=== 9. Part B — Resident-VRAM GPU Escalation (200 interleaved queries) ==="
 python3 - "$WORKDIR/queries_200.txt" <<'PY'
 import sys
 absent = [f"QQQ_ABSENT_{98765+i}_MALLOW" for i in range(40)]

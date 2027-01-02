@@ -263,7 +263,11 @@ def lower (m : PtxModule) (pc : Nat) : PtxInsn → Act
     assign d do
       let sign := Term.num (2^31)
       return .bin .sub64 (.bin .xor32 (← arg m x) sign) sign
-  | .cvt .plain .u32 .u64 d x | .cvt .plain .u64 .u32 d x =>
+  -- Non-saturating integer narrowing keeps the low word regardless of
+  -- signedness. In particular i32 literals arrive as cvt.s32.u64.
+  | .cvt .plain .s32 .u64 d x | .cvt .plain .s32 .s64 d x
+  | .cvt .plain .u32 .u64 d x | .cvt .plain .u32 .s64 d x
+  | .cvt .plain .u64 .u32 d x =>
     assign d ((arg m x).map Term.low)
   | .cvt _ _ _ d _ => .forget [d]
   | .setp c t d x y => assign d do

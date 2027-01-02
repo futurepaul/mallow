@@ -91,6 +91,16 @@ run_cmd do
       | throwError "vector load execution failed"
     unless decoded == ins && space == sp && ty.bytes == 16 && ds.all (fun d => after d == data d) do
       throwError "incorrect vector load semantics"
+  -- A signed destination still holds just the low 32 bits, even when
+  -- the high bit is set and the discarded half is nonzero.
+  for src in [PtxType.u64,.s64] do
+    for dst in [PtxType.u32,.s32] do
+      let ins := PtxInsn.cvt .plain dst src (.r 1) (.reg (.tmp .t64))
+      let m := witness [ins,.ret]
+      let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩
+      let some (_,_,after) := advance u 0 (fun _ => 0xABCDEF0180000007) (fun _ => 42) (fetch m 0)
+        | throwError "integer narrowing did not execute"
+      unless after (.r 1) == 0x80000007 do throwError "wrong integer narrowing for {repr ins}"
   -- Exercise byte order, sign extension, the accumulator and low-word wrap.
   unless dp4a true 0x7F80FF01 0xFE0304FB 0 == 2^32 - 647 &&
          dp4a false 0x7F80FF01 0xFE0304FB 0xffffffff == 1144 do

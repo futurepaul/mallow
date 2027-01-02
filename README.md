@@ -38,7 +38,7 @@ Keep [`ByteKernels.Scalar`](examples/interop/blood/src/service.blood) around. It
 
 **The 60-second challenge.** Save this as `add_bytes.mlw` in a fresh directory. It adds `src` into `dst` in place. You can build and verify the x86-64 object on either host without executing AVX-512.
 
-```mlw
+```rust mlw
 target x86_64(+avx512f, +avx512bw, +bmi2);
 
 export proc add_bytes(dst: mut slice<u8>, src: slice<u8>) {

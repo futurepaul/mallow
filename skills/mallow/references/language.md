@@ -9,7 +9,7 @@ Every `mlw` block on this page is certified by [`check.sh`](../check.sh).
 
 ## File layout
 
-```mlw
+```rust mlw
 target x86_64(+avx2, +bmi2);
 
 const BLOCK: u64 = 16;
@@ -50,7 +50,7 @@ export proc low_square(x: u8) -> u8 {
 
 ## Statements
 
-```mlw
+```rust mlw
 target x86_64;
 
 enum Op: u8 { Add, Sub }
@@ -94,7 +94,7 @@ export proc fold(xs: slice<u32>, op: Op) -> u32 {
 
 The compiler proves each access from the guards on the path to it. A proved access costs nothing on x86-64 and ARM64. These all work:
 
-```mlw
+```rust mlw
 target x86_64;
 
 export proc guards(s: slice<u8>, table: slice<u32>, i: u64, j: u64) -> u32
@@ -129,7 +129,7 @@ Two habits fix most failures. Guard the same expression you index with. Subtract
 - Inside a file, the compiler proves `requires` at each call. At an `export`, the machine code checks it and traps.
 - `ensures` is proved at each `return`, then callers may use it.
 
-```mlw
+```rust mlw
 target x86_64;
 
 export proc find(s: slice<u8>, b: u8) -> u64 ensures ret <= s.len {
@@ -144,7 +144,7 @@ export proc find(s: slice<u8>, b: u8) -> u64 ensures ret <= s.len {
 
 ## Layouts and pools
 
-```mlw
+```rust mlw
 target x86_64, arm64, wasm32;
 
 layout Node {
@@ -174,7 +174,7 @@ export proc sum_list(nodes: pool<Node>, start: u32) -> u32 {
 
 ## Views
 
-```mlw
+```rust mlw
 target x86_64;
 
 proc fill(dst: mut slice<u8>, v: u8) {
@@ -197,7 +197,7 @@ export proc two_tone(buf: mut slice<u8>, mid: u64) requires mid <= buf.len {
 
 Write the instruction, then its operands, destination first. An operand can be a lease, a constant, or memory such as `[src.ptr + i]`, which the compiler must prove in bounds for the full vector width.
 
-```mlw
+```rust mlw
 target x86_64(+avx512f, +avx512bw, +bmi2);
 
 export proc zero(dst: mut slice<u8>) {
@@ -228,7 +228,7 @@ export proc zero(dst: mut slice<u8>) {
 
 `inline proc` replaces macros. It expands at the call, so its accesses are proved against the caller's guards.
 
-```mlw
+```rust mlw
 target x86_64(+avx2);
 
 inline proc add_block(mut acc: v256, src: slice<u8>, i: u64) {
@@ -258,7 +258,7 @@ List the targets once and build once for each. `match target { x86_64 => { … }
 
 ## GPU kernels
 
-```mlw
+```rust mlw
 target ptx;
 
 // One total per workgroup of 64.
@@ -294,7 +294,7 @@ gpu proc block_sums(out: mut buffer<u32>, src: buffer<u32>) workgroup(64) {
 
 A vec4 access needs an index that is a multiple of four. `<< 2` shows that:
 
-```mlw
+```rust mlw
 target ptx;
 
 gpu proc add4(y: mut buffer<f32>, x: buffer<f32>) workgroup(64)
@@ -319,7 +319,7 @@ requires x.len >= y.len
 
 A `law` names a compile-time assertion. Use it to check constants, layout sizes and field offsets.
 
-```mlw
+```rust mlw
 target x86_64;
 
 const LANES: u64 = 8;

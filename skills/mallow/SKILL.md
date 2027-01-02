@@ -34,7 +34,7 @@ Mallow is structured assembly. You pick the instructions and the control flow. L
 
 ## A complete kernel
 
-```mlw
+```rust mlw
 target x86_64(+avx2);
 
 // Adds src into dst, 32 bytes at a time.

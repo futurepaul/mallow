@@ -2,8 +2,8 @@
 # Checks everything this skill teaches against a real compiler: skills/mallow/check.sh [MALLOW]
 #
 #   examples/*.mlw            formatted, and every command in the header comment passes offline
-#   ```mlw blocks             certified by Lean (or built, for `target ptx`)
-#   <!-- rejected: E0341 -->  the ```text block below it must fail with that code
+#   ```mlw / ```rust mlw      certified by Lean (or built, for `target ptx`)
+#   <!-- rejected: E0341 -->  the code block below it must fail with that code
 set -euo pipefail
 cd "$(dirname "$0")"
 mallow=$(realpath "$(command -v "${1:-mallow}" || echo "${1:-../../target/mallow}")")
@@ -31,7 +31,7 @@ awk -v dir="$tmp" '
     FNR == 1 { base = FILENAME; gsub(/[\/.]/, "_", base); open = 0; code = "" }
     /^<!-- rejected: / { code = $3; next }
     /^```/ && !open { open = 1; kind = $1; file = "/dev/null"
-        if (kind == "```mlw") file = sprintf("%s/%s_%03d.good.mlw", dir, base, FNR)
+        if (kind == "```mlw" || (kind == "```rust" && $2 == "mlw")) file = sprintf("%s/%s_%03d.good.mlw", dir, base, FNR)
         if (code != "") file = sprintf("%s/%s_%03d.%s.bad.mlw", dir, base, FNR, code)
         code = ""; next }
     /^```/ { open = 0; close(file); next }

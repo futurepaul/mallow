@@ -11,7 +11,7 @@ Each rejected snippet below is compiled by [`check.sh`](../check.sh) and must fa
 `cannot prove slice index is within bounds 0 <= idx < len`
 
 <!-- rejected: E0341 -->
-```text
+```rust
 target x86_64;
 export proc get(s: slice<u8>, i: u64) -> u8 {
   return s[i];
@@ -20,7 +20,7 @@ export proc get(s: slice<u8>, i: u64) -> u8 {
 
 Guard it. Pick what should happen when the index is bad:
 
-```mlw
+```rust mlw
 target x86_64;
 
 export proc get_or_zero(s: slice<u8>, i: u64) -> u8 {
@@ -43,7 +43,7 @@ export proc first(s: slice<u8>) -> u8 requires s.len > 0 {
 **Vector loops.** `i + 32` can wrap, so this guard proves nothing:
 
 <!-- rejected: E0341 -->
-```text
+```rust
 target x86_64(+avx2);
 export proc zero(dst: mut slice<u8>) {
   lease z: v256;
@@ -59,7 +59,7 @@ export proc zero(dst: mut slice<u8>) {
 
 Subtract from the length, after checking that it is large enough:
 
-```mlw
+```rust mlw
 target x86_64(+avx2);
 
 export proc zero_blocks(dst: mut slice<u8>) {
@@ -86,7 +86,7 @@ export proc zero_blocks(dst: mut slice<u8>) {
 `call to 'g' does not satisfy callee requires contract`
 
 <!-- rejected: E0341 -->
-```text
+```rust
 target x86_64;
 proc head(s: slice<u8>) -> u8 requires s.len > 0 {
   return s[0];
@@ -107,14 +107,14 @@ Guard the call with `if s.len > 0`, or give `f` the same `requires`.
 `requires b != 0` is not enough. The prover wants an ordering:
 
 <!-- rejected: E0341 -->
-```text
+```rust
 target x86_64;
 export proc ratio(a: u32, b: u32) -> u32 requires b != 0 {
   return a / b;
 }
 ```
 
-```mlw
+```rust mlw
 target x86_64;
 
 export proc ratio(a: u32, b: u32) -> u32 requires b > 0 {
@@ -136,7 +136,7 @@ Signed division also has to rule out the lowest value divided by -1. `requires b
 `live wide vector state spans call to 'g' without vzeroupper`
 
 <!-- rejected: E0324 -->
-```text
+```rust
 target x86_64(+avx2);
 proc g(x: u32) -> u32 {
   return x;
@@ -158,14 +158,14 @@ Put `vzeroupper;` before the call. Also put one before each `return` of a proc t
 The rule is the same, and an unguarded lane ID is the usual cause:
 
 <!-- rejected: E0341 -->
-```text
+```rust
 target ptx;
 gpu proc ones(out: mut buffer<u32>) workgroup(64) {
   out[global_id.x] = 1;
 }
 ```
 
-```mlw
+```rust mlw
 target ptx;
 
 gpu proc ones(out: mut buffer<u32>) workgroup(64) {
@@ -182,7 +182,7 @@ gpu proc ones(out: mut buffer<u32>) workgroup(64) {
 ## E0365: barrier under a divergent branch
 
 <!-- rejected: E0365 -->
-```text
+```rust
 target ptx;
 gpu proc stuck(out: mut buffer<u32>) workgroup(64) {
   if local_id.x == 0 {
@@ -198,7 +198,7 @@ Lanes that skip the barrier would leave the others waiting for ever. Move `barri
 `distinct invocations may store to the same bytes of buffer 'out' (write race)`
 
 <!-- rejected: E0701 -->
-```text
+```rust
 target ptx;
 gpu proc last_wins(out: mut buffer<u32>) workgroup(64) {
   if out.len > 0 {
@@ -214,7 +214,7 @@ Index by `global_id.x`, let one lane write (`if global_id.x == 0`), or use an at
 `--deny-unsafe: 'edge.mlw' contains an unsafe procedure …`
 
 <!-- rejected: E0701 -->
-```text
+```rust
 target x86_64;
 export unsafe proc cycles() -> u64 {
   rdtsc;

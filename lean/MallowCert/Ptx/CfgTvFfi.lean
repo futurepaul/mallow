@@ -391,7 +391,7 @@ private def finish (ts : Types) (tail : Exit) : Option (List U × Exit) := do
 private def readBody (m : PtxModule) : WireDecode Witness := do
   let mut ts := #[]
   let mut homes : Array (Option H) := #[]
-  for i in [:(← count)] do
+  for i in [:(← count 262144)] do
     let ty ← name
     let fat := ty == "buffer"
     let some t := PtxType.parse (if fat then "u64" else ty) | failure

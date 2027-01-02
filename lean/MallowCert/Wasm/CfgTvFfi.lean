@@ -607,7 +607,7 @@ private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract
     statics := statics.insert gid addr
   let rt ← readType
   guard (f.sig.result == if rt == wasmTyVoid then none else some (valType rt))
-  let n ← count
+  let n ← count 524288
   guard (n % 2 == 0)
   let mut ts := #[]
   let mut homes : Array (Option H) := #[]

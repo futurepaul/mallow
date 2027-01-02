@@ -639,7 +639,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
   let lo := q.start
   let hi := q.stop
   let depth := frameDepth code lo hi
-  let n ← count
+  let n ← count 524288
   guard (n % 2 == 0 && lo < hi)
   let mut ts := #[]
   let mut homes := #[]

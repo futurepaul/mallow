@@ -724,7 +724,7 @@ private def readProc (nm : String) (lo hi : Nat) (code : Array MachInsn) : WireD
     let linked ← name
     guard (linked.endsWith ("." ++ original) && !ren.contains original)
     ren := ren.insert original linked
-  let n ← count
+  let n ← count 524288
   guard (n % 2 == 0 && lo < hi)
   let mut ts := #[]
   let mut homes := #[]

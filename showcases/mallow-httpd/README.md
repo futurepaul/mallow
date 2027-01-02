@@ -34,11 +34,12 @@ Compiled directly to Lean-verified ELF64 object files by the single-binary Mallo
 
 | Module | Target | Procs | Unsafe | Assumptions | Bounds Elided | Max Stack | Verification | Output Size | `.text` + `.rodata` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
-| `kv_store.mlw` | `x86_64` | 8 | 0 | 0 | 43/43 (100%) | 16 B | **LEAN CERTIFIED** | 4,648 B (`kv_store.o`) | 3,341 B |
-| `server_core.mlw` | `x86_64` | 25 | 0 | 0 | 102/102 (100%) | 16 B | **LEAN CERTIFIED** | 16,580 B (`server_core.o`) | 11,766 B |
-| **Server Core Total** | `x86_64` | **33** | **0** | **0** | **145/145 (100%)** | **16 B** | **LEAN CERTIFIED** | **21,228 B** | **15,107 B (14.75 KiB)** |
-| `raytracer.mlw` | `wasm32` | 24 | 0 | 0 | 171/171 (100%) | 128 B | Checked (0 assumptions) | 32,842 B (`raytracer.wasm`) | — |
+| `kv_store.mlw` | `x86_64` | 8 | 0 | 0 | 43/43 (100%) | 16 B | **LEAN CERTIFIED** | 4,152 B (`kv_store.o`) | 3,136 B |
+| `server_core.mlw` | `x86_64` | 25 | 0 | 0 | 102/102 (100%) | 16 B | **LEAN CERTIFIED** | 15,756 B (`server_core.o`) | 11,686 B |
+| **Server Core Total** | `x86_64` | **33** | **0** | **0** | **145/145 (100%)** | **16 B** | **LEAN CERTIFIED** | **19,908 B** | **14,822 B (14.47 KiB)** |
+| `raytracer.mlw` | `wasm32` | 24 | 0 | 0 | 171/171 (100%) | 128 B | Lean-certified (Wasm32, `tv: 22/24 procs`) | 39,399 B (`raytracer.wasm`) | — |
 
+- Lean certified memory safety for all 24 Wasm procedures. CFG-TV skipped two with local storage or views. Both x86-64 modules had full coverage (33/33).
 - Stripped `mallow-httpd` ELF binary (`server_runner.c` + `kv_store.o` + `server_core.o`): **35,256 bytes (34.43 KiB)**, zero runtime `malloc`.
 
 ## Build & Run

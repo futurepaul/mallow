@@ -10,7 +10,7 @@ Mallow is structured assembly. You pick the instructions and the control flow. L
 - **Use it for** one hot loop with slices in and a number or a slice out. Keep the app in Blood, C or Rust.
 - **Inner loop:** edit, run `mallow check --deny-unsafe --certify-inproc f.mlw`, then test against a plain reference.
 - **Finish gate:** `mallow fmt --check`, `mallow lint`, `mallow build --deny-unsafe` for every target you ship, and your differential tests.
-- **Memory safety is not correctness.** Lean proves accesses stay in bounds. It does not prove SIMD, float or GPU results are right. Always test at lengths 0, 1, W-1, W and W+1, where W is the vector width.
+- **Check the algorithm separately.** Lean proves memory safety. For compared procedures, CFG-TV also checks supported native integer SIMD and scalar IEEE-754 operations against IR. Test packed floating-point SIMD and approximate GPU math against a reference. Use `export-lean` for an independent specification proof where supported. Always test at lengths 0, 1, W-1, W and W+1, where W is the vector width.
 - **Working on the compiler or proofs?** Read [`AGENTS.md`](../../AGENTS.md) first.
 
 ## Write this
@@ -91,7 +91,7 @@ mallow bindgen --c f.mlw -o f.h --c-abi-asm f_abi.s       # also --rust and --bl
 mallow pack --name NAME --out-dir DIR --scalar-ns NS --vendor --tier SPEC [...]
 ```
 
-`mallow --help` lists every flag except `--emit spv|metal|wgsl` and `verify --launch`, which work but are missing from it. For `pack`, copy a real call from any [`pkg/*/build_pack.sh`](../../pkg/README.md).
+See `mallow --help` for output formats and launch options. For `pack`, copy a real call from any [`pkg/*/build_pack.sh`](../../pkg/README.md).
 
 ## Modifiers
 
@@ -100,7 +100,7 @@ mallow pack --name NAME --out-dir DIR --scalar-ns NS --vendor --tier SPEC [...]
 | `export proc` | Has a C symbol. Its `requires` clauses trap when broken. |
 | `proc` | Private. The compiler proves `requires` at every call. |
 | `inline proc` | A typed macro: expands at the call, has no symbol, may take `const n: u32`, `mut acc: v256`, `[T; N]` / `mut [T; N]` arrays, and a trailing `body: block(...)` parameter. |
-| `export bounded(fuel) proc` | Lean proves it halts. Costs one unit of the `fuel: u64` parameter per loop iteration and returns 0 when that runs out. Works on x86-64 (incl. non-recursive calls), ARM64 (leaf) and Wasm32 (leaf). |
+| `export bounded(fuel) proc` | Lean proves it halts. Costs one unit of the `fuel: u64` parameter per loop iteration and returns 0 when that runs out. Covers non-recursive internal calls on x86-64, ARM64 and Wasm32. |
 | `secret x: u64` | In an export, Lean checks that branches, memory addresses and integer division operands stay public. On Wasm32 use unmetered leaves without stack frames. Use `select` for secret conditions. |
 | `gpu proc … workgroup(64)` | A GPU kernel. |
 | `unsafe proc` | Raw instructions, not certified. Needs `--allow-unsafe`. |

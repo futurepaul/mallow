@@ -1,8 +1,16 @@
-# Checking optimized x86-64 code against Lean
+# Checking optimized code against Lean on four targets
 
-[demo.mlw](demo.mlw) contains three implementations. [BumperCars.lean](BumperCars.lean)
-states the desired results independently of the algorithms. [Impl.lean](Impl.lean)
-is the compiler's generated bridge between the two.
+`mallow export-lean` connects eligible x86-64 ELF, ARM64 ELF or Mach-O,
+Wasm32 and PTX artifacts to executable Lean traces. In this demo,
+[demo.mlw](demo.mlw) implements three algorithms and
+[BumperCars.lean](BumperCars.lean) states their specifications independently.
+[Impl.lean](Impl.lean) embeds all three x86-64 implementations.
+
+[CrossTarget.lean](CrossTarget.lean) proves the same blend result for x86-64
+and the exports in [Arm64Impl.lean](Arm64Impl.lean),
+[Arm64MachOImpl.lean](Arm64MachOImpl.lean) and [WasmImpl.lean](WasmImpl.lean).
+For PTX, the [particle simulation](../deterministic_sim/README.md) proves a
+scalar floating-point update across all four targets.
 
 | Procedure | Pure specification | Implementation |
 | --- | --- | --- |
@@ -17,12 +25,12 @@ the premultiplied domain. These proofs use no sampling.
 
 ## Reproduce the check
 
-From the repository root, check the committed artifact with Lean alone.
+From the repository root, check the committed artifacts with Lean alone.
 
 ```sh
 export LEAN_NUM_THREADS=2 BLOOD_JOBS=2
 (cd lean && bash build_static_lib.sh --check-ratchet)
-(cd lean && lake build MallowCert.Spec X86CfgTvAudit LeanSpecDemo)
+(cd lean && lake build MallowCert.Spec X86CfgTvAudit LeanSpecDemo DeterministicSimDemo)
 ```
 
 To compare a fresh export with [Impl.lean](Impl.lean), build the compiler
@@ -35,17 +43,24 @@ and checks that changes to the policy, witness, certificate, or ELF fail.
 (cd compiler && BLOOD_NO_VERDICT_CACHE=1 blood test -k 'CLI export-lean')
 ```
 
-After changing [demo.mlw](demo.mlw), regenerate the module and recheck the
-proofs with the same Lean toolchain.
+Regenerate the CPU and Wasm exports from [demo.mlw](demo.mlw). The PTX
+command uses the simulation’s [GPU kernel](../deterministic_sim/kernel.mlw)
+and produces [PtxStep.lean](../deterministic_sim/PtxStep.lean).
 
 ```sh
-target/mallow export-lean examples/lean_spec_demo/demo.mlw -o examples/lean_spec_demo/Impl.lean
-(cd lean && lake build LeanSpecDemo)
+d=examples/lean_spec_demo
+target/mallow export-lean --target x86_64 --emit elf "$d/demo.mlw" -o "$d/Impl.lean"
+target/mallow export-lean --target arm64 --emit elf "$d/demo.mlw" --only blend -o "$d/Arm64Impl.lean"
+target/mallow export-lean --target arm64 --emit macho "$d/demo.mlw" --only blend -o "$d/Arm64MachOImpl.lean"
+target/mallow export-lean --target wasm32 --emit wasm "$d/demo.mlw" --only blend -o "$d/WasmImpl.lean"
+d=examples/deterministic_sim
+target/mallow export-lean --target ptx --emit ptx "$d/kernel.mlw" -o "$d/PtxStep.lean"
+(cd lean && lake build LeanSpecDemo DeterministicSimDemo)
 ```
 
 ## What the theorem says
 
-The generated module embeds the source policy, MWC1 machine certificate,
+The x86-64 module embeds the source policy, MWC1 machine certificate,
 X6T1 CFG witness and exact ELF64 object. It quotes each decoded graph as a
 Lean value so proofs can reduce it without decoding a binary in the kernel.
 `Proc.accepted` checks the quotation against the wire, checks the public
@@ -82,11 +97,15 @@ the command fails. `--only name` can promote a private or inline procedure
 in a separate build. The generated file records that change.
 
 For each checked export, `Impl.<name>_spec fuel args replies` produces an
-ordered trace. Supply the SysV word arguments in order. Use one reply per
-effect, indexed by block visit and then by position within the block, both
-starting at zero. The same address may produce different results on different
-visits. Calls expose the callee and argument words and take a reply. Floating
-point operations can expose opaque events.
+ordered trace. Supply arguments in target ABI order (SysV on x86-64). For
+PTX, supply parameter loads as replies. Index replies by block visit and
+then by effect within the block, both starting at zero. The same address
+may produce different results on different visits. Calls expose the
+callee and argument words and take a reply.
+
+CFG-TV checks supported scalar IEEE-754 operations on all four targets. Packed
+floating-point SIMD and approximate GPU math still need independent
+numeric tests.
 
 Fuel counts block visits, including repeated visits to a loop header.
 Exhaustion yields a trace prefix ending in `.stop`. A complete result must

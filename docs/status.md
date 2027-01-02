@@ -1,19 +1,19 @@
 # Mallow Build Status & Roadmap
 
-This snapshot covers `main` at `a7367cf`. [Build from source](../README.md#build-from-source) for the changes since v0.1.0.
+This page tracks `main`. [Build from source](../README.md#build-from-source) for the changes since v0.1.0.
 
 ## What shipped on main
 
-**[17 Lean audits](verification.md#counting-theorems) cover 27,553 environment theorems. Four demos add 527, for 28,080 total.** The audits include Lean-generated helpers. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`, 0 `bv_decide`**, [heartbeat ratchet](../lean/ratchet.txt) **29/29**.
+**[17 Lean audits](verification.md#counting-theorems) cover 27,571 environment theorems. Four demos add 527, for 28,098 total.** The audits include Lean-generated helpers. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`, 0 `bv_decide`**, [heartbeat ratchet](../lean/ratchet.txt) **29/29**.
 
-The uncached compiler suite passed **843/843**. [Smoke tests](../tests/smoke.sh) passed for 42 package kernels, seven guard suites and 40 workspace tests. Both [Mallow](../skills/mallow/check.sh) and [Benchmax](../skills/benchmax/check.sh) skill checks passed.
+The uncached compiler suite passed **848/848** on Linux with Blood 0.0.30, up from **846/846** in the previous run. [Smoke tests](../tests/smoke.sh) passed for 42 package kernels, seven guard suites and 40 workspace tests. Both [Mallow](../skills/mallow/check.sh) and [Benchmax](../skills/benchmax/check.sh) skill checks passed.
 
 ### What the checker covers
 
 | Target | Proofs on certified artifacts |
 | --- | --- |
 | x86-64 ELF, ARM64 ELF and Mach-O, Wasm32 | Canonical instruction encodings, memory safety, concurrent writers with `volatile`, [`--hermetic` and non-recursive `bounded(fuel)`](verification.md#bounded-and-hermetic-guests). A violated export [`requires`](verification.md#requires-at-the-boundary) traps before stores, calls or a normal return. |
-| Eligible `secret` exports on all three | Architectural noninterference for branches, addresses and division operands. For [Wasm32](../lean/MallowCert/Wasm/Ct.lean), use straight-line, frame-free, unmetered leaves with public control flow. JIT timing and speculation are outside the model. |
+| Eligible `secret` exports on all three | Architectural noninterference for branches, addresses and division operands. For [Wasm32](../lean/MallowCert/Wasm/Ct.lean), use frame-free, unmetered leaves with public control flow. JIT timing and speculation are outside the model. |
 | PTX, SPIR-V, Metal and WGSL | Bounds, termination, matching barriers and [race freedom within the reported launch scope](verification.md#write-and-read-write-races). GPU hosts enforce `requires`. |
 | PTX | [`Core/RaceFree`](../lean/MallowCert/Core/RaceFree.lean) handles XOR swizzles (`sw` and `sw ^ 1`), quotient/remainder grids (`group_id.x / m` and `group_id.x % m`) with stride and overflow bounds, and [one-barrier double buffering](../benchmarks/ptx_pingpong/README.md). |
 | SPIR-V, Metal and WGSL | Up to 32 [typed scalar parameters](../lean/MallowCert/Core/GpuScalar.lean) (`u32` or `f32`) in one immutable block. Live Vulkan and Metal checks ran on an RTX 5070 Ti and Apple M4 Pro respectively. Naga validated WGSL. |

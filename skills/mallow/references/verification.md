@@ -19,9 +19,9 @@ The certificate and the back end are not trusted. A codegen bug causes a rejecte
 
 | | |
 | --- | --- |
-| **Proved by Lean** about the artifact | Accesses in bounds, no writes to read-only memory, no division fault, stack and saved registers intact, x86-64 encoding determinism (`encode_eq_imp_step_eq`). On all four GPU formats also termination, matching barriers, and static global WW/RW + shared-epoch race freedom. |
-| **Proved when it applies** | IR-to-machine CFG correspondence across x86-64, ARM64 and Wasm32 (incl. scalar control/bounds/addresses inside SIMD procs on x86-64 & ARM64), compiled traces with `export-lean`, x86-64 return values & struct stores with `MWT2`, termination with `bounded(fuel)`, `volatile` concurrent safety, `secret` constant-time noninterference |
-| **Tested only** | SIMD lane arithmetic, float arithmetic and GPU numeric results, which means every kernel you write for speed |
+| **Proved by Lean** about the artifact | Bounds, memory permissions and division safety. On x86-64, ARM64 and Wasm32, encoding determinism, stack and ABI rules. On all four GPU formats, termination, matching barriers and [race checks within the reported launch scope](#gpu-launches). |
+| **Proved when it applies** | [CFG-TV and trace refinement](#return-values) on x86-64, ARM64, Wasm32 and PTX. On CPU and Wasm, termination with `bounded(fuel)`, `volatile` concurrent safety and architectural `secret` noninterference. |
+| **Test independently** | Packed floating-point SIMD, approximate GPU math, and agreement with the intended algorithm unless covered by a separate specification proof. |
 | **Assumed** | Callers pass valid, separate memory and true lengths. The CPU has the declared features. The front end understood your source. Lean's machine models match the hardware. |
 
 `mallow check --assumptions f.mlw` lists what your file adds: `unsafe` procs, unresolved `extern proc`s, GPU buffers that need 16-byte alignment, and (with `--certify-inproc`) any `uncompared-tv:` procs skipped by CFG-TV. **"none" does not cover a GPU launch.** It still has to [meet the contract](targets.md#what-the-host-must-do).
@@ -45,13 +45,15 @@ PATH="" MALLOW_CERT_BIN=/bin/false /path/to/mallow build --deny-unsafe f.mlw -o 
 
 ## Return values
 
-All three CPU/Wasm targets (`x86-64`, `ARM64`, and `Wasm32`) run lockstep CFG-level IR-to-machine translation validation (`Core/CfgTv.lean`, `cfgTv_simulation`):
+[`Core/CfgTv.lean`](../../../lean/MallowCert/Core/CfgTv.lean) checks compared procedures against the submitted IR by default.
 
-- It compares scalar control flow, bounds, memory addresses, calls, spills, globals, and return values across loops, calls, and slices — including scalar control flow, bounds, and addresses inside x86-64 and ARM64 SIMD procedures (vector payloads remain opaque).
-- **No silent skipping:** every certified build prints `tv: compared N/M procs` with skip reasons. Use `--tv-report` to inspect every proc, or `--require-tv <proc>` / `--require-tv-all` to fail closed if a proc was not compared.
-- On x86-64, `--emit elf` also runs `Tv.lean` (`MWT2`) for pure and struct-mutating integer, `bool`, `rodata` LUT, `mulhi`, and constant-loop procs, proving return values, struct stores, and exact `requires` trapping, and connects to external Lean 4 specs via `mallow export-lean` and `mallow diff-lean`.
-- `export-lean` embeds the artifact and compares the quoted graph with the decoded witness on all three targets. Use `--target arm64`, `--emit macho` or `--emit wasm` to select another output. The generated `#guard` checks acceptance. The machine theorem takes that judgment as a premise.
-- For SIMD and floating-point arithmetic, test the kernel against an independent scalar reference.
+- **x86-64, ARM64 and Wasm32** compare scalar control flow, bounds, addresses, calls, spills and return values across loops. An independent proof covers entry traps on violated export `requires` clauses.
+- **PTX** (`PXT1`) compares each lane’s control flow, scalar values, addresses, store payloads and barriers. Some operations, including shuffles and tensor products, depend on supplied replies.
+- **Numeric operations** include supported integer SIMD on x86-64 and ARM64 and scalar IEEE-754 on all four targets. Compare packed floating-point SIMD and approximate GPU operations such as `rcp` and `rsqrt` with a reference.
+
+Read `tv: compared N/M procs` and use `--tv-report` to see skip reasons. Use `--require-tv <proc>` or `--require-tv-all` to reject skips. The [simulation theorem](../../../lean/MallowCert/Core/CfgTv.lean) is `cfgTv_simulation`.
+
+To prove the algorithm, use `mallow export-lean` for x86-64 ELF, ARM64 ELF or Mach-O, Wasm32 or PTX. The generated `#guard` checks acceptance of the embedded artifact and witness. The machine theorem assumes acceptance. [Prove the trace meets your specification](../../../examples/lean_spec_demo/README.md#what-the-theorem-says) separately.
 
 ## Hermetic guests
 
@@ -59,11 +61,11 @@ All three CPU/Wasm targets (`x86-64`, `ARM64`, and `Wasm32`) run lockstep CFG-le
 
 For Wasm32 `secret`, handle addresses and lengths stay public. All loaded data is private, even through aliases. Lean compares architectural trace prefixes for unmetered, frame-free leaves. Public branches and loops are allowed. Calls and unsupported instructions fail certification. The guarantee does not cover JIT optimizations or elapsed time.
 
-It does not limit time. Add `bounded(fuel)` for that. To run such a guest in a sandboxed process, see [`pkg/jit`](../../../pkg/jit/README.md), and read its warning: **a tab that holds any writable file descriptor can get around that sandbox.**
+`--hermetic` alone leaves execution time unbounded. For process isolation, [`pkg/jit`](../../../pkg/jit/README.md#the-filters) defaults to pre-mapped slots. Its `build_zero_exec_filter` denies new executable mappings, so a writable data descriptor cannot become executable code. Keep descriptors that can modify already executable memory out of the tab. The weaker `build_filter` requires closing **all** writable descriptors.
 
 ## Bounded execution
 
-For `export bounded(fuel) proc`, Lean proves that the export returns within its fuel step bound, with no fault or trap, from any entry that respects the ABI (`bounded_export_terminates` and cross-call `bounded_module_export_terminates` on x86-64; leaf `arm64_bounded_export_terminates` on ARM64; leaf `wasm_bounded_export_terminates` on Wasm32). Without `bounded`, an endless loop certifies on every CPU target.
+For `export bounded(fuel) proc`, Lean proves termination within the fuel step bound across non-recursive internal calls on x86-64 (`bounded_module_export_terminates`), ARM64 (`arm64_bounded_export_terminates`) and Wasm32 (`wasm_bounded_export_terminates`, `wasm_bounded_calls_acyclic`). The guarantee assumes a valid ABI entry. Without `bounded`, an endless loop can certify on any of these targets.
 
 ## Checking files on disk
 
@@ -79,7 +81,7 @@ mallow verify f.o --against f.mlw --cert f.cert           # uses the saved one, 
 
 ## GPU launches
 
-- **All four GPU formats (`PTX`, `SPIR-V`, `Metal`, `WGSL`)** share [`Core/RaceFree.lean`](../../../lean/MallowCert/Core/RaceFree.lean) and prove global write-write, global read-write, and shared-memory barrier-epoch race freedom for static disjointness (including bit-partitioned and 2D tiled indices, and coherent immutable command reads on PTX).
+- **All four GPU formats (`PTX`, `SPIR-V`, `Metal`, `WGSL`)** share [`Core/RaceFree.lean`](../../../lean/MallowCert/Core/RaceFree.lean) for global write/write and read/write separation and shared memory between barriers. Respect the [reported launch scope](../../../docs/verification.md#write-and-read-write-races), coherent-read requirements and excluded atomics.
 - `verify --launch grid.ptl1` settles one exact PTX launch of any grid size ([format](targets.md#check-one-exact-launch)).
 - Not covered: unpartitioned indices loaded from memory (`out[ix[i]]`), and separate dispatches.
 

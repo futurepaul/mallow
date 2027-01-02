@@ -13,12 +13,12 @@ Never ship something that *looks* like a safety mechanism without being one.
 
 ## 2. Design and verify from the bottom up
 
-The compiler is **not** trusted for memory safety. The final executable artifact is what gets proved.
+Lean checks the final artifact against a policy extracted from the source. The [trust ledger](verification.md#trusted-computing-base) records the assumptions behind that check.
 
 - **Verify the lowest artifact hardware or drivers execute:** ELF64 / Mach-O machine code, Wasm32 bytecode, PTX, or binary SPIR-V — not a high-level IR that codegen could later miscompile.
 - **Ship machine bytes, not compiler assembly text.** `mallow pack --vendor` emits the exact bytes Lean accepted; `mallow verify` checks on-disk artifacts directly against source policy.
-- **Lowering and register allocation sit outside the TCB — for both safety and semantics.** A bug in codegen, instruction selection, or register allocation must result in a rejected build, never an unsafe or silently wrong binary.
-- **No register-allocation or codegen optimization pass without Lean translation validation on that target.** Memory-safety certification alone cannot catch scalar value clobbers; every backend that optimizes register homes or instruction shapes must sit behind Lean CFG/value translation validation (`Core/CfgTv`, `Core/Tv`).
+- **Keep code generation and register allocation outside the safety trust boundary.** Lean checks the artifact independently. Agreement with the source still depends on parsing, lowering and IR serialization.
+- **No register-allocation or codegen optimization pass without Lean translation validation on that target.** A clobbered scalar can pass memory-safety checks. Use `Core/CfgTv.lean` to compare the optimized code against IR and reject skips for affected procedures.
 
 ## 3. One source of truth — cascade from Lean downward
 
@@ -51,8 +51,8 @@ Mallow is structured assembly with a machine-code proof checker, not a C compile
 
 State clearly what Lean proves, what is only tested, and what is still trusted.
 
-- Every trust assumption (`unsafe`, `extern proc`, GPU launch contracts, assemblers, machine models) is printed by `mallow check --assumptions` and tracked in [docs/verification.md](verification.md).
-- Never conflate **memory safety** with **functional correctness** (`Tv.lean`), or **existential / bounded checks** with **unconditional proofs**.
+- Report file-specific assumptions with `mallow check --certify-inproc --assumptions`. Record the full GPU launch contracts, trusted tools and machine models in [docs/verification.md](verification.md).
+- Distinguish **memory safety**, **agreement with IR** (`Core/CfgTv.lean`) and **functional correctness** against an independent specification. State the scope of existential and bounded checks.
 
 ## 7. Zero C in the middle
 
@@ -72,7 +72,7 @@ Keep the stack cleanly split across two languages with zero ad-hoc C glue:
 When connecting a Lean 4 specification to Mallow assembly ("bumper cars"), the Lean spec defines **what** must be computed (pure extensional input → output math, protocol invariants, constant-time boundaries), never **how** the CPU or GPU computes it.
 
 - **Specs stay algorithm-agnostic:** write `(a + b) % 2^256`, exact `round(dst * (255 - sa) / 255)`, or a pure boolean predicate in Lean — never force a scalar loop or specific register layout.
-- **Implementations stay fearless:** tune with LUTs, SWAR bit-hacks, branchless `cmov`, division-free shift tricks, Montgomery limbs, or AVX-512/NEON/Tensor Cores, and let `Tv.lean` + `bv_decide`/`omega` prove your machine code equals the math spec bit-for-bit.
+- **Implementations stay fearless:** tune with LUTs, SWAR bit-hacks, branchless `cmov`, division-free shift tricks, Montgomery limbs, or AVX-512/NEON/Tensor Cores, then use `Core/CfgTv.lean` to check eligible code against IR. For a bit-for-bit result, connect the trace to a mathematical specification with `MallowCert.Spec` and prove the equality in Lean.
 
 ## 10. Every cross-target gap in the trust table is a missing `Core/` cascade
 

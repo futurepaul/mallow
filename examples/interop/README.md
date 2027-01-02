@@ -11,10 +11,11 @@ Offline verification gate (zero network, zero external Lean subprocess):
 
 ```sh
 mallow fmt --check kernel/add_bytes.mlw
-PATH="" MALLOW_CERT_BIN=/bin/false mallow check --deny-unsafe --certify-inproc --assumptions kernel/add_bytes.mlw
-# ok: kernel/add_bytes.mlw (target=x86_64, procs=2, bounds elided=16/16, max stack=0B)
+PATH="" MALLOW_CERT_BIN=/bin/false "$(command -v mallow)" check --deny-unsafe --certify-inproc --assumptions kernel/add_bytes.mlw
+# LEAN CERTIFIED OK (2 safe proc(s), 0 unsafe skipped): kernel/add_bytes.mlw
+# tv: compared 2/2 procs
+# ok: workspace (1 module(s), procs=2, bounds elided=16/16, max stack=0B)
 # assumptions: none (0 trust boundaries)
-# LEAN CERTIFIED (2 safe proc(s), 0 unsafe skipped)
 ```
 
 ## Side-by-Side Comparison

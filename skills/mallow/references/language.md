@@ -289,7 +289,8 @@ gpu proc block_sums(out: mut buffer<u32>, src: buffer<u32>) workgroup(64) {
 - IDs: `global_id`, `local_id`, `group_id`, `workgroup_size`, each with `.x`, `.y` and `.z`.
 - Every lane must reach the same `barrier()`. Never put one under a lane-dependent `if` (`E0365`).
 - Atomics on `buffer<u32>`: `atomic_add`, `atomic_min`, `atomic_max`, `atomic_or`, `atomic_cas`.
-- **PTX only:** scalar parameters, helper calls, early `return`, `ld_v4_f32`, `st_v4_f32`, math such as `exp2_f32` and `fma_f32`, and INT8 Tensor Cores (`mma_m16n8k32_s8`).
+- **Scalar parameters** follow the buffers. PTX accepts individual arguments. SPIR-V, Metal and WGSL accept up to 32 `u32` or `f32` fields in one [immutable block](targets.md#what-the-host-must-do).
+- **PTX only:** non-inline helper calls, early `return`, `ld_v4_f32`, `st_v4_f32`, math such as `exp2_f32` and `fma_f32`, and INT8 Tensor Cores (`mma_m16n8k32_s8`).
 - For SPIR-V, Metal and WGSL, stay inside the [portable subset](targets.md#portable-gpu-subset).
 
 A vec4 access needs an index that is a multiple of four. `<< 2` shows that:
@@ -313,7 +314,7 @@ requires x.len >= y.len
 
 - `fuel` is a `u64` parameter passed in a register. Each loop iteration costs one unit, and the proc returns 0 when it has none left.
 - Return something that is never 0 when it finishes, so the caller can tell the two apart. See [`hermetic_fuel.mlw`](../examples/hermetic_fuel.mlw).
-- Works on x86-64 (including non-recursive calls to other `bounded` helpers), ARM64 (leaf procs) and Wasm32 (leaf procs). No unsafe code, no I/O, no `requires` or `ensures`, and cannot write to `fuel`.
+- The termination proof covers non-recursive calls to other `bounded` helpers on x86-64, ARM64 and Wasm32. No unsafe code, no I/O, no `requires` or `ensures`, and cannot write to `fuel`.
 
 ## Laws
 

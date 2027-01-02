@@ -53,9 +53,11 @@ done
 ```text
 LEAN CERTIFIED (ptx): benchmarks/ptx_pingpong/tile_2barrier.mlw
 ptx-race: non-wrapping grids (grid <= 67108864)
+tv: compared 1/1 procs
 ok: workspace (1 module(s), procs=1, bounds elided=4/4, max stack=0B)
 LEAN CERTIFIED (ptx): benchmarks/ptx_pingpong/tile_1barrier_pingpong.mlw
 ptx-race: non-wrapping grids (grid <= 67108864)
+tv: compared 1/1 procs
 ok: workspace (1 module(s), procs=1, bounds elided=6/6, max stack=0B)
 ```
 

@@ -267,13 +267,13 @@ The last four rows cover compared procedures and supported operations. A proof a
 
 ### Proof audits
 
-**17 audits** cover **27,553** environment theorems. **Four worked demos** add **527**, for **28,080** including Lean-generated helpers. **0 `sorry`**, **0 `bv_decide`**, [heartbeat ratchet](lean/ratchet.txt) **29/29**. The only allowed axioms are `[propext, Classical.choice, Quot.sound]`.
+**17 audits** cover **27,571** environment theorems. **Four worked demos** add **527**, for **28,098** including Lean-generated helpers. **0 `sorry`**, **0 `bv_decide`**, [heartbeat ratchet](lean/ratchet.txt) **29/29**. The only allowed axioms are `[propext, Classical.choice, Quot.sound]`.
 
 | Audit | Theorems | Audit | Theorems | Audit or demo | Theorems |
 | --- | ---: | --- | ---: | --- | ---: |
 | [x86-64](lean/MallowCert/Audit.lean) | 10,451 | [Syscall & GPU guards](lean/MallowCert/GuardAudit.lean) | 730 | [Wasm oracle import](lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
-| [ARM64](lean/MallowCert/Arm64Audit.lean) | 5,828 | [PTX CFG-TV](lean/MallowCert/Ptx/CfgTvAudit.lean) | 585 | [Integer SIMD](lean/MallowCert/Core/SimdAudit.lean) | 174 |
-| [PTX](lean/MallowCert/PtxAudit.lean) | 2,958 | [Language](lean/MallowCert/LangAudit.lean) | 377 | [IEEE-754](lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
+| [ARM64](lean/MallowCert/Arm64Audit.lean) | 5,828 | [PTX CFG-TV](lean/MallowCert/Ptx/CfgTvAudit.lean) | 594 | [Integer SIMD](lean/MallowCert/Core/SimdAudit.lean) | 174 |
+| [PTX](lean/MallowCert/PtxAudit.lean) | 2,967 | [Language](lean/MallowCert/LangAudit.lean) | 377 | [IEEE-754](lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
 | [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,808 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 322 | [Spec & BumperCars](examples/lean_spec_demo/BumperCars.lean) | 290 |
 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,150 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 | [CrossTarget](examples/lean_spec_demo/CrossTarget.lean) | 63 |
 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,112 | [Metal](lean/MallowCert/Metal/Audit.lean) | 262 | [WasmOracleDemo](examples/wasm_oracle_demo/Equiv.lean) | 74 |
@@ -289,7 +289,7 @@ Run `(cd lean && lake build)` to reproduce the audit counts. Eight Blood modules
 - **Read `ptx-race:` before launch.** Certified PTX reports [what Lean proved](lean/MallowCert/Ptx/Sound.lean). A bounded proof covers up to three workgroups. With `per-goal witness only`, different checks can have different witnesses. Neither guarantees an arbitrary grid. Use `--require-ptx-race-static` on `check` or `build` to reject both. It accepts only proofs covering all legal grids or all non-wrapping grids. For a concrete launch, run `mallow verify k.ptx --against k.mlw --launch grid.ptl1` with [your grid, buffers and scalars](skills/mallow/references/targets.md#check-one-exact-launch). Check the report for coherent-read requirements and excluded atomics.
 - **GPU hosts still have work to do.** Supply disjoint writable buffers, true lengths, 16-byte alignment and compliant scalar arguments. Order separate dispatches. The [race proof](lean/MallowCert/Core/RaceFree.lean) covers statically separated global reads and writes and shared accesses separated by barriers. PTX can prove XOR swizzles (`sw` and `sw ^ 1`) and quotient/remainder tiles (`group_id.x / m` and `group_id.x % m`) under [layout and overflow bounds](docs/verification.md#write-and-read-write-races). SPIR-V, Metal and WGSL take up to 32 [`u32` or `f32` scalar parameters](lean/MallowCert/Core/GpuScalar.lean).
 - **Preconditions differ by target.** A violated `requires` on a safe CPU or Wasm export traps (`ud2`, `brk #1` or `unreachable`). GPU callers must enforce it.
-- **Constant-time has a scope.** For eligible `secret` procedures, Lean checks control flow, memory addresses and variable-latency division on x86-64, ARM64 and Wasm32. For Wasm, use a straight-line, frame-free, unmetered leaf with public control flow. JIT timing and speculative execution are outside the model.
+- **Constant-time has a scope.** For eligible `secret` procedures, Lean checks control flow, memory addresses and variable-latency division on x86-64, ARM64 and Wasm32. For Wasm, use a frame-free, unmetered leaf with public control flow. JIT timing and speculative execution are outside the model.
 - **Review what you trust.** The front end, foreign procedures and `unsafe` code remain trusted. `mallow check --certify-inproc --assumptions` lists declared trust boundaries and skipped comparisons. On x86-64 and ARM64, `--allow-unsafe` certifies only the safe procedures and lists the rest. `mallow verify` refuses mixed objects.
 
 ## Run code you don't trust

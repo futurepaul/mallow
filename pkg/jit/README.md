@@ -115,6 +115,8 @@ The slots are mapped `MAP_SHARED`. With `MAP_PRIVATE` the kernel would let the t
 
 ## The filters
 
+`build_zero_exec_filter` uses the policy compiler in [`seccomp_gen.blood`](src/seccomp_gen.blood), generated from [`Core/SeccompBpf.lean`](../../lean/MallowCert/Core/SeccompBpf.lean). Lean proves the compiled filter implements the policy. The `zeroExec_no_prot_exec` theorem covers `mmap` and `mprotect` in slot mode.
+
 Both return an array of `struct sock_filter`. Refused calls fail with `EPERM` and do not kill the tab.
 
 | Call | `build_zero_exec_filter` | `build_filter` |
@@ -136,7 +138,7 @@ What the filter cannot do for you:
 
 ## What you still trust
 
-Lean proves that the code stays in bounds, keeps its stack bounded and restores saved registers. It does **not** prove that the code returns the right answer or that it ever returns. A guest whose `requires` clause fails executes `ud2`, which kills the tab. [`docs/verification.md`](../../docs/verification.md) covers the proof itself.
+Lean proves that the code stays in bounds, keeps its stack bounded and restores saved registers. The [`x86_requires_violated_traps`](../../lean/MallowCert/Object.lean) theorem proves that a violated export `requires` traps before any store, call or normal return. The resulting `ud2` kills the tab. Proving the answer requires a separate specification. For a termination guarantee, use `bounded(fuel)` on an eligible guest. [`docs/verification.md`](../../docs/verification.md) covers the proof itself.
 
 Outside the proof:
 

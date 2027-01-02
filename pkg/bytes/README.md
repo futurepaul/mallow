@@ -36,6 +36,6 @@ The ARM64 comparison needs `clang`, `llvm-ar` and `llvm-objcopy`, and is skipped
 
 ## What is checked
 
-Lean checks the exact machine code of every tier for memory safety, stack use and ABI rules. It does not prove that the sums are right. The tests cover that.
+Lean checks the exact machine code of every tier for memory safety, stack use and ABI rules. For compared procedures, [CFG-TV](../../docs/verification.md#translation-validation-cfg-tv-and-return-values) checks scalar control flow and supported native integer SIMD operations against IR. Guard tests compare the byte sums against a separate modulo-256 reference.
 
 Each `vendor/add_*.S` file spells out the bytes of a Lean-checked object as `.byte` data, so no instruction is re-encoded. The dispatcher is generated and tested, not proved. It checks CPUID and XGETBV before it calls a SIMD tier, and it fails to link if a kernel's signature changes.

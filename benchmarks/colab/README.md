@@ -5,7 +5,7 @@ Two scripts that rent a GPU on Colab, run one benchmark on it, download the resu
 | Script | What it measures | Results |
 | --- | --- | --- |
 | [`run_bloodshot_colab.sh`](run_bloodshot_colab.sh) | The Mallow kernels behind Bloodshot's film post-processing, on the GPU and on every CPU tier, after the guard-page and GPU parity tests | `results.json`, `results.md` |
-| [`run_llm_colab.sh`](run_llm_colab.sh) | mallow-llm against llama.cpp CUDA: prefill and decode, same models, same machine, same session | `results.json`, `results.md` |
+| [`run_llm_colab.sh`](run_llm_colab.sh) | `llama.mallow` against llama.cpp CUDA for prefill and decode on the same models, machine and session | `results.json`, `results.md` |
 
 A Colab GPU has no desktop, browser or other build running on it, so timings are steadier than on a workstation in use. Its CPU is a virtual machine, so treat the CPU columns as a rough guide.
 
@@ -41,7 +41,7 @@ From the repository root:
 ```sh
 benchmarks/colab/run_bloodshot_colab.sh                                        # L4
 GPU=A100 benchmarks/colab/run_bloodshot_colab.sh
-GPU=H100 MALLOW_LLM=../mallow-llm benchmarks/colab/run_llm_colab.sh
+GPU=H100 MALLOW_LLM=../llama.mallow benchmarks/colab/run_llm_colab.sh
 ```
 
 Results go to `target/colab/`, or to a directory you name as the first argument.
@@ -53,17 +53,17 @@ Results go to `target/colab/`, or to a directory you name as the first argument.
 | `FRAMES` | `150` | Film frames to grade (Bloodshot script) |
 | `ROUNDS`, `REPS`, `PROMPT`, `GEN` | `3`, `5`, `512`, `128` | Shape of the LLM benchmark |
 | `LLAMA_COMMIT` | `d2b107c…` | The llama.cpp commit to compare with |
-| `MALLOW_LLM`, `LLM_REF` | `../mallow-llm`, `HEAD` | The checkout and commit to benchmark |
+| `MALLOW_LLM`, `LLM_REF` | `../mallow-llm`, `HEAD` | Set `MALLOW_LLM` to your `llama.mallow` checkout if it differs from the script default. `LLM_REF` selects the commit. |
 | `MALLOW` | `mallow` on your `PATH` | The compiler that certifies its kernels. If Lean rejects one, nothing is uploaded. |
 
-**What leaves your machine.** The Bloodshot script uploads committed files from five packages and `benchmarks/`. The LLM script uploads mallow-llm's C host, its certified kernel objects and its PTX, but not its `.mlw` sources. Don't run it if that code should not go to Google.
+**What leaves your machine.** The Bloodshot script uploads committed files from five packages and `benchmarks/`. The LLM script uploads the `llama.mallow` C host, its certified kernel objects and its PTX, but not its `.mlw` sources. Don't run it if that code should not go to Google.
 
 **What it costs.** A session uses compute units until it stops. The scripts stop it on success, on failure and on Ctrl-C, then ask Colab whether any session is left. `kill -9` or a lost network connection can still leave one running, so check with `colab sessions` afterwards.
 
 ## Read the results
 
 - **Bloodshot:** this times the package kernels at film size. It does not render the whole film, which needs the Bloodshot repository. For that, see the [end-to-end results](../bloodshot/README.md). GPU times include both copies over PCIe, except the byte count, whose data stays in VRAM. CPU tiers use one thread.
-- **LLM:** both engines start from an empty context, warm up once and put every layer on the GPU. Rounds alternate which engine goes first. llama.cpp is built on the session with its own defaults for that GPU. The tables print whatever comes out, including where mallow-llm is slower.
+- **LLM:** both engines start from an empty context, warm up once and put every layer on the GPU. Rounds alternate which engine goes first. llama.cpp is built on the session with its own defaults for that GPU. The tables print whatever comes out, including where `llama.mallow` is slower.
 
 ## Rehearse without Colab
 

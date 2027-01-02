@@ -30,7 +30,7 @@ if [[ "${1:-}" == "--gen-only" ]]; then
     exit 0
 fi
 
-# 3. Typecheck, lint, test, and run with Blood v0.0.26.
+# 3. Typecheck, lint, test, and run with Blood 0.0.26–0.0.30.
 export BLOOD_JOBS="${BLOOD_JOBS:-2}"
 blood check
 blood lint

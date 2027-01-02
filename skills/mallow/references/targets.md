@@ -8,14 +8,16 @@
 
 | Output | Command | Lean checks | `verify` reads it |
 | --- | --- | --- | :---: |
-| x86-64 ELF64 `.o` | `--emit elf` | Machine code, encoding determinism, stack, saved registers, CFG-TV (incl. SIMD scalar), and `MWT2` return values | yes |
+| x86-64 ELF64 `.o` | `--emit elf` | Machine code, encoding determinism, stack, saved registers, CFG-TV, `bounded(fuel)`, `volatile`, `secret` | yes |
 | x86-64 or ARM64 static library `.a` | `--emit staticlib` | The object inside | no |
-| ARM64 ELF64 `.o` | `--target arm64 --emit elf` | Machine code, stack, saved registers, CFG-TV (incl. SIMD scalar), `bounded(fuel)`, `volatile`, `secret` | yes |
+| ARM64 ELF64 `.o` | `--target arm64 --emit elf` | Machine code, encoding determinism, stack, saved registers, CFG-TV, `bounded(fuel)`, `volatile`, `secret` | yes |
 | ARM64 Mach-O `.o` | `--target arm64 --emit macho` | The same, for macOS | yes |
-| Wasm32 `.wasm` | `--emit wasm` | Module bytes, bounds guards, CFG-TV, `bounded(fuel)`, `volatile`, `secret` | yes |
-| NVIDIA `.ptx` | `--emit ptx` | PTX text: bounds, termination, barriers, global WW/RW & shared-epoch races | yes |
+| Wasm32 `.wasm` | `--emit wasm` | Module bytes, encoding determinism, bounds guards, CFG-TV, `bounded(fuel)`, `volatile`, `secret` | yes |
+| NVIDIA `.ptx` | `--emit ptx` | PTX text, bounds, termination, barriers, scoped race checks, CFG-TV | yes |
 | Vulkan SPIR-V `.spv` | `--emit spv` | SPIR-V binary: bounds, termination, barriers, global WW/RW & shared-epoch races | no |
 | Metal `.metal`, WebGPU `.wgsl` | `--emit metal`, `--emit wgsl` | Shader text: bounds, termination, barriers, global WW/RW & shared-epoch races | no |
+
+[`Core/CfgTv`](../../../lean/MallowCert/Core/CfgTv.lean) compares scalar control flow and supported scalar IEEE-754 operations with IR on x86-64, ARM64, Wasm32 and PTX. On x86-64 and ARM64 it also compares supported integer SIMD operations. Use `--tv-report` to see which procedures were compared.
 
 - `--emit gas` prints assembly after Lean accepts the code. Your assembler is then trusted.
 - `--emit asm` prints an uncertified listing for reading.
@@ -58,7 +60,7 @@ The two words of a slice are placed one by one, so a slice can be split between 
 
 SPIR-V, Metal and WGSL accept less than PTX. The file must have:
 
-- exactly one `gpu proc`, with only storage-buffer parameters. No scalars: put them in a buffer.
+- exactly one `gpu proc` with storage buffers followed by up to 32 `u32` or `f32` scalar parameters
 - `u32` or `f32` elements, or a `layout` of only those
 - `.x` of the built-in IDs, `shared` arrays of `u32`, `barrier()` and the five `u32` atomics
 - structured `if` (including values merged out of `if`/`else`), scalar `inline proc` returns, and `for k in a..b` with at most one value carried between iterations
@@ -72,7 +74,9 @@ SPIR-V, Metal and WGSL accept less than PTX. The file must have:
 | Storage buffers | | 15 | 8 |
 | Workgroup memory | | 32 KiB | 16 KiB |
 
-Output is limited to 128 KiB. Prefer building all four from one file, as [`gpu_add.mlw`](../examples/gpu_add.mlw) does: all four GPU backends share `Core/RaceFree.lean` for global WW/RW and shared-epoch races, and SPIR-V, Metal and WGSL enforce the stricter all-launches check (PTX still accepts kernels where at least one small launch is race-free; use `--launch grid.ptl1` to verify a specific PTX grid).
+Output is limited to 128 KiB. Prefer one source for all four formats, as in [`gpu_add.mlw`](../examples/gpu_add.mlw). All four share [`Core/RaceFree.lean`](../../../lean/MallowCert/Core/RaceFree.lean) for global write/write and read/write conflicts and shared memory between barriers.
+
+SPIR-V, Metal and WGSL require static separation. PTX supports XOR swizzles and 2D quotient/remainder grids with sufficient stride and overflow bounds. Use `--require-ptx-race-static` on `check` or `build` to require coverage of all legal grids or all non-wrapping grids. Observe the reported grid limit or [check one exact launch](#check-one-exact-launch).
 
 ## What the host must do
 
@@ -84,18 +88,20 @@ The proof assumes a correct launch. Nothing on the GPU checks it, and a wrong le
 4. PTX: start every buffer on a 16-byte boundary. `check --assumptions` lists the ones that vec4 accesses depend on, as `requires_align16`.
 5. PTX: load the exact text that was checked. It is PTX 8.5 for `sm_80`, so the GPU needs compute capability 8.0 or newer. A T4 refuses it.
 
+In the table, `n` counts storage buffers. SPIR-V, Metal and WGSL share an optional [scalar block](../../../lean/MallowCert/Core/GpuScalar.lean). Field `i` starts at byte offset `4 * i`, counting from zero. Omit the binding for an empty block.
+
 | Format | Arguments, in declaration order | Entry point |
 | --- | --- | --- |
 | PTX | For each buffer a `u64` address and a `u64` length, then the scalars. The compiler refuses a scalar declared before a buffer. | The proc's name, workgroup size fixed with `.reqntid` |
-| SPIR-V | Descriptor set 0, binding 0, 1, 2 and so on. Lengths come from the buffer sizes. | The proc's name, Vulkan 1.1 or newer |
-| Metal | Buffers at 0 to n-1, then their lengths as `u32` constants at n to 2n-1. Dispatch whole threadgroups. | The proc's name |
-| WGSL | `@group(0)`, bindings 0 to n-1. Lengths come from `arrayLength`. | The proc's name |
+| SPIR-V | Set 0, buffers at bindings 0 to n-1, scalar uniform block at n. Lengths come from buffer sizes. | The proc's name, Vulkan 1.1 or newer |
+| Metal | Buffers at 0 to n-1, then their lengths as `u32` constants at n to 2n-1, then the scalar constant block at 2n. Dispatch whole threadgroups. | The proc's name |
+| WGSL | `@group(0)`, buffers at bindings 0 to n-1, scalar uniform block at n. Lengths come from `arrayLength`. | The proc's name |
 
-Round the grid up, `groups = (n + 63) / 64` for `workgroup(64)`, and guard `global_id.x` in the kernel.
+For `count` elements, round the grid up to `groups = (count + 63) / 64` for `workgroup(64)`, and guard `global_id.x` in the kernel.
 
 ## Check one exact launch
 
-A PTX build proves writes apart for every legal launch of up to three workgroups, or else that some race-free launch exists. To cover your real grid:
+Read `ptx-race:` before launching. A bounded result covers at most three workgroups. With `per-goal witness only`, each check may use a different launch. In either case, check the actual grid with this command.
 
 ```sh
 mallow verify k.ptx --against k.mlw --launch grid.ptl1
@@ -119,4 +125,4 @@ mallow bindgen --blood --namespace app.kernels --service Kernels --lib f -o f.bl
 
 ## Packages
 
-`mallow pack --vendor` builds AVX-512, AVX2, baseline, ARM64 and scalar tiers into one library. It writes the bytes Lean accepted as `.S` files, plus a C dispatcher that checks the CPU. Before writing a kernel, see whether [`pkg/`](../../../pkg/README.md) already has it: byte addition, search, audio, blur, bloom and film grading.
+`mallow pack --vendor` builds AVX-512, AVX2, baseline, ARM64 and scalar tiers into one library. It writes the bytes Lean accepted as `.S` files, plus a C dispatcher that checks the CPU. The [`pkg/`](../../../pkg/README.md) libraries cover byte addition, search, audio, blur, bloom, film grading and 2D painting with [`pkg/paint`](../../../pkg/paint/README.md). [`pkg/jit`](../../../pkg/jit/README.md) loads certified guests on x86-64 Linux.

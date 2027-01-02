@@ -12,6 +12,7 @@ Self-contained Mallow standard library package providing **0-`unsafe`** single-p
 
 | Tier | Source | Target | Bounds Proved (Front End) | Stack | Verification |
 | --- | --- | --- | ---: | ---: | --- |
+| **NVIDIA PTX GPU** | `audio_ptx_{mix,duck,clip,rms,fir}.mlw` | `ptx` | **24/24 (100%)** | 0 B | Lean-certified PTX, CFG-TV 1/1 per kernel |
 | **AVX-512** | `audio_avx512.mlw` | `x86_64(+avx2, +fma, +bmi2, +avx512f, +avx512bw)` | **95/95 (100%)** | 0 B | 0 unsafe, 0 assumptions. Ships as Lean-checked bytes |
 | **AVX2+FMA3** | `audio_avx2.mlw` | `x86_64(+avx2, +fma, +bmi2)` | **108/108 (100%)** | 0 B | 0 unsafe, 0 assumptions. Ships as Lean-checked bytes |
 | **Base (SSE2 Scalar)** | `audio_base.mlw` | `x86_64` (zero AVX/FMA/BMI2) | **53/53 (100%)** | 0 B | 0 unsafe, 0 assumptions. Ships as Lean-checked bytes |
@@ -19,10 +20,12 @@ Self-contained Mallow standard library package providing **0-`unsafe`** single-p
 
 ### What Lean checks
 
-- **Kernel code.** `mallow pack` certifies every CPU tier and every GPU kernel in process and refuses to write anything if one fails. Lean checks the exact machine code for memory safety, stack use and ABI rules. It does not prove that SIMD or float results are right. The tests cover that.
+- **Kernel code.** `mallow pack` certifies every CPU tier and every GPU kernel in process and refuses to write anything if one fails. Lean checks the exact machine code for memory safety, stack use and ABI rules.
+- **Translation.** For compared procedures, [CFG-TV](../../docs/verification.md#translation-validation-cfg-tv-and-return-values) checks scalar control flow, supported native integer SIMD and scalar IEEE-754 operations against IR. Guard and differential tests compare results with a reference, including packed floating-point SIMD and any approximate GPU math.
 - **Shipped `vendor/audio_*.S` files.** Each one spells out the bytes of a Lean-checked object as `.byte` data, so no instruction is re-encoded. The assembler still builds the object file around them. `build_pack.sh` compares the assembled `.text` with the archive.
 - **CPU dispatch.** `vendor/audio_pack_dispatch.c` is generated. It checks CPUID and XGETBV before it calls a SIMD tier. It also references an ABI fingerprint from each tier, so a kernel rebuilt with another signature fails to link. The generator is tested, not proved.
-- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment.
+- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. [`Core/RaceFree.lean`](../../lean/MallowCert/Core/RaceFree.lean) rules out global write/write and read/write races for statically separated accesses and shared-memory races within each barrier epoch. `ptxas` and the CUDA driver are trusted.
+- **[Launch scope](../../docs/verification.md#write-and-read-write-races).** Clip and FIR cover non-wrapping grids, mix and duck cover up to three workgroups, and RMS reports per-goal witnesses only. The host must supply true lengths, disjoint writable buffers and 16-byte alignment. Respect the reported limits and use `verify --launch` for a concrete grid outside that scope.
 - **GPU launcher.** `vendor/gpu_dispatch.c` is handwritten and trusted. It uploads buffers and launches the kernels.
 
 ### 16-byte alignment on the GPU

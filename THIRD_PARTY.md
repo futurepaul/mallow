@@ -142,7 +142,7 @@ request the libraries below. `compiler/csrc/mw_cert.c` bridges the verifier
 
 | Component | Role and terms |
 | --- | --- |
-| [Blood 0.0.26](https://github.com/anomalyco/blood/blob/v0.0.26/LICENSE) | MIT, Anomaly. Build tool and any runtime or standard library code emitted into programs. Check its [third-party notices](https://github.com/anomalyco/blood/blob/v0.0.26/THIRD-PARTY-NOTICES.md), including Unicode License V3 for included Unicode data. |
+| [Blood 0.0.26–0.0.30](https://github.com/anomalyco/blood/blob/v0.0.26/LICENSE) | MIT, Anomaly. Build tool and any runtime or standard library code emitted into programs. Check its [third-party notices](https://github.com/anomalyco/blood/blob/v0.0.26/THIRD-PARTY-NOTICES.md), including Unicode License V3 for included Unicode data. |
 | [Lean 4](https://github.com/leanprover/lean4/blob/v4.37.0/LICENSE) | Apache-2.0. Lake builds the checker. Headers, Init, Std and leanrt supply native code. The Linux leanrt archive inspected also contains [mimalloc](https://github.com/microsoft/mimalloc/blob/dev/LICENSE) (MIT, Microsoft and Daan Leijen). |
 | [LLVM](https://llvm.org/LICENSE.txt) | libc++, libc++abi and libunwind, Apache-2.0 WITH LLVM-exception. Preserve applicable legacy and component notices from the build. |
 | [GNU GMP](https://gmplib.org/) | libgmp, LGPL-3.0-or-later OR GPL-2.0-or-later for GMP 6. Lean's distribution lists LGPLv3. See below. |

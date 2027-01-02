@@ -61,7 +61,7 @@ A command that breaks one of these rules draws nothing:
 
 ## GPU kernels
 
-Each file in `shaders/` holds one `gpu proc`, `paint_<op>_rgba8_gpu`, and builds as PTX, SPIR-V, Metal and WGSL. `verify/cuda.c`, `verify/vulkan.c` and `verify/metal.m` are complete hosts.
+The five operation shaders (`*_gpu.mlw`) import [`shaders/paint_gpu.mlw`](shaders/paint_gpu.mlw), a shared helper module. Each operation shader holds one `gpu proc`, `paint_<op>_rgba8_gpu`, and builds as PTX, SPIR-V, Metal and WGSL. `verify/cuda.c`, `verify/vulkan.c` and `verify/metal.m` are complete hosts.
 
 - Bind `dst`, then the image or mask if there is one, then a buffer with one `PaintCmd`.
 - Dispatch `clip_y1 - clip_y0` workgroups of 256 lanes. Each group draws one row.
@@ -100,7 +100,7 @@ A time covers all 42 commands, from the first call until the CPU sees the frame 
 
 ## What is proved and what is tested
 
-Lean checks the machine code or shader text of every kernel for memory safety, and the CPU kernels for stack use and ABI rules as well. It does not prove that the pixels are right, and it does not rule out races between GPU commands: that is what the barriers are for. The dispatcher in `vendor/` is generated and tested, not proved.
+Lean checks the machine code or shader text of every kernel for memory safety, and the CPU kernels for stack use and ABI rules as well. For compared procedures, [CFG-TV](../../docs/verification.md#translation-validation-cfg-tv-and-return-values) checks scalar control flow and supported native integer SIMD operations against IR. [GPU race proofs](../../docs/verification.md#write-and-read-write-races) apply within a launch. The host must order separate commands. The dispatcher in `vendor/` is generated and tested, not proved.
 
 Pixels are covered by tests:
 
@@ -123,6 +123,6 @@ It checks that `vendor/*.S` assembles to the Lean-checked machine code, then run
 | --- | --- |
 | `src/` | API, scalar reference, layers, test scenes and tests |
 | `kernels/` | CPU kernels. `paint_cpu.mlw` builds for x86-64, ARM64 and Wasm32. |
-| `shaders/` | GPU kernels, one per file |
+| `shaders/` | Five `*_gpu.mlw` operation shaders and their shared helper module `paint_gpu.mlw` |
 | `verify/` | Hosts for each target, and the Blood program that writes the scenes |
 | `vendor/` | Written by `mallow pack` |

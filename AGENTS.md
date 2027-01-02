@@ -8,7 +8,7 @@ Mallow is structured assembly that Lean checks after compilation. The compiler i
 - **Rules that settle arguments:** [docs/principles.md](docs/principles.md). Read it before any compiler or proof change.
 - **What is proved, tested and assumed:** [docs/verification.md](docs/verification.md). If another page claims more, that page is wrong.
 - **Add an OS, instruction set or architecture:** [docs/porting.md](docs/porting.md)
-- **What is done and what is next:** [docs/status.md](docs/status.md), [WISHLIST.md](WISHLIST.md). Questions waiting for a person: [docs/decisions.md](docs/decisions.md)
+- **What is done and what is next:** [docs/status.md](docs/status.md), [WISHLIST.md](WISHLIST.md).
 
 ## Map
 
@@ -19,13 +19,14 @@ Mallow is structured assembly that Lean checks after compilation. The compiler i
 | `compiler/src/verify/` | Range proofs, policies, certificates, `mallow verify` |
 | `compiler/src/main.blood` | The command line |
 | `compiler/vendor/` | The built Lean library. Generated, never committed. |
-| `lean/MallowCert/` | Machine models, checkers, soundness proofs and the 14 `*Audit.lean` files |
+| `lean/MallowCert/` | Machine models, checkers, soundness proofs and the 17 `*Audit.lean` files |
 | `pkg/` | Shipped kernel packages, and `pkg/jit`, the sandboxed loader |
 | `examples/`, `showcases/` | Small kernels and C, Rust and Blood interop; whole programs |
 | `benchmarks/` | FFmpeg `checkasm`, Bloodshot and [Colab GPU runs](benchmarks/colab/README.md) |
-| `skills/mallow/` | The agent skill, its examples and `check.sh` |
+| `skills/mallow/` | The Mallow language skill, its examples and `check.sh` |
+| `skills/benchmax/` | Benchmarking and optimization guidance and `check.sh` |
 | `tests/` | `smoke.sh`, C oracles and the `.mlw` corpus |
-| `docs/` | Principles, porting, trust ledger, status, decisions |
+| `docs/` | Principles, porting, trust ledger, status |
 
 ## Build and test
 
@@ -40,11 +41,12 @@ export BLOOD_JOBS=2 LEAN_NUM_THREADS=2  # memory limits. Set both before running
 
 tests/smoke.sh target/mallow            # README, examples, 42 package kernels, guard pages
 skills/mallow/check.sh target/mallow    # every example and snippet in the skill
+skills/benchmax/check.sh target/mallow  # benchmark commands, rejection cases and C oracle
 ```
 
-Toolchain: Blood 0.0.26, Lean 4.37.0 through elan, a Linux C compiler. The full suite also uses Clang, Node, QEMU, `spirv-val`, Naga and an NVIDIA GPU, and an Apple Silicon Mac for Mach-O and Metal. A missing tool can skip a test, so read the output before you say it passed.
+Use Blood 0.0.26–0.0.30, Lean 4.37.0 through elan and a Linux C compiler. The full suite also uses Clang, Node, QEMU, `spirv-val`, Naga and an NVIDIA GPU, and an Apple Silicon Mac for Mach-O and Metal. A missing tool can skip a test, so read the output before you say it passed.
 
-**Finish gate:** the build, `blood check`, `blood lint`, the full uncached tests, `tests/smoke.sh`, and `skills/mallow/check.sh` when you change syntax, a flag or a diagnostic.
+**Finish gate:** the build, `blood check`, `blood lint`, the full uncached tests, `tests/smoke.sh`, `skills/mallow/check.sh` and `skills/benchmax/check.sh` when you change syntax, a flag or a diagnostic.
 
 ## Invariants
 

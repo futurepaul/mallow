@@ -23,7 +23,7 @@ echo "=== [1/5] Checking canonical formatting (mallow fmt --check) ==="
 echo "=== [2/5] In-process Lean 4 certification & assumption check ==="
 "$MALLOW_BIN" check --deny-unsafe --certify-inproc --assumptions "$ROOT_DIR/kv_store.mlw"
 "$MALLOW_BIN" check --deny-unsafe --certify-inproc --assumptions "$ROOT_DIR/server_core.mlw"
-"$MALLOW_BIN" check --deny-unsafe --target wasm32 --assumptions "$ROOT_DIR/raytracer.mlw"
+"$MALLOW_BIN" check --deny-unsafe --target wasm32 --certify-inproc --assumptions "$ROOT_DIR/raytracer.mlw"
 
 echo "=== [3/5] Building stripped mallow-httpd + Wasm32 raytracer (build.sh) ==="
 "$ROOT_DIR/build.sh"

@@ -5,25 +5,28 @@ The next step for each proof is a program we can accept, a bad rewrite we can re
 ## Shipped
 
 - **Fuel across calls.** [`bounded(fuel)`](docs/verification.md#bounded-and-hermetic-guests) proves termination across non-recursive internal calls on x86-64, ARM64 and Wasm32. Each loop iteration spends one unit. Exhaustion returns zero.
-- **Guest isolation.** x86-64 has `--hermetic`, saved certificates (`--emit-cert` and `verify --cert`) and [a Linux JIT](pkg/jit/README.md) with pre-mapped executable slots, a seccomp filter that denies new executable mappings, and checked publication of multi-procedure guests.
+- **Guest isolation.** `--hermetic` excludes writable globals, external calls, I/O and unsafe code on x86-64, ARM64 and Wasm32. x86-64 also supports saved certificates (`--emit-cert` and `verify --cert`) and [a Linux JIT](pkg/jit/README.md) with pre-mapped executable slots, a seccomp filter that denies new executable mappings, and checked publication of multi-procedure guests.
 - **Invariant inference in Lean.** x86-64 joined ARM64, Wasm32 and PTX. [The x86 proposer](lean/MallowCert/X86/Infer.lean) replaced 2,117 lines of duplicate analysis in [`lean_cert.blood`](compiler/src/emit/lean_cert.blood). Blood still writes the wire format. The checker validates each proposed invariant.
-- **One translation validator.** [`Core/CfgTv.lean`](lean/MallowCert/Core/CfgTv.lean) replaced the straight-line `Tv.lean` path. It compares scalar control flow, addresses and values across loops, calls and spills on x86-64, ARM64 and Wasm32. Use `--require-tv-all` to reject skips. The [audit ratchet](lean/ratchet.txt) holds `bv_decide` use at zero.
-- **Functional proofs against a spec.** [`MallowCert.Spec`](lean/MallowCert/Spec.lean) and `mallow export-lean` connect eligible x86-64 ELF bytes to a Lean trace. [Three complete proofs](examples/lean_spec_demo/README.md#what-the-theorem-says) cover HTML classification, 256-bit addition and pixel blending. `diff-lean` helps find counterexamples before proving a rewrite.
-- **Constant-time checks.** [`Core/ConstTime.lean`](lean/MallowCert/Core/ConstTime.lean) proves that changing `secret` inputs preserves branch, address and division-operand traces for eligible x86-64 and ARM64 procedures. The model covers architectural execution.
-- **GPU race checking.** [All four formats](docs/verification.md#write-and-read-write-races) share checks for global write/write and read/write conflicts and for shared-memory hazards between barriers. PTX supports static grid proofs and checking a concrete launch.
+- **One translation validator.** [`Core/CfgTv.lean`](lean/MallowCert/Core/CfgTv.lean) compares eligible procedures against IR on x86-64, ARM64, Wasm32 and PTX (`PXT1`). PTX checks per-lane control flow, addresses, stores and barriers. Use `--require-tv-all` to reject skips. The [audit ratchet](lean/ratchet.txt) holds `bv_decide` use at zero.
+- **Numeric translation checks.** CFG-TV checks supported [integer SIMD](lean/MallowCert/Core/Simd.lean) operations on x86-64 and ARM64 and [scalar IEEE-754](lean/MallowCert/Core/ScalarFp.lean) operations on all four targets by default.
+- **Functional proofs.** `mallow export-lean` connects eligible artifacts on all four targets to [`MallowCert.Spec`](lean/MallowCert/Spec.lean). The [worked proofs](examples/lean_spec_demo/README.md#what-the-theorem-says) cover HTML classification, 256-bit addition and pixel blending. [`import-wasm`](examples/wasm_oracle_demo/README.md) brings in a compiled Rust reference. [DeterministicSim](examples/deterministic_sim/README.md) proves bit-exact agreement for a four-target Euler step under its floating-point assumptions. `diff-lean` tests for counterexamples.
+- **Constant-time checks.** [`Core/ConstTime.lean`](lean/MallowCert/Core/ConstTime.lean) proves that changing `secret` inputs preserves branch, address and division-operand traces for eligible x86-64, ARM64 and [Wasm32](lean/MallowCert/Wasm/Ct.lean) procedures. Wasm32 requires unmetered, frame-free leaves. The proof covers architectural execution.
+- **GPU race checking.** [All four formats](docs/verification.md#write-and-read-write-races) share checks for global write/write and read/write conflicts and for shared-memory hazards between barriers. PTX supports static grid proofs, including XOR swizzles and 2D quotient grids, and checking a concrete launch.
+- **Portable GPU scalars.** [`Core/GpuScalar`](lean/MallowCert/Core/GpuScalar.lean) lays out up to 32 `u32` or `f32` parameters in a single immutable block on SPIR-V, Metal and WGSL.
 
 ## Proofs and sandboxing
 
-- **SIMD and floating-point results.** Give CFG-TV lane operations, shuffles, masks, rounding and fused operations precise semantics. Start with a packed byte add whose proof rejects subtraction even when every address is safe.
-- **More procedures and targets.** Cover local storage, views and runtime guards in CFG-TV. Prove disjoint sub-slice capabilities at calls. Extend the x86-64 trace export to ARM64 and Wasm32.
+- **Packed floating-point SIMD and shuffles.** Extend CFG-TV to check packed rounding, fused operations and more lane permutations. Reject a wrong shuffle even when every address is safe.
+- **More procedures.** Cover local storage, views and runtime guards in CFG-TV. Prove in Lean that a caller can split a slice into disjoint subregions and pass them to one callee.
 - **A smaller trusted front end.** Prove that the shared source policy faithfully captures the source contracts. Compare the machine models with reproducible instruction traces from hardware.
 - **Spectre-v1 hardening.** Define a speculative execution model for software fault isolation, then check the masks or fences needed before loads through untrusted offsets.
 - **In-process guests.** Let a Blood host compile a guest to verified bytes without spawning the CLI.
 
 ## GPU and portable compute
 
+- **Nonlinear access patterns.** Extend static race proofs to indirect writes such as `out[ix[i]]` when the caller can prove distinct destinations. Reject collisions even if every index is in bounds.
 - **Asynchronous copies.** Model PTX `cp.async`, `commit_group` and `wait_group`. Prove that a double-buffered kernel waits for each tile before reading it and finishes all reads before reuse.
-- **Indirect dispatch.** Check launch dimensions read from GPU buffers and the barriers between dependent dispatches. Support scalar parameters alongside buffers on portable GPU targets.
+- **Indirect dispatch.** Check launch dimensions read from GPU buffers and the barriers between dependent dispatches.
 - **Library kernels.** Ship certified prefix sums, stream compaction, radix sort and worklist binning with explicit launch contracts.
 - **Wasm32 SIMD.** Add `v128` instructions, encodings and checks for browser workloads such as rasterization and tokenization.
 

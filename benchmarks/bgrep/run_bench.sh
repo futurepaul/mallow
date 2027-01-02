@@ -51,9 +51,9 @@ for tier in avx512 avx2 base; do
     "$MALLOW" verify "$obj" --against "$src"
 done
 
-"$MALLOW" check --deny-unsafe --target ptx --certify-inproc --assumptions "$SCRIPT_DIR/bgrep_ptx.mlw"
-"$MALLOW" build --deny-unsafe --target ptx --emit ptx -o "$WORKDIR/bgrep_ptx.ptx" "$SCRIPT_DIR/bgrep_ptx.mlw"
-"$MALLOW" verify "$WORKDIR/bgrep_ptx.ptx" --against "$SCRIPT_DIR/bgrep_ptx.mlw" --target ptx
+"$MALLOW" check --deny-unsafe --target ptx --certify-inproc --require-ptx-race-static --require-tv-all --assumptions "$SCRIPT_DIR/bgrep_ptx.mlw"
+"$MALLOW" build --deny-unsafe --target ptx --require-ptx-race-static --require-tv-all --emit ptx -o "$WORKDIR/bgrep_ptx.ptx" "$SCRIPT_DIR/bgrep_ptx.mlw"
+"$MALLOW" verify "$WORKDIR/bgrep_ptx.ptx" --against "$SCRIPT_DIR/bgrep_ptx.mlw" --target ptx --require-tv-all
 
 echo ""
 echo "=== 3. Fail Publicly Once Receipt (strip {km} {z} from masked tail load) ==="

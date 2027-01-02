@@ -29,14 +29,14 @@ On Apple Silicon, see the [Apple M4 Pro NEON benchmark](arm64/README.md).
 
 ## Lean Certification Ledger (`--deny-unsafe`, 0 Trust Boundaries)
 
-Every kernel in this package is compiled with `--deny-unsafe` (and `--require-tv-all` on x86-64) and independently re-verified via `mallow verify`:
+The runner builds every kernel with `--deny-unsafe --require-tv-all` and independently checks each artifact with `mallow verify`. The PTX check and build also require a static race proof with `--require-ptx-race-static`.
 
 | Source | Target | Safe Procs | Unsafe | Bounds Elided | TV Compared | Max Stack | Artifact Verify |
 |---|---|---:|---:|---:|---:|---:|---|
 | [`bgrep_avx512.mlw`](bgrep_avx512.mlw) | `x86_64 (+avx2,+bmi2,+avx512f,+avx512bw)` | 3 | 0 | 42 / 42 | 3 / 3 | 0 B | `LEAN VERIFIED` (3,361 B ELF64) |
 | [`bgrep_avx2.mlw`](bgrep_avx2.mlw) | `x86_64 (+avx2,+bmi2)` | 10 | 0 | 308 / 308 | 10 / 10 | 0 B | `LEAN VERIFIED` (17,154 B ELF64) |
 | [`bgrep_base.mlw`](bgrep_base.mlw) | `x86_64` | 1 | 0 | 10 / 10 | 1 / 1 | 0 B | `LEAN VERIFIED` (2,061 B ELF64) |
-| [`bgrep_ptx.mlw`](bgrep_ptx.mlw) | `ptx` | 1 | 0 | 14 / 14 | n/a (PTX) | 0 B | `LEAN VERIFIED` (61,647 B PTX, `ptx-race: all legal grids`, `requires_align16`) |
+| [`bgrep_ptx.mlw`](bgrep_ptx.mlw) | `ptx` | 1 | 0 | 14 / 14 | 1 / 1 | 0 B | `LEAN VERIFIED` (61,647 B PTX, `ptx-race: all legal grids`, `requires_align16`) |
 
 * **CPU kernel highlights (14 safe procs, 360 / 360 bounds elided, 14 / 14 CFG-TV compared, 0 B stack):**
   * **EVEX.512 (`bgrep_avx512.mlw`):** 512 B/iter ZMM byte finder (`bgrep_find_byte_avx512`) with exact `k`-masked tail (`0` over-reads), 256 B/iter parallel-`\n` ZMM col-0 prefix streak counter (`bgrep_prefix_u64_avx512`, 54.3 GB/s in-memory), and 1-shot masked ZMM short-buffer dual-probe prefilter (`bgrep_short_pair_avx512` for `< 64` starts).
@@ -120,10 +120,10 @@ Using the **same `bgrep` binary** (`bgrep --gpu-resident --bench --queries queri
 [`bgrep_ptx.mlw`](bgrep_ptx.mlw) now keeps all eight thread-ID bits in the shared store index, `warp | (lane << 3)`. Lean can prove distinct writers on every legal grid. From the repo root, check it without a GPU.
 
 ```sh
-mallow check --deny-unsafe --certify-inproc --require-ptx-race-static benchmarks/bgrep/bgrep_ptx.mlw
+mallow check --deny-unsafe --certify-inproc --require-ptx-race-static --require-tv-all benchmarks/bgrep/bgrep_ptx.mlw
 ```
 
-The report reads `ptx-race: all legal grids`. The host still owes the kernel 16-byte alignment for `hay`.
+The report reads `ptx-race: all legal grids` and `tv: compared 1/1 procs`. The host still owes the kernel 16-byte alignment for `hay`.
 
 On the RTX 5070 Ti, the updated kernel took **0.096 ms** for an absent query (**525.0 GB/s**) and **41.19 ms** for the 200-query stream (**244.5 GB/s**). Against warm AVX-512, **0 bytes different** on 200/200 queries and 108 edge cases.
 

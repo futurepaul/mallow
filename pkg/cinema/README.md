@@ -8,16 +8,20 @@ Multi-tier CinemaGrade post-processing & film-development kernels for real-time 
 | --- | --- | --- | --- |
 | `scalar` | Portable C11 / Pure Blood | Baseline `-march=x86-64` | Runs on any OS/arch/Wasm |
 | `base` | x86-64 (SSE2 scalar) | 0 unsafe, 0 assumptions, `16/16` bounds proved. Ships as Lean-checked bytes | Runs on every x86-64 CPU |
-| `avx2` | x86-64 (`+avx2 +fma +bmi2`) | 0 unsafe, 0 assumptions, `78/78` bounds proved. Ships as Lean-checked bytes | 8-wide YMM sRGB, grain/dither |
-| `avx512` | x86-64 (`+avx512f +avx512bw`) | 0 unsafe, 0 assumptions, `91/91` bounds proved. Ships as Lean-checked bytes | 16-wide ZMM + `k1` masked tails |
-| `gpu` | NVIDIA PTX via lazy `dlopen("libcuda.so.1")` | 0 unsafe. All 7 kernels build as Lean-checked PTX. **Data races not checked** | Resident-VRAM pipeline (1 upload + 1 download per frame); silent CPU fallback on `MALLOW_GPU=0` or no GPU |
+| `avx2` | x86-64 (`+avx2 +fma +bmi2`) | 0 unsafe, 0 assumptions, `90/90` bounds proved. Ships as Lean-checked bytes | 8-wide YMM sRGB, grain/dither |
+| `avx512` | x86-64 (`+avx2 +fma +bmi2 +avx512f +avx512bw`) | 0 unsafe, 0 assumptions, `91/91` bounds proved. Ships as Lean-checked bytes | 16-wide ZMM + `k1` masked tails |
+| `gpu` | NVIDIA PTX via lazy `dlopen("libcuda.so.1")` | 0 unsafe. All 7 kernels build as Lean-checked PTX. Race coverage varies by kernel. | Resident-VRAM pipeline (1 upload + 1 download per frame); silent CPU fallback on `MALLOW_GPU=0` or no GPU |
+
+**CPU parity.** Pure Blood, scalar SSE2, AVX2 and AVX-512 agreed on 1,048,579 inputs. The four-way comparison and a separate check of 70,439,397 sRGB floats both found **0 differing bits (0 ULP)**. See the [tier comparison tests](src/cinema_tests.blood).
 
 ### What Lean checks
 
-- **Kernel code.** `mallow pack` certifies every CPU tier in process and refuses to write anything if one fails. `build_pack.sh` builds the seven GPU kernels with `mallow build --deny-unsafe`, which runs the same check. They are passes of a whole-frame pipeline and have no CPU counterpart with the same signature, so the dispatcher does not choose between them. Lean checks the exact machine code for memory safety, stack use and ABI rules. It does not prove that SIMD or float results are right. The tests cover that.
+- **Kernel code.** `mallow pack` certifies every CPU tier in process and refuses to write anything if one fails. `build_pack.sh` builds the seven GPU kernels with `mallow build --deny-unsafe`, which runs the same check. They are passes of a whole-frame pipeline and have no CPU counterpart with the same signature, so the dispatcher does not choose between them. Lean checks the exact machine code for memory safety, stack use and ABI rules.
+- **Translation.** For compared procedures, [CFG-TV](../../docs/verification.md#translation-validation-cfg-tv-and-return-values) checks scalar control flow, supported native integer SIMD and scalar IEEE-754 operations against IR. Guard and differential tests compare results with a reference, including packed floating-point SIMD and any approximate GPU math.
 - **Shipped `vendor/cinema_*.S` files.** Each one spells out the bytes of a Lean-checked object as `.byte` data, so no instruction is re-encoded. The assembler still builds the object file around them. `build_pack.sh` compares the assembled `.text` with the archive.
 - **CPU dispatch.** `vendor/cinema_pack_dispatch.c` is generated. It checks CPUID and XGETBV before it calls a SIMD tier. It also references an ABI fingerprint from each tier, so a kernel rebuilt with another signature fails to link. The generator is tested, not proved.
-- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment.
+- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. [`Core/RaceFree.lean`](../../lean/MallowCert/Core/RaceFree.lean) rules out global write/write and read/write races for statically separated accesses and shared-memory races within each barrier epoch. `ptxas` and the CUDA driver are trusted.
+- **[Launch scope](../../docs/verification.md#write-and-read-write-races).** Grade covers non-wrapping grids. The other six kernels cover up to three workgroups. The host must supply true lengths, disjoint writable buffers and 16-byte alignment. Respect the reported limits and use `verify --launch` for a concrete grid outside that scope.
 - **GPU launcher.** `vendor/gpu_dispatch.c` is handwritten and trusted. It uploads buffers and launches the kernels.
 
 ### 16-byte alignment on the GPU

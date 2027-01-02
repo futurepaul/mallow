@@ -234,7 +234,7 @@ test "bindgen --rust builds without warnings as a module, an include and a crate
             mod again { include!("bindings.rs"); }
             fn main() {
                 let row = bindings::Row::default();
-                assert_eq!((row.kind, row.big), (bindings::Kind::Full, [0; 40]));
+                assert_eq!((bindings::Kind::try_from(row.kind).unwrap(), row.big), (bindings::Kind::Full, [0; 40]));
                 assert_eq!(row, row.clone());
                 assert_eq!(bindings::Wire::default(), bindings::Wire::default());
                 assert_eq!(again::MIX, 0x9E37_79B9_7F4A_7C15);
@@ -652,5 +652,47 @@ test "CLI static libraries link into C, Rust and Blood through shared bindings" 
             }
             assert failed && !std.sys.Fs.exists("$root/no.a")?
         }
+    }
+}
+
+test "foreign enum discriminants stay integers in Rust FFI and memory until checked" {
+    provide { std.sys.Host } {
+        let src = """
+            enum Flag: u8 { Off, On }
+            enum Code: u32 { Good = 4, Bad = 23 }
+            layout Reply { code: Code, flags: [Flag; 2] }
+            export proc decode(flag: Flag, words: slice<Code>, out: mut ptr<Reply>) -> Code { return Code.Good; }
+            """
+        let rust = ergo_rust(src)
+        assert rust.contains("pub fn decode(arg_flag: u8, ptr_words: *const u32, len_words: u64, arg_out: *mut Reply) -> u32;")
+        assert rust.contains("pub fn decode(flag: Flag, words: &[u32], out: &mut Reply) -> Code")
+        assert rust.contains("ffi::decode(flag as u8,")
+        let header = generate_c_header(c_test_ir(src), "unit")
+        assert header.contains("typedef uint8_t Flag;") && header.contains("typedef uint32_t Code;")
+        assert header.contains("flag must be a declared Flag discriminant or the call traps.")
+        let tmp = std.r#test.TempDir.with_prefix("mw_enum_rust_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/unit.rs", rust)?
+        std.sys.write_text("$root/main.rs", """
+            mod unit;
+            use unit::{Code, Flag, Reply};
+            #[unsafe(no_mangle)]
+            extern "C" fn decode(flag: u8, _: *const u32, _: u64, out: &mut Reply) -> u32 {
+                out.code = 5;
+                out.flags = [flag, 99];
+                if flag == 1 { 23 } else { 5 }
+            }
+            fn main() {
+                let mut reply = Reply::default();
+                assert_eq!(unit::decode(Flag::On, &[4], &mut reply), Code::Bad);
+                assert_eq!(Code::try_from(reply.code), Err(5));
+                assert_eq!(Flag::try_from(reply.flags[1]), Err(99));
+                assert_eq!(unsafe { unit::ffi::decode(0, [].as_ptr(), 0, &mut reply) }, 5);
+                assert!(std::panic::catch_unwind(|| unit::decode(Flag::Off, &[], &mut Reply::default())).is_err());
+            }
+            """)?
+        let _ = ar_tool(root, "rustc", ["--edition", "2024", "--deny", "warnings", "-O", "main.rs"])?
+        let _ = ar_tool(root, "$root/main", [])?
     }
 }

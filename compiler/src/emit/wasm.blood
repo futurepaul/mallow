@@ -48,6 +48,7 @@ priv struct WasmProcCtx {
     body: Vec<u8>
     block_offsets: Vec<u32>
     op_ends: Vec<u32>
+    entry_end: u64 = 0
 }
 
 /// The object checker inputs and the source comparison for the same linked bodies.
@@ -721,6 +722,19 @@ priv fn emit_wasm_proc_body(
         }
     }
 
+    // Lowering emits one assertion per enum argument before the user body.
+    // A failed call must leave the shadow stack intact for the next call.
+    if pr.slot_frame_bytes > 0 && pr.is_export && !(pr.kind is .Unsafe) {
+        let remaining = pr.abi_params.filter({ p => p.ty is .Enum { .. } }).len()
+        for oi in 0..pr.blocks[0].op_len.to_u64() {
+            if remaining == 0 { break }
+            if pr.ops[oi] is .CheckAssert { is_static: false, .. } { remaining -= 1 }
+            ctx.entry_end = oi + 1
+        }
+        if remaining != 0 { return .Err("missing enum entry check") }
+        emit_wasm_ops(mut ctx, 0, ctx.entry_end, elided)
+    }
+
     // Allocate shadow stack frame in linear memory with explicit underflow/overflow guard (`unreachable` trap!)
     if pr.slot_frame_bytes > 0 {
         ctx.body.push(mallow.isa.WASM_NOP) // start of checked frame allocation
@@ -1174,7 +1188,10 @@ priv fn emit_wasm_block_ops(mut ctx: WasmProcCtx, bi: u64, elided: Set<u64>) {
     ctx.block_offsets[bi] = ctx.body.len().to_u32()
     let blk = ctx.pr.blocks[bi]
     let s = blk.op_start.to_u64()
-    let e = s + blk.op_len.to_u64()
+    emit_wasm_ops(mut ctx, std.num.max(s, ctx.entry_end), s + blk.op_len.to_u64(), elided)
+}
+
+priv fn emit_wasm_ops(mut ctx: WasmProcCtx, s: u64, e: u64, elided: Set<u64>) {
     for oi in s..e {
         if !elided.contains(oi) {
             let op = ctx.pr.ops[oi].clone()

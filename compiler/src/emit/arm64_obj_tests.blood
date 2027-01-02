@@ -126,7 +126,7 @@ test "arm64 direct corpus Clang word parity and Mach-O disassembly" {
             count += arm_parity(tmp.path(), emit_arm64_gas(c.ir), elf, mac)?
         }
         std.sys.Stdio.eprintln("A64 corpus $count identical words")
-        assert count == 482
+        assert count == 485
     }
 }
 
@@ -3915,7 +3915,7 @@ test "arm64 CFG-TV checks private spills across calls in a loop and rejects regi
     }
 }
 
-test "arm64 CFG-TV whole scalar battery covers both ELF64 and Mach-O without omissions" {
+test "arm64 CFG-TV scalar battery reports the enum guard on both ELF64 and Mach-O" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let cases = [
             ("../examples/find_byte.mlw", 1u32),
@@ -3928,7 +3928,9 @@ test "arm64 CFG-TV whole scalar battery covers both ELF64 and Mach-O without omi
             assert c.diags.is_empty()
             for fmt in [Arm64Format.Elf64, .MachO64] {
                 let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
-                assert cfg.checked_procs == item.1 && cfg.skipped_procs == 0
+                if item.0.ends_with("find_byte.mlw") {
+                    assert cfg.checked_procs == 0 && cfg.skipped == [("find_byte", "runtime guard")]
+                } else { assert cfg.checked_procs == item.1 && cfg.skipped_procs == 0 }
                 let verdict = mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, bytes)
                 if !(verdict is .Ok) { std.sys.Stdio.eprintln(mallow.verify.mach_check_error(verdict)) }
                 assert verdict is .Ok

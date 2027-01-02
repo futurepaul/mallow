@@ -1,0 +1,134 @@
+namespace mallow.emit
+
+priv const ENUM_FFI: str = """
+    target x86_64, arm64, wasm32;
+    enum Dense: u8 { A, B, C }
+    enum Sparse: i32 { Low = -7, Mid = 4, High = 23 }
+    layout Row { tag: Sparse }
+    export proc dense(x: Dense) -> u32 {
+        match x { Dense.A => return 10; Dense.B => return 11; Dense.C => return 12; }
+    }
+    export proc sparse(x: Sparse) -> u32 {
+        match x { Sparse.Low => return 20; Sparse.Mid => return 21; Sparse.High => return 22; }
+    }
+    export proc unused(x: Dense, y: Sparse) -> u32 {
+        slot scratch: [u32; 64];
+        scratch[0] = 30;
+        return scratch[0];
+    }
+    export proc field(row: ptr<Row>) -> u32 {
+        match row.tag { Sparse.Low => return 40; Sparse.Mid | Sparse.High => return 41; }
+    }
+    """
+
+priv const ENUM_CALLS: str = """
+    extern unsigned dense(unsigned char), sparse(int), unused(unsigned char, int), field(const int *);
+    static const int low = -7, mid = 4, high = 23, gap = 5;
+    static int valid(void) {
+        if (dense(0) != 10 || dense(1) != 11 || dense(2) != 12) return 1;
+        if (sparse(-7) != 20 || sparse(4) != 21 || sparse(23) != 22) return 2;
+        if (unused(2, -7) != 30) return 3;
+        return field(&low) != 40 || field(&mid) != 41 || field(&high) != 41;
+    }
+    """
+
+priv fn enum_artifact(src: str, target: mallow.syntax.TargetArch) -> mallow.verify.ArtifactInputs
+    needs { mallow.verify.MwCert, std.sys.Stdio } fails { std.Malformed } {
+    let ws = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource { path: "enums.mlw", src: src.clone() }], .Some(target))
+    assert ws.diags.is_empty() && ws.error_details.is_empty()
+    let .Ok(a) = mallow.verify.artifact_inputs(ws.modules, 0, false) else { fail std.Malformed { at: 0 } }
+    assert mallow.verify.check_artifact(a, a.object) is .Ok
+    std.sys.Stdio.eprintln("${target.name()} enum ${a.coverage.summary()}")
+    a
+}
+
+test "exhaustive matches on selected declared variants retain full CFG-TV coverage" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for tags in ["A, B, C", "A = 3, B = 5, C = 9"] {
+            let src = """
+                target x86_64, arm64, wasm32;
+                enum Kind: u32 { $tags }
+                export proc choose(flag: u32) -> u32 {
+                    lease k: Kind = select(flag == 0, Kind.C, Kind.A);
+                    match k { Kind.A => return 10; Kind.B => return 11; Kind.C => return 12; }
+                }
+                """
+            for target in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
+                let a = enum_artifact(src, target)?
+                assert a.coverage.summary() == "tv: compared 1/1 procs"
+            }
+        }
+    }
+}
+
+test "foreign enum discriminants certify and trap before invalid calls or exhaustive match fallthrough" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_enum_ffi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for target in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
+            let a = enum_artifact(ENUM_FFI, target)?
+            if target is .X86_64 {
+                run_object(a.object, """
+                    ${sigill_harness()}
+                    $ENUM_CALLS
+                    int main(void) {
+                        if (valid()) return 1;
+                        if (!MW_SIGILL(dense(99)) || !MW_SIGILL(sparse(5))) return 2;
+                        if (!MW_SIGILL(unused(99, 4)) || !MW_SIGILL(unused(1, 5))) return 3;
+                        return !MW_SIGILL(field(&gap));
+                    }
+                    """)?
+            } else if target is .Arm64 {
+                std.sys.Fs.write("$dir/unit.o", a.object)?
+                std.sys.write_text("$dir/main.c", """
+                    $ENUM_CALLS
+                    int run(long argc) {
+                        if (argc == 1) return valid();
+                        if (argc == 2) dense(99);
+                        if (argc == 3) sparse(5);
+                        if (argc == 4) field(&gap);
+                        return 100;
+                    }
+                    __asm__(".globl _start; _start: mov x0,#4; mov x1,#0; mov x8,#167; svc #0;"
+                            "ldr x0,[sp]; bl run; mov x8,#93; svc #0");
+                    """)?
+                let _ = ar_tool(dir, "sh", ["-ec", """
+                    ulimit -c 0
+                    clang --target=aarch64-linux-gnu -ffreestanding -O1 -c main.c -o main.o
+                    set -- -m aarch64elf -static -o live main.o unit.o
+                    if command -v ld.lld >/dev/null; then ld.lld "$@"
+                    else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+                    qemu-aarch64-static live
+                    set --
+                    for n in 1 2 3; do
+                        set -- "$@" x
+                        status=0
+                        qemu-aarch64-static live "$@" 2>/dev/null || status=$$?
+                        test "$$status" = 133
+                    done
+                    """])?
+            } else {
+                assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.object) is .Ok
+                std.sys.Fs.write("$dir/unit.wasm", a.object)?
+                let _ = ar_tool(dir, "node", ["-e", """
+                    const assert = require('assert/strict');
+                    const mod = new WebAssembly.Module(require('fs').readFileSync('unit.wasm'));
+                    const { dense, sparse, unused, field, memory } = new WebAssembly.Instance(mod).exports;
+                    assert.deepEqual([0,1,2].map(dense), [10,11,12]);
+                    assert.deepEqual([-7,4,23].map(sparse), [20,21,22]);
+                    assert.equal(unused(2, -7), 30);
+                    const row = new Int32Array(memory.buffer, 4096, 1);
+                    row[0] = 23;
+                    assert.equal(field(4096), 41);
+                    row[0] = 5;
+                    for (const f of [() => dense(99), () => sparse(5), () => unused(1,5), () => field(4096)])
+                        assert.throws(f, WebAssembly.RuntimeError);
+                    // Failed calls must not consume a frame from the 1 MiB memory.
+                    for (let i = 0; i < 4100; ++i) assert.throws(() => unused(99, 4), WebAssembly.RuntimeError);
+                    assert.equal(unused(2, 4), 30);
+                    """])?
+            }
+        }
+    }
+}

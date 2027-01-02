@@ -88,6 +88,8 @@ priv struct ProcLowerer {
     const_args: Set<u32> = Set.new()
     // Names of arrays that an inlined body received without `mut`.
     read_only: Set<str> = Set.new()
+    // SSA values known to be declared variants, including checked ABI inputs.
+    valid_enums: Set<u32> = Set.new()
     match_notes: Vec<MatchLoweringNote> = []
     diags: Vec<mallow.diag.Diag>
 }
@@ -394,12 +396,21 @@ priv fn lower_proc(
         lo.block_labels[0] = "bounded($fuel)"
     }
 
-    // Narrow enum arguments can arrive with unspecified ABI high bits.
+    // Normalize unspecified ABI high bits before checking the declared domain.
+    // Runtime checks lower to ud2, brk #1 or unreachable on the three CPUs.
     for p in abi_params {
-        if p.ty is .Enum { .. } && p.ty.is_narrow_storage() {
-            let dst = alloc_like(mut lo, p.val, p.name, p.ty)
-            emit_op(mut lo, .Cast { dst, src: p.val, to_ty: p.ty.clone() })
-            lo.locals.insert(p.name.clone(), dst)
+        let .Enum { name, repr } = p.ty else { continue }
+        let value = p.val
+        if p.ty.is_narrow_storage() {
+            value = alloc_like(mut lo, p.val, p.name, p.ty)
+            emit_op(mut lo, .Cast { dst: value, src: p.val, to_ty: p.ty.clone() })
+            lo.locals.insert(p.name.clone(), value)
+        }
+        if pr.is_export && !(pr.kind is .Unsafe) && !target.is_gpu() {
+            let .Some(ei) = lo.index.enum_by_name.get_cloned(name) else { continue }
+            let tags = lo.index.enums[ei].variants.values()
+            check_enum_tags(mut lo, value, repr, tags)
+            let _ = lo.valid_enums.insert(value.idx)
         }
     }
 
@@ -678,6 +689,13 @@ priv fn emit_op(mut lo: ProcLowerer, move op: IrOp) {
             }
         }
         if op is .Const { dst, value, ty, .. } && integer_scalar(ty) { lo.known.insert(dst.idx, value) }
+        if op is .Copy { dst, src } && lo.valid_enums.contains(src.idx) {
+            let _ = lo.valid_enums.insert(dst.idx)
+        }
+        if op is .Select { dst, true_val, false_val, .. }
+            && lo.valid_enums.contains(true_val.idx) && lo.valid_enums.contains(false_val.idx) {
+            let _ = lo.valid_enums.insert(dst.idx)
+        }
         lo.block_ops[bi].push(move op)
         lo.block_spans[bi].push(lo.cur_span)
     }
@@ -2141,6 +2159,56 @@ priv fn lower_match_int(
     lo.cur_bb = merge
 }
 
+priv fn enum_compare(mut lo: ProcLowerer, value: ValId, repr: mallow.syntax.PrimType,
+    op: mallow.syntax.BinOp, bits: i64) -> ValId {
+    let tag = alloc_val(mut lo, "enum_tag", val_type(lo, value), false)
+    emit_op(mut lo, .Const { dst: tag, value: bits, ty: .Prim(repr), float_text: "" })
+    let dst = alloc_val(mut lo, "enum_test", .Prim(.Bool), false)
+    emit_op(mut lo, .BinOp { dst, op, lhs: value, rhs: tag })
+    dst
+}
+
+// Keep the boolean tree shallow even for a large sparse enum.
+priv fn enum_any(mut lo: ProcLowerer, value: ValId, repr: mallow.syntax.PrimType, tags: [i64]) -> ValId {
+    if tags.len() == 1 { return enum_compare(mut lo, value, repr, .Eq, tags[0]) }
+    let mid = tags.len() / 2
+    let lhs = enum_any(mut lo, value, repr, tags[..mid])
+    let rhs = enum_any(mut lo, value, repr, tags[mid..])
+    let dst = alloc_val(mut lo, "enum_any", .Prim(.Bool), false)
+    emit_op(mut lo, .BinOp { dst, op: .Or, lhs, rhs })
+    dst
+}
+
+priv fn check_enum_tags(mut lo: ProcLowerer, value: ValId, repr: mallow.syntax.PrimType, tags: [i64]) {
+    let cond = if tags.is_empty() {
+        let never = alloc_val(mut lo, "empty_enum", .Prim(.Bool), false)
+        emit_op(mut lo, .Const { dst: never, value: 0, ty: .Prim(.Bool), float_text: "" })
+        never
+    } else {
+        let signed = is_signed_scalar(.Prim(repr))
+        let low = tags[0]
+        let high = low
+        for k in tags {
+            if (if signed { k < low } else { k.to_u64() < low.to_u64() }) { low = k }
+            if (if signed { k > high } else { k.to_u64() > high.to_u64() }) { high = k }
+        }
+        // Freezing rejects duplicate discriminants. Count the span without
+        // overflowing on signed intervals crossing zero or the full u64 range.
+        if tags.len() == 1 || high.to_u64().wrapping_sub(low.to_u64()) != tags.len() - 1 {
+            enum_any(mut lo, value, repr, tags)
+        } else if !signed && low == 0 {
+            enum_compare(mut lo, value, repr, .Le, high)
+        } else {
+            let lhs = enum_compare(mut lo, value, repr, .Ge, low)
+            let rhs = enum_compare(mut lo, value, repr, .Le, high)
+            let dst = alloc_val(mut lo, "enum_range", .Prim(.Bool), false)
+            emit_op(mut lo, .BinOp { dst, op: .And, lhs, rhs })
+            dst
+        }
+    }
+    emit_op(mut lo, .CheckAssert { cond, is_static: false })
+}
+
 priv fn lower_match(
     mut lo: ProcLowerer,
     subject: mallow.syntax.ExprId,
@@ -2201,8 +2269,8 @@ priv fn lower_match(
         })
     }
 
-    // Each alternative branches to the same arm body. Exhaustiveness
-    // makes the final arm unconditional, even without an explicit wildcard.
+    // A foreign field or slice element may have an undeclared discriminant.
+    // On fallthrough only the final arm's patterns can still be valid.
     let before = lo.locals.clone()
     let carried: Vec<str> = []
     for var in assigned {
@@ -2214,13 +2282,14 @@ priv fn lower_match(
         let arm = arms[i]
         lo.cur_span = arm.span
         let body_bb = new_block(mut lo, "match_arm")
+        if i + 1 == arms.len() && !wildcard && !lo.target.is_gpu() && !lo.valid_enums.contains(value.idx) {
+            let tags = arm.patterns.map { pat => lo.index.enum_values.get_cloned(pat) ?? 0 }
+            check_enum_tags(mut lo, value, repr, tags)
+        }
         for pat in arm.patterns {
             if i + 1 == arms.len() { break }
-            let tag = alloc_val(mut lo, pat, .Enum { name: name.clone(), repr }, false)
             let bits = lo.index.enum_values.get_cloned(pat) ?? 0
-            emit_op(mut lo, .Const { dst: tag, value: bits, ty: .Prim(repr), float_text: "" })
-            let cond = alloc_val(mut lo, "match_eq", .Prim(.Bool), false)
-            emit_op(mut lo, .BinOp { dst: cond, op: .Eq, lhs: value, rhs: tag })
+            let cond = enum_compare(mut lo, value, repr, .Eq, bits)
             let next = new_block(mut lo, "match_next")
             emit_edge_args(mut lo, lo.cur_bb, body_bb, .CondTrue(cond), [])
             emit_edge_args(mut lo, lo.cur_bb, next, .CondFalse(cond), [])
@@ -3843,6 +3912,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                     }
                     let dst = alloc_val(mut lo, key, .Enum { name: ename.clone(), repr }, false)
                     emit_op(mut lo, .Const { dst, value: ev, float_text: "", ty: .Prim(repr) })
+                    let _ = lo.valid_enums.insert(dst.idx)
                     return dst
                 }
                 // GPU builtin coordinate: `global_id.x`, `local_id.x`, `group_id.x`, `workgroup_size.x`

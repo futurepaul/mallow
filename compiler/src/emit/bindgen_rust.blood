@@ -76,20 +76,22 @@ priv fn rust_prim(pt: mallow.syntax.PrimType) -> str {
     if pt is .Void { "()" } else { pt.name() }
 }
 
-// Element labels are Mallow type spellings.
-priv fn rust_element(label: str) -> str {
-    if index_element(label) is .Some(index) { return rust_element(index.0) }
-    if array_element(label) is .Some(a) { return "[${rust_element(a.0)}; ${a.1}]" }
+// Foreign memory can contain any bits, including inside arrays and layouts.
+// Only safe by-value wrappers construct Rust enum values.
+priv fn rust_element(idx: mallow.ir.ModuleIndex, label: str) -> str {
+    if index_element(label) is .Some(index) { return rust_element(idx, index.0) }
+    if array_element(label) is .Some(a) { return "[${rust_element(idx, a.0)}; ${a.1}]" }
     if mallow.syntax.PrimType.parse(label) is .Some(pt) { return rust_prim(pt) }
+    if idx.enum_by_name.get_cloned(label) is .Some(i) { return rust_prim(idx.enums[i].repr) }
     rust_ident(label)
 }
 
-priv fn rust_field(ty: mallow.ir.IrType) -> str {
+priv fn rust_field(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType) -> str {
     match ty {
         // Only unsafe modules store addresses. Keep the words, not the types.
         .Ptr { .. } => "u64"
         .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => "[u64; 2]"
-        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => rust_element(ty.display())
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => rust_element(idx, ty.display())
     }
 }
 
@@ -131,23 +133,32 @@ priv fn emit_rust_struct(mut out: str, name: str, repr: str, fields: Vec<(str, s
     out.push("        }\n    }\n}\n")
 }
 
-priv fn emit_rust_enum(mut out: str, en: mallow.ir.FrozenEnum) {
+priv fn emit_rust_enum(mut out: str, idx: mallow.ir.ModuleIndex, en: mallow.ir.FrozenEnum) {
     let name = rust_ident(en.name)
     let repr = rust_prim(en.repr)
     out.push("\n/// Mallow enum `${en.name}`.\n")
     let variants = sort_enum_variants(en.variants)
     if variants.is_empty() {
-        out.push("#[repr(transparent)]\n#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]\npub struct $name(pub $repr);\n")
-        return
+        out.push("#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]\npub enum $name {}\n")
+    } else {
+        let initial: u64 = 0
+        for i in 0..variants.len() { if variants[i].1 == 0 { initial = i } }
+        out.push("#[repr($repr)]\n#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]\npub enum $name {\n")
+        for i in 0..variants.len() {
+            if i == initial { out.push("    #[default]\n") }
+            out.push("    ${rust_ident(variants[i].0)} = ${binding_literal(en.repr, variants[i].1)},\n")
+        }
+        out.push("}\n")
     }
-    let initial: u64 = 0
-    for i in 0..variants.len() { if variants[i].1 == 0 { initial = i } }
-    out.push("#[repr($repr)]\n#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]\npub enum $name {\n")
-    for i in 0..variants.len() {
-        if i == initial { out.push("    #[default]\n") }
-        out.push("    ${rust_ident(variants[i].0)} = ${binding_literal(en.repr, variants[i].1)},\n")
+    let raw = rust_param(idx, "raw")
+    out.push("impl ::core::convert::TryFrom<$repr> for $name {\n    type Error = $repr;\n")
+    out.push("    fn try_from($raw: $repr) -> ::core::result::Result<Self, $repr> {\n        match $raw {\n")
+    for v in variants {
+        out.push("            ${binding_literal(en.repr, v.1)} => ::core::result::Result::Ok(Self::${rust_ident(v.0)}),\n")
     }
-    out.push("}\n")
+    let full = (en.repr is .U8 | .I8 && variants.len() == 256) || (en.repr is .U16 | .I16 && variants.len() == 65536)
+    if !full { out.push("            _ => ::core::result::Result::Err($raw),\n") }
+    out.push("        }\n    }\n}\n")
 }
 
 priv fn emit_rust_layout(mut out: str, idx: mallow.ir.ModuleIndex, fl: mallow.ir.FrozenLayout) {
@@ -157,7 +168,7 @@ priv fn emit_rust_layout(mut out: str, idx: mallow.ir.ModuleIndex, fl: mallow.ir
     let fields: Vec<(str, str)> = []
     out.push("\n/// Mallow layout `${fl.name}`.\n")
     if shape.exact || packed {
-        for f in fl.fields { fields.push((rust_ident(f.name), rust_field(f.ty))) }
+        for f in fl.fields { fields.push((rust_ident(f.name), rust_field(idx, f.ty))) }
     } else {
         out.push("///\n/// Rust cannot place these packed fields, so read them from `bytes`:\n")
         for f in fl.fields { out.push("/// - `${f.name}: ${f.ty.display()}` at offset ${f.offset}, ${f.size} bytes\n") }
@@ -177,21 +188,21 @@ priv fn emit_rust_layout(mut out: str, idx: mallow.ir.ModuleIndex, fl: mallow.ir
 }
 
 // Parameter types of the external call. A handle takes two of them.
-priv fn rust_pointer(ty: mallow.ir.IrType) -> str {
+priv fn rust_pointer(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType) -> str {
     let (elem, is_mut): (str, bool) = match ty {
         .Ptr { target_name, is_mut, is_bare } => {
-            (if is_bare { "::core::ffi::c_void" } else { rust_element(target_name) }, is_mut)
+            (if is_bare { "::core::ffi::c_void" } else { rust_element(idx, target_name) }, is_mut)
         }
-        .Pool { layout_name, is_mut } => (rust_element(layout_name), is_mut)
+        .Pool { layout_name, is_mut } => (rust_element(idx, layout_name), is_mut)
         .Slice { elem_label, is_mut, .. } | .Vram { elem_label, is_mut, .. }
-        | .Buffer { elem_label, is_mut, .. } => (rust_element(elem_label), is_mut)
-        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => return rust_element(ty.display())
+        | .Buffer { elem_label, is_mut, .. } => (rust_element(idx, elem_label), is_mut)
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => return rust_element(idx, ty.display())
     }
     if is_mut { "*mut $elem" } else { "*const $elem" }
 }
 
-priv fn rust_return(pr: mallow.ir.IrProc) -> str {
-    if pr.ret_ty is .Prim(.Void) { "" } else { " -> ${rust_pointer(pr.ret_ty)}" }
+priv fn rust_return(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> str {
+    if pr.ret_ty is .Prim(.Void) { "" } else { " -> ${rust_pointer(idx, pr.ret_ty)}" }
 }
 
 priv fn emit_rust_requires(mut out: str, pr: mallow.ir.IrProc, indent: str, note: str) {
@@ -222,7 +233,7 @@ priv fn rust_guard_term(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, atom: 
     }
 }
 
-priv fn emit_rust_extern(mut out: str, pr: mallow.ir.IrProc, trusted: Option<str>) {
+priv fn emit_rust_extern(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, trusted: Option<str>) {
     out.push("\n        /// Mallow export `${pr.name}`.")
     if trusted is .Some(name) {
         out.push(" It has no safe wrapper: ")
@@ -238,13 +249,13 @@ priv fn emit_rust_extern(mut out: str, pr: mallow.ir.IrProc, trusted: Option<str
     let params: Vec<str> = []
     for p in pr.abi_params {
         if p.ty.is_fat_handle() {
-            params.push("ptr_${p.name}: ${rust_pointer(p.ty)}")
+            params.push("ptr_${p.name}: ${rust_pointer(idx, p.ty)}")
             params.push("len_${p.name}: u64")
         } else {
-            params.push("arg_${p.name}: ${rust_pointer(p.ty)}")
+            params.push("arg_${p.name}: ${rust_pointer(idx, p.ty)}")
         }
     }
-    out.push("        pub fn ${rust_ident(pr.name)}(${std.text.join(params, ", ")})${rust_return(pr)};\n")
+    out.push("        pub fn ${rust_ident(pr.name)}(${std.text.join(params, ", ")})${rust_return(idx, pr)};\n")
 }
 
 // References must satisfy every memory precondition of the export.
@@ -262,31 +273,39 @@ priv fn emit_rust_wrapper(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.i
         let name = rust_param(idx, p.name)
         match p.ty {
             .Ptr { target_name, is_mut, .. } => {
-                params.push("$name: ${if is_mut { "&mut " } else { "&" }}${rust_element(target_name)}")
+                params.push("$name: ${if is_mut { "&mut " } else { "&" }}${rust_element(idx, target_name)}")
                 args.push(name)
             }
             .Pool { layout_name: elem, is_mut } | .Slice { elem_label: elem, is_mut, .. }
             | .Vram { elem_label: elem, is_mut, .. } | .Buffer { elem_label: elem, is_mut, .. } => {
-                params.push("$name: ${if is_mut { "&mut " } else { "&" }}[${rust_element(elem)}]")
+                params.push("$name: ${if is_mut { "&mut " } else { "&" }}[${rust_element(idx, elem)}]")
                 args.push("$name.${if is_mut { "as_mut_ptr" } else { "as_ptr" }}()")
                 args.push("$name.len() as u64")
             }
-            .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => {
-                params.push("$name: ${rust_pointer(p.ty)}")
+            .Enum { name: en, repr } => {
+                params.push("$name: ${rust_ident(en)}")
+                args.push("$name as ${rust_prim(repr)}")
+            }
+            .Prim(_) | .Index { .. } | .Layout(_) | .Array { .. } => {
+                params.push("$name: ${rust_pointer(idx, p.ty)}")
                 args.push(name)
             }
         }
     }
     let name = rust_ident(pr.name)
     out.push("\n/// Safe wrapper for the Mallow kernel `${pr.name}`.\n")
-    if !features.is_empty() || !pr.requires_preds.is_empty() { out.push("///\n/// # Panics\n") }
+    if !features.is_empty() || !pr.requires_preds.is_empty() || pr.ret_ty is .Enum { .. } { out.push("///\n/// # Panics\n") }
     if !features.is_empty() { out.push("/// If the CPU lacks one of: ${std.text.join(features, ", ")}.\n") }
     if !pr.requires_preds.is_empty() {
         if !features.is_empty() { out.push("///\n") }
         out.push("/// Unless the caller ensures:\n")
         for pred in pr.requires_preds { out.push("/// - `${guard_text(pr, pred)}`\n") }
     }
-    out.push("pub fn $name(${std.text.join(params, ", ")})${rust_return(pr)} {\n")
+    let ret = if pr.ret_ty is .Enum { name: en, .. } {
+        out.push("/// Panics if the kernel returns an invalid $en discriminant.\n")
+        " -> ${rust_ident(en)}"
+    } else { rust_return(idx, pr) }
+    out.push("pub fn $name(${std.text.join(params, ", ")})$ret {\n")
     if !features.is_empty() {
         let arch = if pr.target is .Arm64 { "aarch64" } else { "x86" }
         let checks: Vec<str> = []
@@ -297,7 +316,11 @@ priv fn emit_rust_wrapper(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.i
         out.push("    assert!(${guard.0}, \"Mallow kernel `${pr.name}` requires `${guard.1}`\");\n")
     }
     out.push("    // SAFETY: each pointer and length comes from a live reference, and `&mut` excludes aliases.\n")
-    out.push("    unsafe { ffi::$name(${std.text.join(args, ", ")}) }\n}\n")
+    let call = "unsafe { ffi::$name(${std.text.join(args, ", ")}) }"
+    if pr.ret_ty is .Enum { name: en, .. } {
+        out.push("    ${rust_ident(en)}::try_from($call).expect(\"invalid $en discriminant from $name\")\n")
+    } else { out.push("    $call\n") }
+    out.push("}\n")
 }
 
 /// Rust 2024 bindings for one or more verified modules. The file works as a
@@ -317,8 +340,9 @@ pub fn emit_rust_bindings(set: BindingSet, trusted: Map<str, str>, opts: RustBin
         // Only kernels whose memory requirements Rust references satisfy get safe
         // wrappers. The proof does not establish that the archive
         // matches these bindings (compare `MW_ABI_FINGERPRINT_*` with the archive's
-        // `__mw_abi_*` symbols), what a kernel computes, and that the enum and bool values
-        // it writes are valid, which the Mallow type checker enforces.
+        // `__mw_abi_*` symbols), what a kernel computes, or whether
+        // bool values are valid. Enum storage uses integers. Safe wrappers check enum
+        // results with TryFrom, which also decodes fields and slice elements.
         // `ffi` has the raw functions, including the unsafe and `io` ones.
 
         #[allow(unused_imports)]
@@ -336,7 +360,7 @@ pub fn emit_rust_bindings(set: BindingSet, trusted: Map<str, str>, opts: RustBin
             body.push("pub const ${rust_ident(c.name)}: ${rust_prim(c.ty)} = ${binding_literal(c.ty, c.bits)};\n")
         }
     }
-    for en in idx.enums { emit_rust_enum(mut body, en) }
+    for en in idx.enums { emit_rust_enum(mut body, idx, en) }
     for fl in idx.layouts { emit_rust_layout(mut body, idx, fl) }
 
     let upper: Set<str> = Set.new()
@@ -349,7 +373,7 @@ pub fn emit_rust_bindings(set: BindingSet, trusted: Map<str, str>, opts: RustBin
         body.push("/// Object symbol: `__mw_abi_${pr.name}_${compute_proc_abi_hash(ir, pr)}`.\n")
         body.push("pub const MW_ABI_FINGERPRINT_$label: u64 = 0x${compute_proc_abi_hash(ir, pr)};\n")
         let fault = trusted.get_cloned(pr.name)
-        emit_rust_extern(mut calls, pr, fault)
+        emit_rust_extern(mut calls, idx, pr, fault)
         if fault.is_none() && rust_safe_wrapper(pr) {
             emit_rust_wrapper(mut wrappers, idx, pr, set.features.get_cloned(pr.name) ?? [])
         }

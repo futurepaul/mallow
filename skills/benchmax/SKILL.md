@@ -29,7 +29,7 @@ Read [Mallow](../mallow/SKILL.md) for syntax and ISA rules. Count dispatch, tail
 
 ## 3. Change one call site
 
-Keep the app, CLI and public API intact. Show the dispatcher, kernel, binding and build rule. Mark generated files separately. Build in a fresh directory and stop on any failed command. For ELF, certify and emit the C interface together. Require `--require-tv-all` for eligible CPU kernels, including scalar loops. Omit it only when the report explains why comparison is unsupported.
+Keep the app, CLI and public API intact. Show the dispatcher, kernel, binding and build rule. Mark generated files separately. Build in a fresh directory and stop on any failed command. For ELF, certify and emit the C interface together. Require `--require-tv-all` for eligible x86-64, ARM64, Wasm32 and PTX kernels. Omit it only when the report explains why comparison is unsupported.
 
 ```sh
 mallow fmt --check kernel.mlw
@@ -51,31 +51,38 @@ mallow bindgen --blood --namespace app.kernels --service Kernels --lib kernel -o
 mallow bindgen --rust --lib kernel -o bindings.rs kernel.mlw
 ```
 
-For PTX, load the checked text and [encode the actual launch](../mallow/references/targets.md#check-one-exact-launch) with grid size, addresses, element counts and scalar bits. Changing any of them requires a new check.
+For PTX on `main`, load the checked text and [encode the actual launch](../mallow/references/targets.md#check-one-exact-launch) with grid size, addresses, element counts and scalar bits. Changing any of them requires a new check.
 
 ```sh
 mallow check --assumptions gpu.mlw
-mallow build --deny-unsafe --emit ptx -o gpu.ptx gpu.mlw
+mallow build --deny-unsafe --require-tv-all --emit ptx -o gpu.ptx gpu.mlw
 mallow verify gpu.ptx --against gpu.mlw --launch grid.ptl1
 ```
 
 ## 4. Show the proof boundary
 
-- Save stdout and stderr. Require Lean acceptance and `0 trust boundaries` from `--assumptions`. Record `tv: compared N/M procs`, names and every skip reason. PTX has no CFG-TV.
-- [Lean checks](../../docs/verification.md) memory safety and, where compared, scalar control flow, addresses and values against IR. SIMD lane values, floating-point arithmetic and GPU results need differential tests. The host, linker and GPU driver remain trusted.
+- Save stdout and stderr. Require Lean acceptance and `0 trust boundaries` from `--assumptions`. Record `tv: compared N/M procs`, names and every skip reason.
+- [Lean checks](../../docs/verification.md) memory safety and compares eligible code against IR, including native integer SIMD and supported scalar IEEE-754 operations. Test the algorithm, packed float SIMD and approximate GPU math independently. The host, linker and GPU driver remain trusted.
 - At dispatch, check live allocations, true lengths **in elements**, writable slices disjoint from all others, alignment and every `requires`. Keep buffers alive through completion. Check all CPU features (x86 CPUID and OS vector state) or GPU capability and launch limits. PTX needs 16-byte buffer alignment. Fall back before the call if any precondition fails.
 
 ## 5. Fail publicly once
 
 In a fresh temporary directory, copy the same kernel and remove `{km} {z}` from a masked tail load or change `i < n` to `i <= n`. Repeat the strict build. Save the mutation, bounds diagnostic, nonzero exit and evidence that **no object exists**. A stale object or unrelated failure fails this check. Never link after a failed build.
 
-Also make an in-bounds wrong answer (e.g. subtract instead of add). Require it to certify and the output test to catch it. Discard both mutations. Rebuild and verify the safe version.
+Also make an in-bounds wrong answer **in the source** (e.g. subtract instead of add). Require the changed source to certify and the output test to catch it. Changing only the object against the original addition IR would fail CFG-TV. Discard both mutations. Rebuild and verify the safe version.
 
 ## 6. Require zero bytes different
 
 Compare stock, automatic dispatch and forced fallback (`MALLOW_<APP>=0`, or `MALLOW=0` for a global switch). Also disable the target feature and exercise automatic fallback. Trace the selected path separately from program output. Confirm the hot loop ran on the chosen target.
 
 Check exit status, stdout, result files and returned bytes against stock. Include the real workload, held-out corpus, empty, rare, absent and dense matches, short reads and an unterminated last record. Test misaligned offsets and lengths `0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65` plus `W-1, W, W+1` for each vector width. Reject any drift.
+
+### Optional: Pure `.wasm` Oracle & Universal Bit-Exact Proof
+
+1. Copy the pure Rust, Blood or C loop into a closed scalar Wasm module. Keep the original fallback active while tuning and timing Mallow candidates. The [Rust recipe](../../examples/wasm_oracle_demo/build.sh) uses `rustc --crate-type cdylib --target wasm32-unknown-unknown -C opt-level=2 -C jump-tables=no ref.rs -o ref.wasm`.
+2. On `main`, run `mallow import-wasm ref.wasm --export blend_ref --export html_classify_ref -o RefWasm.lean` and `mallow export-lean --target x86_64 --emit elf kernels.mlw -o OracleX86.lean`. Repeat the export for each eligible target.
+3. Follow [Equiv.lean](../../examples/wasm_oracle_demo/Equiv.lean) to prove the exported trace matches the imported bytes for **all inputs**. Record assumptions and run the proof in Lean. Generating the files alone proves no equivalence.
+4. For deterministic `f32`/`f64` physics, pin rounding, fusion, subnormal and NaN behavior. The [`f32` Euler proof](../../examples/deterministic_sim/README.md) covers x86-64, ARM64, Wasm32 and PTX. Keep the parity tests and timings.
 
 ## 7. Time the whole app
 

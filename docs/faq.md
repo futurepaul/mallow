@@ -12,25 +12,29 @@ Keep the [Rust, C or Blood app](../examples/interop/README.md). Pick the instruc
 
 No. The [v0.1.0 downloads](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) are about 6 MB for Linux x86-64 and 7 MB for Apple Silicon macOS, compressed. The compiled Lean checker runs inside `mallow`. Your kernel doesn't link it.
 
-Linux needs glibc 2.36 or newer and `libgmp.so.10`. The macOS 15+ archive [includes GMP](../THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases). [Building from source](../README.md#build-from-source) or working on proofs takes Lean 4.37.0.
+Linux needs glibc 2.36 or newer and `libgmp.so.10`. The macOS 15+ archive [includes GMP](../THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases). [Building from source](../README.md#build-from-source) or working on proofs takes Lean 4.37.0. The proofs and commands below describe `main`, including additions since v0.1.0.
 
 ## What's in the trusted computing base (TCB)? What if the compiler or Lean has a bug?
 
-A bad register allocation can turn a safe load into an overread. Lean checks the [ELF](../lean/MallowCert/Object.lean) or [Mach-O](../lean/MallowCert/Arm64Object.lean) bytes against the policy. Neither the register allocator nor the front end gets to vouch for that load.
+Mallow's compiler is written in Blood. A bad register allocation can turn a safe load into an overread. Lean checks the [ELF](../lean/MallowCert/Object.lean) or [Mach-O](../lean/MallowCert/Arm64Object.lean) against the policy before Mallow writes it. That keeps code generation, register allocation and object construction outside the safety trust boundary.
 
-You still trust the front end to read the source and extract the right policy. You trust Lean's kernel, compiler and runtime, and the [`MallowCert` machine models](verification.md#the-theorems). If the model gets an instruction wrong, Lean proves a property of the wrong machine. The [full list](verification.md#trusted-computing-base) includes the C bridge, file writer, linker, loader, hardware, foreign code and caller.
+You trust the front end and policy serializer, Lean's kernel, compiler and runtime, and the [machine models](verification.md#the-theorems). If the model gets an instruction wrong, Lean proves a property of the wrong machine. The [full list](verification.md#trusted-computing-base) includes the C bridge, file writer, linker, loader, hardware, foreign code and caller.
 
-[CFG-TV](../lean/MallowCert/Core/CfgTv.lean) separately compares scalar control flow, addresses and values against the compiler's IR on x86-64, ARM64 and Wasm32. You trust the IR serializer. Read `--tv-report`. Use `--require-tv-all` to fail on a skipped procedure.
+[CFG-TV](../lean/MallowCert/Core/CfgTv.lean) separately compares eligible x86-64, ARM64, Wasm32 and PTX procedures with the compiler's IR. You trust the IR serializer. Read `--tv-report` and use `--require-tv-all` to fail on a skip.
 
-The [13 audits](../README.md#proof-audits) plus [Spec](../lean/MallowCert/Spec.lean) and [BumperCars](../examples/lean_spec_demo/BumperCars.lean) cover **24,918 environment theorems**, including Lean-generated helpers. **0 `sorry`**, [**0 `bv_decide`**](../lean/ratchet.txt). Allowed axioms are `[propext, Classical.choice, Quot.sound]`.
+The [17 audits and four demos](../README.md#proof-audits) cover **27,553 + 527 = 28,080 environment theorems**, including Lean-generated helpers. **0 `sorry`**, [**0 `bv_decide`**](../lean/ratchet.txt). Allowed axioms are `[propext, Classical.choice, Quot.sound]`.
 
 ## Does Lean prove my loop computes the right answer?
 
-No. Replace `vpaddb` with `vpsubb`. Both certify. Give them 2 and 1. You get 3 from the first and 1 from the second.
+You can prove it against a specification. The automatic checks alone will happily certify `vpsubb` if you write it in place of `vpaddb`. With inputs 2 and 1, your parity test catches 1 where you wanted 3. If the compiler makes that swap behind your back, [CFG-TV rejects it](../compiler/src/emit/x86_cfg_tv_tests.blood).
 
-[Lean checks](verification.md#target--property) bounds and read-only memory. CPU and Wasm loops can opt into termination with `bounded(fuel)`. GPU kernels get termination, matching barriers and race checks within the reported scope. Even `tv: compared 1/1 procs` leaves SIMD lane values and floating-point arithmetic to your tests.
+CFG-TV checks [native integer SIMD](../lean/MallowCert/Core/Simd.lean) by default and [scalar IEEE-754](../lean/MallowCert/Core/Ieee754.lean) on all four comparison targets. Keep [diffing the bytes](../pkg/paint/README.md#bit-exact-verification), especially for packed floating-point SIMD and approximate GPU math.
 
-Keep the plain Rust, C or Blood version. [Fuzz both and diff the bytes](../pkg/paint/README.md#bit-exact-verification). For eligible x86-64 procedures, `mallow export-lean` lets you [prove trace refinement against your own spec](../examples/lean_spec_demo/README.md#what-the-theorem-says).
+To prove the algorithm, run `mallow export-lean` for eligible x86-64, ARM64, Wasm32 or PTX code. Prove its trace matches [your spec](../examples/lean_spec_demo/CrossTarget.lean) or use `mallow import-wasm` to [turn your pure fallback's Wasm bytes into the spec](../examples/wasm_oracle_demo/README.md). The [Euler demo](../examples/deterministic_sim/README.md) proves 0 ULP across all four targets for separately rounded `f32` steps with gradual underflow and no NaN intermediates or results.
+
+## Can I limit a guest's effects and running time?
+
+On x86-64, ARM64 and Wasm32, `--hermetic` rejects writable globals, externs, I/O and `unsafe`. Add `bounded(fuel)` for termination across non-recursive internal calls. [Process isolation](verification.md#bounded-and-hermetic-guests) is a separate job.
 
 ## How fast is certification? Doesn't formal verification take hours?
 
@@ -42,13 +46,13 @@ mallow build --deny-unsafe --timings --emit elf examples/hello_add_bytes.mlw -o 
 
 A 17,700-line Tensor Core PTX attention kernel builds with its memory-safety proof in **1.3 s**. The first version passed and gave wrong answers. Comparing it with the one-token reference caught that.
 
-Compiling and certifying 155 browser engine modules took **about 20 s** cold, in parallel, on a Ryzen 9 9950X3D. That's the engine build alone. Lean checked its machine code for memory safety.
+[Use your brian](https://github.com/futurepaul/brian). Compiling and checking all **155 browser engine modules** took **about 20 seconds** cold, in parallel, on a Ryzen 9 9950X3D. A fresh Debian 13 container took **49 seconds** from clone to first page, including downloading Mallow and Blood. The 155 certificates establish memory safety of the engine's machine code. Browser correctness and Blood host security are outside their scope.
 
 ## What does the caller still have to uphold?
 
 Keep the buffers live through completion. Pass true lengths **in elements**. Keep each writable slice disjoint from every other argument. Check the declared CPU features before dispatch.
 
-On the GPU, [meet every `requires`](../skills/mallow/references/targets.md#what-the-host-must-do), including scalar clauses. Order separate dispatches. Align every PTX buffer to 16 bytes. `--assumptions` flags vector accesses with `requires_align16`. It omits scalar clauses.
+A violated `requires` on a safe x86-64, ARM64 or Wasm32 export [traps before any store, call or normal return](verification.md#requires-at-the-boundary). On the GPU, [meet every `requires`](verification.md#requires-at-the-boundary), including scalar clauses. Order separate dispatches. Align every PTX buffer to 16 bytes. `--assumptions` flags vector accesses with `requires_align16`. It omits scalar clauses.
 
 `ptx-race: per-goal witness only` means different checks can pass on different launches. A bounded proof covers up to three workgroups. For either, [check the exact grid, buffers and scalars](../skills/mallow/references/targets.md#check-one-exact-launch) you intend to use.
 
@@ -60,19 +64,17 @@ Use `--require-ptx-race-static` on `build` or `check` to reject both scopes. It 
 
 ## Why not stay on the CPU? Why PTX, SPIR-V, Metal and WGSL too?
 
-For one cold search, stay on the CPU. [`bgrep`](../benchmarks/bgrep/README.md#cumulative-stream-summary--crossover-query-count) needed **43 queries** to pay for CUDA startup, JIT and upload.
+For one cold search, stay on the CPU. With [`bgrep` on an RTX 5070 Ti](../benchmarks/bgrep/README.md#all-legal-grids), it took **58 queries** to pay for CUDA startup, JIT and upload. With 48.01 MiB resident, an absent search took **0.096 ms**. The 200-query stream beat warm Ryzen AVX-512 by **3.45×** including startup and upload, with **0 bytes different**.
 
-With 48.01 MiB already in RTX 5070 Ti VRAM, an absent search took **0.104 ms** against **2.241 ms** on warm Ryzen 9 9950X3D AVX-512. **21.58×** for that search. **0 bytes different** over 200 interleaved queries.
-
-[One source file](../skills/mallow/examples/gpu_add.mlw) builds for all four formats. They share [global and shared-memory race checks](../lean/MallowCert/Core/RaceFree.lean). [Drop a barrier here](../benchmarks/ptx_pingpong/README.md#static-race-checks) and Lean reports a write race before you get any PTX. SPIR-V, Metal and WGSL take a [smaller subset](../skills/mallow/references/targets.md#portable-gpu-subset). Lean checks [PTX text](../lean/MallowCert/PtxAudit.lean), SPIR-V bytes or shader source. You trust the downstream compiler and driver.
+[One source file](../skills/mallow/examples/gpu_add.mlw) builds for all four formats. They share [race checks](../lean/MallowCert/Core/RaceFree.lean). PTX can prove XOR swizzles and quotient/remainder tile grids [under layout and overflow bounds](verification.md#write-and-read-write-races). SPIR-V, Metal and WGSL accept a smaller language with up to 32 [`u32` or `f32` scalar parameters](../lean/MallowCert/Core/GpuScalar.lean). Lean checks the PTX text, SPIR-V bytes or shader source. You trust the downstream compiler and driver.
 
 ## What about Spectre and constant-time code?
 
-Change only the `secret` inputs of an eligible x86-64 or ARM64 procedure. [Lean proves](../lean/MallowCert/Core/ConstTime.lean) the branch decisions, memory addresses and operands to variable-latency division stay the same. Speculative execution and other microarchitectural leakage are outside the model. No Spectre guarantee.
+Change only the `secret` inputs of an eligible x86-64, ARM64 or Wasm32 procedure. [Lean proves](../lean/MallowCert/Core/ConstTime.lean) the branch decisions, memory addresses and operands to variable-latency division stay the same. For [Wasm](../lean/MallowCert/Wasm/Ct.lean), start with a straight-line, frame-free, unmetered leaf. Keep control flow public. JIT timing, speculation and other microarchitectural leakage are outside the model. No Spectre guarantee.
 
 ## How do I try this with my coding agent right now?
 
-Point your agent at [the repo](https://github.com/futurepaul/mallow) or a local clone. Put the [v0.1.0 binary](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) on `PATH`. Give it [Mallow](../skills/mallow/SKILL.md), [Benchmax](../skills/benchmax/SKILL.md) and a workload.
+Point your agent at [the repo](https://github.com/futurepaul/mallow) or a local clone. Use the [v0.1.0 binary](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) with its bundled skills. For the current checkout, [build `main`](../README.md#build-from-source) and put `target/mallow` on `PATH`. Give it [Mallow](../skills/mallow/SKILL.md), [Benchmax](../skills/benchmax/SKILL.md) and a workload.
 
 > Read `skills/mallow/SKILL.md` and `skills/benchmax/SKILL.md`. Profile my app. Benchmax one hot loop. Keep the fallback. Require `--deny-unsafe`. Diff the outputs and benchmark the whole app. Keep the change only if the bytes match and the app gets faster.
 

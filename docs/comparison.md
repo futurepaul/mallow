@@ -1,10 +1,16 @@
 # Where Mallow fits
 
-**Pick the instructions for one hot loop. Have Lean check the emitted code on every build.** We built Mallow so you or your agent can try a different register schedule, vector width or tail strategy, certify the result and time it inside the application you already ship.
+**Zero Lean required — and if you DO write Lean, here's the extra superpower you unlock.** Prove that two implementations agree on every input, even when they use different algorithms and run on different machines.
 
-The [compressed Linux release](faq.md#do-i-have-to-install-lean-4-to-run-mallow) is about **6 MB** and includes the compiler and the native Lean 4 checker. No Lean installation, solver or handwritten safety proof required. The [audits](verification.md#counting-theorems) cover **24,918 environment theorems**, including generated helpers, with **0 `sorry` and 0 `bv_decide`**. Building and certifying [a small AVX-512 loop](../examples/hello_add_bytes.mlw) took [**14.2 ms**](faq.md#how-fast-is-certification-doesnt-formal-verification-take-hours) on an M4 Pro, the median of 15 warm builds.
+- [One pixel, four binaries](../examples/lean_spec_demo/CrossTarget.lean). Division in the spec, shifts and adds in the kernel. All **16,777,216 byte triples** agree on x86-64 ELF, ARM64 ELF and Mach-O, and Wasm32.
+- [Your own `.wasm` as the spec](../examples/wasm_oracle_demo/README.md). Compile a pure Rust, Blood or C fallback to closed scalar Wasm. `mallow import-wasm` brings those exact bytes into Lean. No math to transcribe.
+- [Lockstep physics](../examples/deterministic_sim/README.md). A symplectic Euler step returns the same position bits on x86-64, ARM64, Wasm32 and NVIDIA PTX. [`Core/Ieee754`](../lean/MallowCert/Core/Ieee754.lean) lets us state exactly when that holds. Each `f32` operation rounds separately to nearest-even, underflow is gradual and no intermediate or result is NaN.
 
-`mallow build --deny-unsafe` checks the output for **seven targets**. Lean sees the x86-64 and ARM64 machine code, Wasm32 bytes, PTX text, SPIR-V bytes, Apple Metal shader source or WGSL before Mallow writes the file. The [GPU compiler and driver](verification.md#trusted-computing-base) still turn the shader into device instructions.
+**What runs automatically?** `mallow build --deny-unsafe` checks seven targets before writing the file. Lean sees the native code, Wasm32 bytes, PTX text, SPIR-V bytes, Metal source or WGSL. The GPU compiler and driver still turn shaders into device instructions.
+
+**The compiler is written in Blood.** Lean checks its output, so you can leave roughly 22,000 lines of code generation, register allocation and object emission outside the safety proof's trust boundary. You still trust the front end and the [policy and IR serializers](verification.md#trusted-computing-base).
+
+The [v0.1.0 Linux download](faq.md#do-i-have-to-install-lean-4-to-run-mallow) is about **6 MB** compressed, checker included. [An AVX-512 build](faq.md#how-fast-is-certification-doesnt-formal-verification-take-hours) took **14.2 ms** on an M4 Pro (median of 15 warm builds). The expanded coverage here is on `main`. Its [17 audits and four demos](verification.md#counting-theorems) cover **28,080 environment theorems**, including generated helpers, with **0 `sorry` and 0 `bv_decide`**.
 
 ## What that buys in a real application
 
@@ -16,40 +22,38 @@ The [compressed Linux release](faq.md#do-i-have-to-install-lean-4-to-run-mallow)
 | [GPU search on RTX 5070 Ti](../benchmarks/bgrep/README.md#all-legal-grids) | Keep 48.01 MiB in VRAM. Require a static race proof for **all legal grids**. | **525 GB/s** for an absent query, 244.5 GB/s across 200 mixed queries. Including upload, cold CUDA startup and PTX JIT, the stream beat warm Ryzen AVX-512 by 3.45×. |
 | [FFmpeg PNG Paeth](../benchmarks/ffmpeg_checkasm/README.md) | Replace handwritten NASM at the same vector width on Ryzen 9 9950X3D. | **2.70×** at eight bytes per pixel by median cycles over five runs. The suite passed 22/22 `checkasm` checks on each of three seeds. |
 
-We also use Mallow at engine scale. A [cold parallel build](faq.md#how-fast-is-certification-doesnt-formal-verification-take-hours) compiled and memory-safety checked **155 browser engine modules in about 20 seconds** on the Ryzen. A separate LLM engine uses **120 kernels**. In both projects the [proofs](verification.md#the-theorems) cover certified code under its stated contracts.
+**At engine scale**, a cold build of [brian](https://github.com/futurepaul/brian) compiled and checked **155 Mallow browser engine modules in about 20 seconds** on a Ryzen 9 9950X3D. The 155 certificates cover memory safety of the engine's machine code. They make no claim about browser correctness or the security of the Blood host. A separate LLM engine uses **120 kernels**.
 
 ## Can I prove two implementations compute the same thing?
 
-**Yes.** For eligible scalar x86-64 procedures, give both the same mathematical specification and prove that each implements it. Their instructions, tables and intermediate values can be completely different.
+**Yes.** Give each implementation the same specification. Prove each one meets it. The [blend kernel](../examples/lean_spec_demo/demo.mlw) adds 128, shifts, adds again and shifts once more to round a division by 255. [`CrossTarget.blend_machines`](../examples/lean_spec_demo/CrossTarget.lean) covers even byte triples outside the usual premultiplied range.
 
-Take [pixel blending](../examples/lean_spec_demo/demo.mlw). The spec rounds a product divided by 255. The optimized implementation adds 128 and uses two shifts and an add. [`BumperCars.blend_machine`](../examples/lean_spec_demo/BumperCars.lean) connects the rounded, saturated answer to the emitted x86-64 ELF for **all 16,777,216 byte triples**. That includes inputs outside the usual premultiplied range.
+1. **Check the translation.** [Control-flow graph translation validation (CFG-TV)](../lean/MallowCert/Core/CfgTv.lean) checks each compared procedure against the compiler's intermediate representation (IR). Use `--tv-report` to see skips and `--require-tv-all` to reject them.
+2. **Connect the artifact to your spec.** `mallow export-lean` embeds the artifact and evidence for [`MallowCert.Spec`](../lean/MallowCert/Spec.lean). Its soundness theorems connect successful execution to a trace of effects and returns. Prove the trace agrees with your spec under the stated acceptance, ABI and memory assumptions.
 
-There are two steps to proving that result.
-
-1. **Mallow proves the translation automatically.** On x86-64, ARM64 and Wasm32, [control-flow graph translation validation (CFG-TV)](../lean/MallowCert/Core/CfgTv.lean) proves that the emitted code for each compared procedure follows the compiler's IR. It matches scalar control flow, bounds, addresses, calls, spills and integer values across loops. In a [browser coverage run](status.md), it compared **15,490 of 15,629 procedures (99.1%)** across 151 roots with zero mismatches. Use `--tv-report` to see skips or `--require-tv-all` to reject them. The [front end and IR serializer](verification.md#translation-validation-cfg-tv-and-return-values) remain trusted.
-2. **You can prove the algorithm against an independent Lean spec.** For eligible x86-64 procedures, `mallow export-lean` embeds the exact ELF, policy, certificate and CFG witness. [`MallowCert.Spec.Proc.sound`](../lean/MallowCert/Spec.lean) connects the accepted bytes to a trace of effects and returns. Prove the trace agrees with your spec and the theorem reaches the machine code. The [worked proofs](../examples/lean_spec_demo/README.md#what-the-theorem-says) state the acceptance, ABI and memory assumptions explicitly and use only Lean’s three standard axioms. Alongside `blend_machine`, `html_machine` covers every input byte and its lookup address. `add256_machine` covers eight limb loads, four stores and the final carry for arbitrary 256-bit inputs.
-
-Try the [demo](../examples/lean_spec_demo/README.md) from the repository root. The first command requires complete translation coverage. The second generates the bridge used by the Lean proofs.
+Try the [worked example](../examples/lean_spec_demo/README.md#what-the-theorem-says) from the repository root.
 
 ```sh
 mallow build --deny-unsafe --require-tv-all --emit elf examples/lean_spec_demo/demo.mlw -o demo.o
 mallow export-lean examples/lean_spec_demo/demo.mlw -o Impl.lean
 ```
 
+Prefer to keep your reference in Rust? The [oracle proof](../examples/wasm_oracle_demo/Equiv.lean) compares native blending on x86-64 and ARM64 with a 464-byte Rust-compiled Wasm module for every triple. It also proves the x86-64 HTML classifier agrees for every byte. Rust compilation and the [V8 parity run](../examples/wasm_oracle_demo/README.md) sit outside the theorem.
+
 ## Where reference tests earn their keep
 
-[Remove a mask from a 65-byte add](../README.md#try-to-break-it) and Mallow rejects the overread. Put it back and change `vpaddb` to `vpsubb`. The addresses are still safe. CFG-TV still checks the surrounding scalar loop, but it treats **SIMD lane values and floating-point arithmetic** as opaque. A reference catches the subtraction. GPU arithmetic results also need independent checks.
+[Remove a tail mask](../README.md#try-to-break-it) and Mallow rejects the overread. Change `vpaddb` to `vpsubb` **in the source** and you get a valid subtraction kernel. The fallback tells you that you wanted addition. Make that substitution **in the object** while keeping the original IR and [CFG-TV rejects it](../compiler/src/emit/x86_cfg_tv_tests.blood), even with a fresh safety certificate.
 
-That split lets an agent try a dozen AVX-512, NEON or PTX loops without writing a new arithmetic proof for each one. For example, [Cinema's tests](../pkg/cinema/src/cinema_tests.blood) compare raw float bits because one extra rounding in an sRGB polynomial can move a channel from 111 to 112. For eligible scalar code, `mallow diff-lean` can find and shrink a counterexample while you develop the full proof.
+The same distinction applies to scalar IEEE-754. [PTX tests](../compiler/src/emit/ptx_cfg_tv_tests.blood) catch an added `.ftz` modifier. Packed floating-point SIMD, approximate GPU operations (`rcp`, `rsqrt`) and Tensor Core products still need independent numeric tests. [Cinema](../pkg/cinema/src/cinema_tests.blood) compares raw float bits because one extra rounding can move a channel from 111 to 112. `mallow diff-lean` can shrink a counterexample while you develop a proof.
 
 ## How the proof systems compare
 
 | Project | What it proves | What Mallow brings |
 | --- | --- | --- |
-| [CompCert](https://compcert.org/man/manual001.html) | A verified compiler preserves observable behavior for well-defined programs in its supported C semantics. | We validate each emitted artifact. A new optimizer or register allocator can ship without a new compiler proof. The checker still has to accept its output. |
+| [CompCert](https://compcert.org/man/manual001.html) | A verified compiler preserves observable behavior for well-defined programs in its supported C semantics. | CFG-TV checks eligible x86-64, ARM64, Wasm32 and PTX procedures against IR, including supported scalar IEEE-754 operations and native integer SIMD. |
 | [CakeML](https://cakeml.org/) | A proof connects ML semantics to machine code through a compiler that can bootstrap itself. | Keep the existing host and link one certified object. The proof starts at the supplied policy and, for translation validation, the IR. |
-| [Vale](https://www.usenix.org/conference/usenixsecurity17/technical-sessions/presentation/bond) | Specifications and annotations support functional and side-channel proofs for optimized assembly. | Standard safety checks run automatically. Eligible x86-64 and ARM64 `secret` procedures also get architectural checks on branches, addresses and division operands. |
-| [Jasmin](https://jasmin-lang.readthedocs.io/en/stable/) | A verified compiler, safety and termination analysis, and EasyCrypt proofs support high-assurance cryptography. | The same build workflow handles CPU objects and four GPU formats. You can add an independent Lean spec to eligible x86-64 code. |
+| [Vale](https://www.usenix.org/conference/usenixsecurity17/technical-sessions/presentation/bond) | Specifications and annotations support functional and side-channel proofs for optimized assembly. | Standard safety checks run automatically. Eligible x86-64, ARM64 and Wasm32 `secret` procedures get architectural checks on branches, addresses and division operands. [Wasm restrictions apply](verification.md#wasm32). |
+| [Jasmin](https://jasmin-lang.readthedocs.io/en/stable/) | A verified compiler, safety and termination analysis, and EasyCrypt proofs support high-assurance cryptography. | The same build workflow handles CPU objects and four GPU formats. `export-lean` connects eligible x86-64, ARM64, Wasm32 and PTX artifacts to independent specs. |
 | [VeriWasm](https://github.com/PLSysSec/veriwasm) | A binary checker verifies sandbox isolation for x86-64 code compiled from Wasm. | Mallow checks individual slice bounds. A load one byte past the end of a slice can still be inside the sandbox. |
 
 ## Keep the host, choose the kernel

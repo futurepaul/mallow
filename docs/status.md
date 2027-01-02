@@ -1,50 +1,50 @@
 # Mallow Build Status & Roadmap
 
-Snapshot of what is shipped on `main` (L0–L2 Bottom-Up Fact-Table Cascades, Zero `bv_decide` Repo-Wide, Lean-Side Invariant Inference Across All 4 Targets, Unified `Core/CfgTv` with Opaque SIMD & Float Coverage, and Verified Record-by-Emission CPU Regalloc).
+This snapshot covers `main` at `a7367cf`. [Build from source](../README.md#build-from-source) for the changes since v0.1.0.
 
----
+## What shipped on main
 
-## 1. What We Have Built (Merged & Verified on `main`)
+**[17 Lean audits](verification.md#counting-theorems) cover 27,553 environment theorems. Four demos add 527, for 28,080 total.** The audits include Lean-generated helpers. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`, 0 `bv_decide`**, [heartbeat ratchet](../lean/ratchet.txt) **29/29**.
 
-### Formal Verification & Lean 4 Proof Stack (**13 Audits · 24,608 Audited Theorems (+242 Spec/Demo) · 1,721 Source Declarations · 0 `bv_decide` Repo-Wide · 8 Generated Blood Modules**)
-- **Zero `bv_decide` across the entire repository** (all 247 legacy native `bv_decide` checks eliminated and permanently forbidden by `lean/ratchet.txt`: `bv_decide_tactic_lines=0`, `max_heartbeats_lines=29`, enforced in `lean/build_static_lib.sh --check-ratchet`). Every theorem across all **13 audits** + `Spec.lean` + `BumperCars.lean` depends **only** on `[propext, Classical.choice, Quot.sound]`, with `0` `sorry` and `0` forbidden axioms:
-  - `Audit` (x86-64): **9,735** · `Arm64Audit`: **5,414** · `PtxAudit`: **2,781** · `WasmAudit`: **1,742** · `Spirv.Audit`: **1,034** · `CoreAudit`: **1,015** · `X86.CfgTvAudit`: **814** · `GuardAudit`: **730** · `LangAudit`: **377** · `Wasm.CfgTvAudit`: **303** · `SeccompAudit`: **286** · `Metal.Audit`: **220** · `Wgsl.Audit`: **157** · `Spec`/`BumperCars`: **242**
-- **Eight Lean → Blood Fact-Table Cascades (`mw-gen-blood --check`):**
-  - `x86_mach_gen.blood` (`Mach.lean`, incl. safe ISA polarity), `arm64_mach_gen.blood` (`Arm64Mach.lean`, incl. NEON lane shifts & crypto), `wasm_mach_gen.blood` (`WasmMach.lean`, 180 constants), `policy_wire_gen.blood` (`PolicyWire.lean`, 78 constants for `MWP1`/`A6P1`/`W3P1`/`PTP1`), `cfg_tv_gen.blood` (`CfgTvWire.lean`, 131 constants for `X6T1`/`A6T1`/`W3T1`), `lang_gen.blood`, `abi_gen.blood`, and `seccomp_gen.blood`.
-- **L0 Encoder TCB Closure Across ALL THREE CPU/Wasm Targets (0 `bv_decide`):**
-  - **x86-64 (`X86/EncodeSound.lean`):** `encode_eq_imp_step_eq` & `encodeProc_sound`.
-  - **ARM64 (`Arm64/EncodeSound.lean`):** `arm64_encode_eq_imp_step_eq` & `checkedEncoding_sound`.
-  - **Wasm32 (`Wasm/EncodeSound.lean`):** `wasm_encode_eq_imp_step_eq` & `wasm_checked_step_eq` (permanently audited by `WasmAudit`).
-- **Unified 3-Target Lockstep CFG-TV (`Core/CfgTv.lean`, `cfgTv_simulation`, Legacy `Tv.lean` Deleted!):**
-  - Deleted legacy straight-line `Tv.lean`, `TvFfi.lean`, `TvAudit.lean`, and `tv_wire.blood` (**−4,044 net LOC**) and re-based `Spec.lean`, `mallow export-lean`, and `examples/lean_spec_demo/BumperCars.lean` directly onto `Core/CfgTv` / `X6T1`.
-  - **Opaque-SIMD & Opaque-Float (`f32`/`f64`) Scalar CFG-TV across ALL 3 targets:**
-    - **x86-64 (`X6T1`, 814 theorems):** **151/151** `mallow-browser` roots certified with **0 mismatches** at **99.11% CFG-TV coverage** (`15,490 / 15,629` procs; remaining 139 skips are local-storage/views).
-    - **ARM64 (`A6T1`, ELF64 & Mach-O):** full parity including >8-word stack arguments, opaque NEON, and opaque `f32`/`f64` (**0 mismatches** across float-heavy browser roots; `audio/aac` 363/363, `gfx/paint` 681/681, `css/css` 2,366/2,412).
-    - **Wasm32 (`W3T1`, 303 theorems):** closed **64/64** floating-point skips (`154/170` corpus, `12/12` ledger roots, `5/5` `audio_base`).
-  - **Zero silent skips:** `tv: compared N/M procs` printed by default, with `--tv-report`, `--require-tv`, `--require-tv-all`, and `--assumptions`.
-- **Lean-Side Invariant Inference Across ALL 4 Targets (`lean_cert.blood` Retired, −2,117 LOC!):**
-  - Built untrusted Lean-side x86 invariant proposer (`X86/Infer.lean`, RPO worklist + cached `fallPost` stepping, feeding unchanged `certifyProgram`) and deleted Blood's 2,117-line x86 abstract interpreter (`lean_cert.blood` **2,392 → 275 LOC**). Every target (`x86-64`, `ARM64`, `Wasm32`, `PTX`) now infers invariants inside Lean, with `gfx/paint` and `html/html` certifying **32% faster** than `d2c1bb8`.
-- **Foolproof Proof Structure & L1 Lockstep:**
-  - Both `Arm64/Bounds.lean` and `X86/Bounds.lean` refactored into self-contained proof-carrying `BoundRule` tables; ARM64 packed `i % 8` symbol IDs replaced with genuine inductive `Atom`/`Sym`/`Narrow`/`SymEdge` types.
-  - **Cross-call non-recursive `bounded(fuel)` termination proofs across ALL 3 CPU/Wasm targets:** x86-64 (`bounded_module_export_terminates`), ARM64 (`arm64_bounded_export_terminates`, ELF64 & Mach-O, QEMU-verified), and Wasm32 (`wasm_bounded_export_terminates` + `wasm_bounded_calls_acyclic`, V8-verified).
-  - **PTX L0/L1 hardening:** gated coherent-read retry + hoisted `epochTable` (`astra_batch_unroll_slow` refusal **2× faster**, `120.1s → 63.3s`), `selp.u64` modeling, and 1-barrier double-buffered shared memory proved (`ink_two_halves_*` 4/4 pass, 3/3 same-half mutations rejected).
-  - **Front-end parity & lints:** closed `check.blood` `INT_MIN` signed-div drift (`i8..i64`) vs Lean and added `W0610` lint for unparenthesized `a + b << c` shift precedence.
+The uncached compiler suite passed **843/843**. [Smoke tests](../tests/smoke.sh) passed for 42 package kernels, seven guard suites and 40 workspace tests. Both [Mallow](../skills/mallow/check.sh) and [Benchmax](../skills/benchmax/check.sh) skill checks passed.
 
-### Verified Shared CPU Backend, Diagnostics & Regression Ledgers
-- **Single Verified CPU Register Allocator (`regalloc.blood` shared by x86-64 GP/FP/SIMD & ARM64 GP/FP):**
-  - Replaced `verify_allocation` with an **independent forward dataflow verifier** (no shared liveness/origin tables!).
-  - Deleted x86-64's unverified `allocate_vec_regs`, duplicate `"vptest"` string checks, and hand-written `X86Bank.record` — **both x86-64 and ARM64 now use record-by-emission** (`regalloc` and emitter cannot drift on defs/uses/clobbers!) and shared `compute_block_loop_depths` for loop-weighted register allocation.
-  - Local-maxima emission cleanup across x86-64 & ARM64 (redundant 32-bit self-moves, x86 loop constant rematerialization, empty trampolines & fallthrough jumps — x86 safe corpus **38,317 → 38,229 insns**, ARM64 direct corpus **483 → 482 words**).
-- **First-Class Emission Diagnostics & Ledgers:**
-  - `--emit-stats` CLI flag (`emit/stats.blood`) prints per-proc & module instruction counts, loop stack ops, self-moves, trampolines, and fallthrough jumps.
-  - `scripts/corpus_ledger.py` + `tests/corpus_ledger.json` verifies 25 in-tree roots (46 root/target pairs) for zero new TV skips and monotonic emission counts in ~1.5 s.
-- **Per-Target Safe Primitives:**
-  - **ARM64:** added all 5 NEON immediate lane shifts (`shl`/`ushr`/`sshr`/`sli`/`sri` — 880/880 Clang parity, QEMU pass, 1/1 CFG-TV) via the `Arm64Mach.lean` → `arm64_mach_gen.blood` cascade, alongside NEON crypto & constant-time TLS (`13/13` TLS roots).
+### What the checker covers
 
----
+| Target | Proofs on certified artifacts |
+| --- | --- |
+| x86-64 ELF, ARM64 ELF and Mach-O, Wasm32 | Canonical instruction encodings, memory safety, concurrent writers with `volatile`, [`--hermetic` and non-recursive `bounded(fuel)`](verification.md#bounded-and-hermetic-guests). A violated export [`requires`](verification.md#requires-at-the-boundary) traps before stores, calls or a normal return. |
+| Eligible `secret` exports on all three | Architectural noninterference for branches, addresses and division operands. For [Wasm32](../lean/MallowCert/Wasm/Ct.lean), use straight-line, frame-free, unmetered leaves with public control flow. JIT timing and speculation are outside the model. |
+| PTX, SPIR-V, Metal and WGSL | Bounds, termination, matching barriers and [race freedom within the reported launch scope](verification.md#write-and-read-write-races). GPU hosts enforce `requires`. |
+| PTX | [`Core/RaceFree`](../lean/MallowCert/Core/RaceFree.lean) handles XOR swizzles (`sw` and `sw ^ 1`), quotient/remainder grids (`group_id.x / m` and `group_id.x % m`) with stride and overflow bounds, and [one-barrier double buffering](../benchmarks/ptx_pingpong/README.md). |
+| SPIR-V, Metal and WGSL | Up to 32 [typed scalar parameters](../lean/MallowCert/Core/GpuScalar.lean) (`u32` or `f32`) in one immutable block. Live Vulkan and Metal checks ran on an RTX 5070 Ti and Apple M4 Pro respectively. Naga validated WGSL. |
 
-## 2. Queued Next
+### Translation validation
 
-1. **Sub-region slice splitting in Lean (`views.blood` retirement):** replace `views.blood` proc-cloning with honest `(ptr, len)` sub-slice capabilities once Lean's `X86`/`Arm64`/`Wasm` `Call` rules support disjoint sub-region splitting.
-2. **Remaining emission polish:** reduce ARM64's remaining empty jump trampolines & fallthroughs and close the remaining x86-64 loop-stack-op gap (`--emit-stats`-guided).
-3. **Remaining CFG-TV skips:** local-storage (`storage` slots) and `requires` runtime guards (closing the final ~0.9% of browser procs).
+[`Core/CfgTv`](../lean/MallowCert/Core/CfgTv.lean) checks eligible procedures on x86-64 (`X6T1`), ARM64 (`A6T1`), Wasm32 (`W3T1`) and PTX (`PXT1`). Read `--tv-report`. Use `--require-tv-all` to reject skips.
+
+- **PTX** compared **1/1 procedures** in each of 22 package kernels and [four examples](../compiler/src/emit/ptx_cfg_tv_tests.blood). It rejected safety-valid changes to arithmetic, comparisons, constants, addresses, stored values and barriers.
+- **[Integer SIMD](../lean/MallowCert/Core/Simd.lean)** runs by default wherever native CFG-TV runs. SSE, AVX2, AVX-512 and NEON share lane semantics. [x86-64](../compiler/src/emit/x86_cfg_tv_tests.blood) and [ARM64](../compiler/src/emit/arm64_cfg_tv_tests.blood) rejected **14/14** mutations with fresh safety certificates, including `vpaddb` → `vpsubb` and NEON `add` → `sub`. Measured x86-64 overhead was under a millisecond.
+- **[Scalar IEEE-754](../lean/MallowCert/Core/Ieee754.lean)** uses pure `BitVec` binary32 and binary64 models. All four backends check supported scalar operations, including PTX flush-to-zero modifiers. [Hardware tests](../tests/ieee754_golden/README.md) compared **2,786,076 results with 0 differing bits** across Ryzen, M4 Pro, Node Wasm32 and RTX 5070 Ti PTX `.rn` and `.ftz`. Packed floating-point SIMD and approximate GPU operations still need independent numeric tests.
+- **Browser coverage** on x86-64 reached **15,490/15,629 procedures (99.11%)** across 151 roots with zero mismatches. The remaining 139 skips involved local storage or views. This measures translation coverage in that run.
+
+### Proving the answer
+
+`mallow export-lean` connects eligible artifacts on all four comparison targets to [`MallowCert.Spec`](../lean/MallowCert/Spec.lean). A separate proof relates each trace to the intended result.
+
+- [BumperCars](../examples/lean_spec_demo/BumperCars.lean) proves lookup, addition and blending. [CrossTarget](../examples/lean_spec_demo/CrossTarget.lean) proves `srcOver` for all 16,777,216 byte triples on x86-64 ELF, ARM64 ELF and Mach-O, and Wasm32.
+- [`mallow import-wasm`](../examples/wasm_oracle_demo/README.md) uses a pure Rust fallback compiled to Wasm as the oracle. Lean proves the native blend against the exact binary for all triples and the x86-64 HTML classifier for all 256 bytes.
+- [DeterministicSim](../examples/deterministic_sim/README.md) proves **0 ULP** for the updated position in a symplectic Euler step on x86-64, ARM64, Wasm32 and PTX. It assumes separate nearest-even `f32` operations, gradual underflow and no NaN intermediates or results. Ryzen, Node Wasm32 and RTX 5070 Ti also agreed on 16,384 live states.
+
+### Compiler and regression checks
+
+The [Blood compiler](../compiler/src/) has about 53,000 non-test lines. Roughly 22,000 implement code generation and emission, 15,000 the front end and IR, 12,000 verification and driver logic, and 4,000 the CLI and runtime. Lean generates another 7,300 lines in [eight modules](verification.md#blood-code-generated-from-lean). Run `(cd lean && lake exe mw-gen-blood --check)` to check for drift.
+
+The CPU emitters record definitions, uses and clobbers for the shared allocator. An independent forward dataflow pass checks the allocation. Lean checks the final artifact against the policy, keeping register allocation and object construction [outside the safety trust boundary](verification.md#trusted-computing-base). Lean also proposes and checks invariants for x86-64, ARM64, Wasm32 and PTX.
+
+`--emit-stats` reports instruction counts, loop stack traffic, self-moves and redundant jumps. The [corpus ledger](../scripts/corpus_ledger.py) checks for new skips and emission regressions across 25 roots and 46 root/target pairs.
+
+## Queued next
+
+1. Extend the CPU and Wasm call rules to split disjoint sub-slices. Replace procedure cloning in `views.blood` with `(ptr, len)` capabilities.
+2. Use `--emit-stats` to reduce redundant ARM64 jumps and x86-64 stack operations inside loops.
+3. Extend CFG-TV to more local storage, views and runtime guards. The separate object-level `requires` trap proof already applies.

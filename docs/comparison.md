@@ -22,7 +22,7 @@ The [v0.1.0 Linux download](faq.md#do-i-have-to-install-lean-4-to-run-mallow) is
 | [GPU search on RTX 5070 Ti](../benchmarks/bgrep/README.md#all-legal-grids) | Keep 48.01 MiB in VRAM. Require a static race proof for **all legal grids**. | **525 GB/s** for an absent query, 244.5 GB/s across 200 mixed queries. Including upload, cold CUDA startup and PTX JIT, the stream beat warm Ryzen AVX-512 by 3.45×. |
 | [FFmpeg PNG Paeth](../benchmarks/ffmpeg_checkasm/README.md) | Replace handwritten NASM at the same vector width on Ryzen 9 9950X3D. | **2.70×** at eight bytes per pixel by median cycles over five runs. The suite passed 22/22 `checkasm` checks on each of three seeds. |
 
-**At engine scale**, a cold build of [brian](https://github.com/futurepaul/brian) compiled and checked **155 Mallow browser engine modules in about 20 seconds** on a Ryzen 9 9950X3D. The 155 certificates cover memory safety of the engine's machine code. They make no claim about browser correctness or the security of the Blood host. A separate LLM engine uses **120 kernels**.
+**At engine scale**, compiling and checking all **155 Mallow browser engine modules** of [brian](https://github.com/futurepaul/brian) took **about 10 seconds** on a Ryzen 9 9950X3D (32 threads). The 155 certificates cover memory safety of the engine's machine code. They make no claim about browser correctness or the security of the Blood host. A separate LLM engine uses **120 kernels**.
 
 ## Can I prove two implementations compute the same thing?
 

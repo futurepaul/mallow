@@ -46,7 +46,7 @@ mallow build --deny-unsafe --timings --emit elf examples/hello_add_bytes.mlw -o 
 
 A 17,700-line Tensor Core PTX attention kernel builds with its memory-safety proof in **1.3 s**. The first version passed and gave wrong answers. Comparing it with the one-token reference caught that.
 
-[Use your brian](https://github.com/futurepaul/brian). Compiling and checking all **155 browser engine modules** took **about 20 seconds** cold, in parallel, on a Ryzen 9 9950X3D. A fresh Debian 13 container took **49 seconds** from clone to first page, including downloading Mallow and Blood. The 155 certificates establish memory safety of the engine's machine code. Browser correctness and Blood host security are outside their scope.
+[Use your brian](https://github.com/futurepaul/brian). Compiling and checking all **155 browser engine modules** took **about 10 seconds** on a Ryzen 9 9950X3D (32 threads). A fresh Debian 13 container took **about 50 seconds** from clone to first page, with the system packages already installed, including downloading Mallow and Blood. The 155 certificates establish memory safety of the engine's machine code, as long as the host passes live buffers with the right lengths. Browser correctness and Blood host security are outside their scope.
 
 ## What does the caller still have to uphold?
 

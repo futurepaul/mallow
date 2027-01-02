@@ -123,9 +123,9 @@ The next round writes to the other tile. By the time anyone can reuse the first,
 
 ### Use your brian
 
-[**brian**](https://github.com/futurepaul/brian) is a reckless amount of provably safe assembly. A Ryzen 9 9950X3D compiled and checked **155 Mallow browser engine modules** in about **20 seconds**. A fresh Debian 13 container went from clone to first page in **49 seconds**, including the Mallow and Blood downloads.
+[**brian**](https://github.com/futurepaul/brian) is a reckless amount of provably safe assembly. Compiling and checking all **155 Mallow browser engine modules** took about **10 seconds** on a Ryzen 9 9950X3D (32 threads). A fresh Debian 13 container went from clone to first page in **about 50 seconds**, with the system packages already installed, including the Mallow and Blood downloads.
 
-Clone the MIT-licensed source and run `./build.sh`. The 155 certificates cover memory safety of the engine's machine code. Browser correctness and the security of the Blood host remain separate questions.
+Clone the MIT-licensed source and run `./build.sh`. The 155 certificates cover memory safety of the engine's machine code. Browser correctness and the security of the Blood host remain separate questions. `brian` was tested against lean-web, Blood Browser, Ladybird's tests, WPT and test262.
 
 ### Keep the Rust
 

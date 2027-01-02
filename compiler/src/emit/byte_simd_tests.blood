@@ -188,3 +188,53 @@ test "byte SIMD spilled cursor survives limit slot reuse and join in direct and 
         }
     }
 }
+
+test "arm64 product index plus positive constant retains upper bound" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for mul in ["2", "3"] {
+            let ok_src = """
+                target arm64;
+                rodata t: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+                export proc e(x: u64) -> u32 {
+                  lease k: u64 = x * $mul;
+                  if k < 7 { return t[k + 1]; }
+                  return 0;
+                }
+                """
+            let c = mallow.ir.compile_to_ir(ok_src, .None)
+            assert c.diags.is_empty()
+            let rep = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            assert rep.diags.is_empty() && rep.elided_checks == 1
+            check_native_access(ok_src, true)?
+            check_native_access(ok_src.replace("k < 7", "k < 10"), false)?
+        }
+    }
+}
+
+test "arm64 jump table loop retains the shared slice bound when widening" {
+    provide { mallow.verify.MwCert } {
+        // The fifth backedge weakens the offset from 65 to 64. With <=,
+        // i == lim reaches the first word past the slice.
+        let src = """
+            target arm64;
+            export proc dispatch(h: mut slice<u64>, i: u64) {
+                if h.len < 65 { return; }
+                lease lim: u64 = h.len - 65;
+                lease at: u32 = 0;
+                loop {
+                    table match at {
+                        0 => { at = 1; continue; }
+                        1 => { at = 2; continue; }
+                        2 => { at = 3; continue; }
+                        3 => { at = 4; continue; }
+                        4 => { lim = h.len - 64; at = 5; continue; }
+                        5 => { if i < lim { h[i + 64] = 1; } return; }
+                        _ => { return; }
+                    }
+                }
+            }
+            """
+        check_native_access(src, true)?
+        check_native_access(src.replace("i < lim", "i <= lim"), false)?
+    }
+}

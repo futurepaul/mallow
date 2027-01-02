@@ -240,7 +240,7 @@ private def certFields : WireDecode (ObjectSpec × Arm64Cert) := do
   guard (extended || raw < 0x40000000)
   let wide := raw ≥ 0xc0000000
   let n := (raw &&& 0x3fffffff).toNat
-  guard (0 < n && n ≤ 262144 && 4*n ≤ (← get).remaining)
+  guard (0 < n && n ≤ 1048576 && 4*n ≤ (← get).remaining)
   let mut words := #[]
   for _ in [:n] do words := words.push (← u32)
   let mut symbols := #[]
@@ -364,7 +364,7 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
         let some (schema,next) := WireReader.u64.run r | return "arm64 wire decode: truncated A6C1 header"
         if schema != arm64SchemaFingerprint then return "arm64 wire decode: A6C1 instruction schema mismatch"
         reader := next
-      for pc in [:min (n &&& 0x3fffffff).toNat 262144] do
+      for pc in [:min (n &&& 0x3fffffff).toNat 1048576] do
         let some (w,next) := WireReader.u32.run reader | break
         if (decodeArm64Word w).isNone && w != 0x94000000 && w &&& 0xffffffe0 != 0x90000000 then
           return s!"arm64 A6C1 proc '{p.name}', PC {pc}: unsupported instruction word {w}"

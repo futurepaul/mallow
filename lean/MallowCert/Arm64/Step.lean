@@ -71,7 +71,9 @@ theorem project_sound (h : Holds im e ν a s) (v : Value) : Holds im e ν (proje
 
 def displace (v : Value) (k : X) : Value :=
   match v with
-  | .ref (.scaled i stride) => .ref (.diff (.scaled i stride) (.const (-k).toNat))
+  | .ref (.scaled i stride) =>
+    if k.toNat ≥ 2^63 then .ref (.diff (.scaled i stride) (.const (-k).toNat))
+    else .plus (.scaled i stride) k
   | .ref i => .plus i k
   | .plus i j => .plus i (j+k)
   | .lit c => .lit (c+k)
@@ -85,7 +87,8 @@ theorem displace_sound {x : X} {v : Value} (hv : v.den im (env e ν) x) (k : X) 
   have eq (off : Nat) : BitVec.ofNat 64 (off+k.toNat) = BitVec.ofNat 64 off + k := by
     simp [BitVec.ofNat_add]
   unfold displace
-  split <;> simp [Value.den,env_diff,env_const,eq,BitVec.add_assoc] at hv ⊢ <;> grind
+  split <;> try split
+  all_goals simp [Value.den,env_diff,env_const,eq,BitVec.add_assoc] at hv ⊢ <;> grind
 
 /-- A W addition that stays below 2^32 is the X addition. -/
 def displaceW (es : List SymEdge) (v : Value) (k : X) : Value :=

@@ -730,6 +730,10 @@ private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Ab
     cacheB := cb
     for m in ms do
       extra := ⟨l, m.1, m.2⟩ :: extra
+      if m.2 > 1 then
+        let (_, ca) := cacheA.upper l; cacheA := ca
+        for (r, k) in cacheA.reached.getD l [] do
+          if r == m.1 && k > 0 && k < m.2 then extra := ⟨l, r, k⟩ :: extra
   for d in failed do
     if (cval d.rhs).isSome then
       let (hiA, ca) := cacheA.upper d.lhs; cacheA := ca

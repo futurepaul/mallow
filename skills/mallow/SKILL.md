@@ -111,7 +111,7 @@ Default warnings flag loop spills (`W0801`), checks inside loops (`W0802`), bran
 - **Rare path.** A private, safe `cold proc` preserves extra native registers. It saves only those it can clobber and shares one epilogue across returns. Use direct calls only. Only the low 64 bits of preserved FP registers are guaranteed.
 - **VM or parser.** Use [table tail calls](references/language.md#dispatch-through-a-procedure-table) across handlers. Declare `table ops = [p0, p1];` and `return tailcall ops[idx else def](x);` with a public unsigned index and matching signatures. Keep every edge in a cycle a table tail call.
 - **Checked arithmetic.** On x86-64, ARM64 and Wasm32, `add_ovf`, `sub_ovf` and `mul_ovf` pair a wrapping word with a `bool` for matching 32/64-bit integers. Chain unsigned limbs with `lease (lo, carry) = add_carry(a, b, false);` and feed `carry` into the next limb. `sub_borrow` takes a borrow bit the same way.
-- **Native arena.** Use `h: guarded_u32 mut slice<u64>` only for a host-reserved 32 GiB range with an inaccessible suffix. A `u32` lookup can fault there. Check `--assumptions` and the C header. `--hermetic` rejects it.
+- **Native arena.** Use `h: guarded_u32 mut slice<u64>` only for a host-reserved 32 GiB range with an inaccessible suffix. A `u32` lookup can fault there. Check `--assumptions` and the C header. Rust exposes only the raw `ffi` function. Blood bindgen rejects guarded exports. `--hermetic` rejects it.
 - **Native SIMD.** `[h.ptr + pb]` takes a byte offset (`scale = 1`) into `slice<T>`, with `mut` for stores. For `u64` words use `pb = pc * 8 + d` or [advance by 32 bytes](../../tests/byte_simd/x86_64.mlw). Bound the full vector including displacement. `h.len` counts elements.
 
 ## Commands

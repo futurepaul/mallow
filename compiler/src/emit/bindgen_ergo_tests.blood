@@ -28,6 +28,35 @@ priv fn ergo_rust(src: str) -> str {
     emit_rust_bindings(ergo_merge([m]), trusted, RustBindgenOpts {})
 }
 
+test "guarded_u32 exports have only raw Rust bindings and no Blood slice service" {
+    let guarded = """
+        export proc read_at(i: u32, h: guarded_u32 slice<u64>) -> u64 { return h[i]; }
+        export proc write_at(h: guarded_u32 mut slice<u64>, i: u32) requires h.len > 0 { h[i] = 1; }
+        """
+    let plain = "export proc copy_words(src: slice<u64>, dst: mut slice<u64>) requires src.len >= dst.len { }"
+    let rust = ergo_rust("$guarded\n$plain")
+    assert rust.contains("unsafe extern \"C\"")
+    assert rust.contains("pub fn read_at(arg_i: u32, ptr_h: *const u64, len_h: u64) -> u64;")
+    assert rust.contains("pub fn write_at(ptr_h: *mut u64, len_h: u64, arg_i: u32);")
+    assert rust.split("pub fn read_at(").len() == 2 && rust.split("pub fn write_at(").len() == 2
+    assert rust.contains("/// For guarded_u32 slice 'h', the caller must reserve at least elem_size * 2^32 bytes (32 GiB)")
+    assert rust.contains("pub fn copy_words(src: &[u64], dst: &mut [u64]) {")
+
+    let opts = BloodBindgenOpts.default()
+    for target in ["x86_64", "arm64"] {
+        let comp = mallow.ir.compile_to_ir("target $target; $guarded", .None)
+        assert comp.diags.is_empty()
+        let .Err(diags) = try_emit_blood_bindings(comp.ir, opts) else { assert false; return }
+        assert diags.len() == 2 && diags.all { d => d.code == "E0513" && d.message.contains("guarded_u32") }
+        let code = emit_blood_bindings(comp.ir, opts)
+        assert !code.contains("extern service") && !code.contains("fn checked_write_at(")
+    }
+    let blood = emit_blood_bindings(c_test_ir(plain), opts)
+    assert blood.contains("fn copy_words(src: [u64], mut dst: [u64])")
+    assert blood.contains("pub fn checked_copy_words(")
+    rejects([dispatch_entry("read_at", .X86Base, "read_at", "target x86_64; $guarded")], "cannot implement a shareable service")
+}
+
 // The kernels in mallow-browser's `duplicate-structs` report.
 priv const PAIR: str = "layout Pair { a: u32, b: u32 }\n"
 priv const PAIR_MAKE: str = "export proc make(p: mut ptr<Pair>) { p.a = 1; p.b = 2; }"

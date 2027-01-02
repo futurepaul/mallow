@@ -231,6 +231,9 @@ priv fn emit_rust_extern(mut out: str, pr: mallow.ir.IrProc, trusted: Option<str
     } else {
         out.push("\n")
     }
+    for p in pr.abi_params {
+        if p.is_guarded_u32 { out.push("        /// ${guarded_u32_contract(p)}\n") }
+    }
     emit_rust_requires(mut out, pr, "        ", "The caller must ensure:")
     let params: Vec<str> = []
     for p in pr.abi_params {
@@ -257,10 +260,10 @@ priv fn rust_features(target: mallow.syntax.TargetArch, declared: Vec<str>) -> V
     result
 }
 
-// References can stand for every parameter of a kernel that Lean covers.
+// References must satisfy every memory precondition of the export.
 priv fn rust_safe_wrapper(pr: mallow.ir.IrProc) -> bool {
     for p in pr.abi_params {
-        if p.ty is .Ptr { is_bare: true, .. } | .Vram { .. } | .Buffer { .. } { return false }
+        if p.is_guarded_u32 || p.ty is .Ptr { is_bare: true, .. } | .Vram { .. } | .Buffer { .. } { return false }
     }
     !(pr.ret_ty is .Ptr { .. })
 }
@@ -323,8 +326,9 @@ pub fn emit_rust_bindings(set: BindingSet, trusted: Map<str, str>, opts: RustBin
         //
         // Trust boundary: `mallow build` writes the archive only after Lean accepts its
         // machine code. That proof covers the memory safety of each safe kernel, given
-        // valid pointers and lengths and no writable aliases. Rust references supply
-        // both, so the wrappers below are safe functions. Not proved: that the archive
+        // valid pointers and lengths, no writable aliases and any required guard pages.
+        // Only kernels whose memory requirements Rust references satisfy get safe
+        // wrappers. The proof does not establish that the archive
         // matches these bindings (compare `MW_ABI_FINGERPRINT_*` with the archive's
         // `__mw_abi_*` symbols), what a kernel computes, and that the enum and bool values
         // it writes are valid, which the Mallow type checker enforces.

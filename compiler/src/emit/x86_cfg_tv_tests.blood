@@ -164,3 +164,69 @@ test "x86 CFG-TV distinguishes CVTSI2SD from a bit transfer with identical GPR e
         assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
     }
 }
+
+test "x86 CFG-TV checks float-to-integer casts in direct stores, leases and returns" {
+    provide { mallow.verify.MwCert } {
+        for fp in ["f64", "f32"] {
+            for ty in ["u32", "i32", "u8", "i8", "u16", "i16", "u64", "i64"] {
+                let c = mallow.ir.compile_to_ir("""
+                    target x86_64(+avx2, +bmi2), arm64;
+                    export proc direct(f: $fp, out: mut slice<$ty>) {
+                        if 0 < out.len { out[0] = $ty(f); }
+                    }
+                    export proc via_lease(f: $fp, out: mut slice<$ty>) {
+                        if 0 < out.len { lease r: $ty = $ty(f); out[0] = r; }
+                    }
+                    export proc result(f: $fp) -> $ty { return $ty(f); }
+                    """, .Some(.X86_64))
+                assert c.diags.is_empty()
+                let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+                let good = certify_with_policy(c.ir, xm, mallow.verify.public_policy_wire(c.ir))?
+                assert good.skipped_unsafe.is_empty()
+                assert good.cfg.checked_procs == 3 && good.cfg.skipped_procs == 0
+            }
+        }
+    }
+}
+
+test "x86 narrow float-to-integer casts still exclude bool, f16 and narrow sources" {
+    for (src, dst) in [("f32", "bool"), ("f64", "f16"), ("f16", "i8"), ("u16", "f32")] {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc m(f: $src) -> $dst { return $dst(f); }", .Some(.X86_64))
+        assert mallow.diag.has_code(c.diags, "E0302")
+    }
+}
+
+test "x86 CFG-TV rejects direct-store conversion precision and width mutations with fresh safety" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64(+avx2, +bmi2), arm64;
+            export proc m(f: f64, out: mut slice<u32>) { if 0 < out.len { out[0] = u32(f); } }
+            """, .Some(.X86_64))
+        assert c.diags.is_empty()
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let good = certify_with_policy(c.ir, xm, policy)?
+        assert good.cfg.checked_procs == 1
+        let .Safe(original) = xm.procs[0].body.clone() else { assert false; return }
+        for narrow in [false, true] {
+            let body = original.clone()
+            let changed = false
+            for i in 0..body.len() {
+                if body[i] is .VecToGpr { op: .Cvttsd2si, dst, src, w: .W64, .. } {
+                    body[i] = if narrow { .VecToGpr { op: .Cvttsd2si, dst, src, w: .W32, out_w: .W32 } }
+                        else { .VecToGpr { op: .Cvttss2si, dst, src, w: .W64, out_w: .W64 } }
+                    changed = true
+                    break
+                }
+            }
+            assert changed
+            xm.procs[0].body = .Safe(move body)
+            let elf = emit_x86_elf64(xm)?
+            let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+            let result = mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf)
+            assert result is .Rejected
+            assert mallow.verify.mach_check_error(result).contains("FP conversion mismatch")
+        }
+    }
+}

@@ -89,7 +89,9 @@ def floatBinaryAllowed (lt rt : ScalarTy) (op : ScalarBinOp) : Bool :=
 
 def floatCastEndpoint (ty : ScalarTy) : Bool := !isNarrowStorage ty
 
-def floatCastAllowed (src dst : ScalarTy) : Bool := floatCastEndpoint src && floatCastEndpoint dst
+-- Float-to-integer casts convert first, then normalize to the destination width.
+def floatCastAllowed (src dst : ScalarTy) : Bool :=
+  floatCastEndpoint src && (floatCastEndpoint dst || (isFloat src && isInt dst))
 
 def scalarMask (bits : Nat) : UInt64 :=
   if bits == 0 then 0 else if bits >= 64 then 0xffffffffffffffff

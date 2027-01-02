@@ -55,7 +55,7 @@ test "CLI native diff compares deep copies and shrinks, saves and replays a miss
         let files = std.sys.Fs.list("$dir/saved")?
         assert files.len() == 1 && files[0].name.len() == 21 && files[0].name.ends_with(".case")
         let body = std.sys.Fs.read_text("$dir/saved/${files[0].name}")?
-        assert body == "# proc=buggy ref=slow\n0000000000000000\n1100000000000000\n"
+        assert body == "# mallow-case v2\n# proc=buggy ref=slow\nbuf = [0]\nn = 17\n"
         let replay = native_diff(dir, "buggy", "slow", ["--cases", "saved", "--trials", "0"], 1)?
         assert replay.stdout.contains("saved/${files[0].name}") && replay.stdout.contains("n = 17")
         let auto = native_diff(dir, "buggy", "slow", ["--save-cases"], 1)?
@@ -104,6 +104,7 @@ test "CLI native diff checks on_bail purity, both paths, overrides and non-bail 
         assert dead.stderr.contains("fast path (ret != 0) was never exercised — dead fast path") && dead.stderr.contains("fast_hits=0")
         let never = native_diff(dir, "never", "slow", [], 1)?
         assert never.stderr.contains("bail path (ret == 0) was never exercised") && never.stderr.contains("bails=0")
+        assert dead.stderr.contains("--cases <dir>") && never.stderr.contains("--cases <dir>")
         let hit = native_diff(dir, "missed", "slow", [], 1)?
         assert hit.stdout.contains("n = 17") && hit.stdout.contains("mismatch: buf byte 0")
         for name in ["attempt", "slow"] {
@@ -136,10 +137,128 @@ test "CLI native diff isolates same-named cross-file exports and compares all mu
         std.sys.write_text("$dir/other.mlw", src.replace("p.x + 1", "1 + p.x"))?
         assert native_diff(dir, "change", "change", args, 0)?.stdout.contains("8 of 8 agree")
         std.sys.write_text("$dir/other.mlw", src.replace("p.x + 1", "p.x"))?
-        let bug = native_diff(dir, "change", "change", args, 1)?
+        let bug = native_diff(dir, "change", "change", ["--ref-file", "other.mlw", "--save-cases", "saved"], 1)?
         assert bug.stdout.contains("rows byte 8") && bug.stdout.contains("kind := 3")
+        let files = std.sys.Fs.list("$dir/saved")?
+        let body = std.sys.Fs.read_text("$dir/saved/${files[0].name}")?
+        assert body.contains("p = hex:03") && body.contains("rows = hex:03") && body.contains("k = 3")
+        let replay = native_diff(dir, "change", "change", ["--ref-file", "other.mlw", "--cases", "saved", "--trials", "0"], 1)?
+        assert replay.stdout.contains("rows byte 8")
         std.sys.write_text("$dir/other.mlw", src.replace("kind: Kind, x: u64", "x: u64, kind: Kind"))?
         assert native_diff(dir, "change", "change", args, 1)?.stderr.contains("ABI mismatch")
         assert native_diff(dir, "echo", "zero", [], 1)?.stdout.contains("return mismatch: fast=1 ref=0")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI native diff loads an original C symbol with the fast slice ABI and shrinks mismatches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_diff_so_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/orig.c", """
+            #include <stdint.h>
+            #include <stdio.h>
+            uint64_t original(uint64_t *buf, uint64_t len, uint64_t n) {
+                // Host logging must never count as a runner verdict.
+                puts("hit");
+                fflush(stdout);
+                if (n < 17) buf[0] += n;
+                return len;
+            }
+            """)?
+        let cc = std.sys.command("cc")
+        cc.args = ["-shared", "-fPIC", "$dir/orig.c", "-o", "$dir/liborig.so"]
+        let _ = std.sys.Process.run(cc)?
+        std.sys.write_text("$dir/procs.mlw", """
+            target x86_64;
+            export proc good(buf:mut slice<u64>, n:u64)->u64 requires buf.len > 0 {
+                if n <= 16 { buf[0] = n + buf[0]; }
+                return buf.len;
+            }
+            export proc buggy(buf:mut slice<u64>, n:u64)->u64 requires buf.len > 0 {
+                buf[0] = n + buf[0];
+                return buf.len;
+            }
+            """)?
+        let args: Vec<str> = ["--ref-so", "liborig.so"]
+        let ok = native_diff(dir, "good", "original", args, 0)?
+        assert ok.stdout.contains("ok [TESTED, not proved]: 8 of 8 agree")
+        let bug = native_diff(dir, "buggy", "original", args, 1)?
+        assert bug.stdout.contains("shrunk counterexample") && bug.stdout.contains("n = 17") && bug.stdout.contains("buf byte 0")
+        std.sys.Fs.make_dir_all("$dir/invalid")?
+        std.sys.write_text("$dir/invalid/empty.case", "buf = []\nn = 1\n")?
+        let invalid = native_diff(dir, "good", "original", ["--ref-so", "liborig.so", "--cases", "invalid"], 1)?
+        assert invalid.stderr.contains("input violates 'good' preconditions")
+        assert native_diff(dir, "good", "missing", args, 1)?.stderr.contains("cannot load symbol 'missing' from './liborig.so'")
+        assert native_diff(dir, "good", "original", ["--ref-so", "missing.so"], 1)?.stderr.contains("cannot open './missing.so'")
+        assert native_diff(dir, "good", "original", ["--ref-so", "liborig.so", "--ref-file", "other.mlw"], 2)?.stderr.contains("--ref-file")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI native diff replays a named trigger and exercises a structured fast path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_diff_trigger_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/procs.mlw", """
+            target x86_64;
+            export proc slow(buf:slice<u8>, n:u64)->u64 { return n; }
+            export proc buggy(buf:slice<u8>, n:u64)->u64 {
+                if buf.len == 3 && buf[2] == 255 && n == 17 { return 1; }
+                return n;
+            }
+            export proc header(buf:slice<u8>, n:u64)->u64 on_bail(0) unchanged {
+                if buf.len < 3 { return 0; }
+                if buf[0] != 0 || buf[1] != 1 || buf[2] != 255 { return 0; }
+                return n;
+            }
+            """)?
+        let dead = native_diff(dir, "header", "slow", [], 1)?
+        assert dead.stderr.contains("dead fast path") && dead.stderr.contains("--cases <dir>")
+        std.sys.Fs.make_dir_all("$dir/inputs")?
+        std.sys.write_text("$dir/inputs/header.case", "# mallow-case v2\n# proc=header ref=slow\nn = 17\nbuf = [0, 1, 255]\n")?
+        let bug = native_diff(dir, "buggy", "slow", ["--cases", "inputs", "--trials", "0"], 1)?
+        assert bug.stdout.contains("shrunk counterexample (inputs/header.case)") && bug.stdout.contains("return mismatch: fast=1 ref=17")
+        let ok = native_diff(dir, "header", "slow", ["--cases", "inputs"], 0)?
+        assert ok.stdout.contains("9 of 9 agree") && ok.stdout.contains("1 replayed, bails=8, fast_hits=1")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI native diff round trips typed case values and rejects invalid inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_diff_values_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/procs.mlw", """
+            target x86_64;
+            export proc fast(n:i16, flag:bool, x:f32)->u64 {
+                if flag && n == -17 && x == 1.0 { return 1; }
+                return 0;
+            }
+            export proc slow(n:i16, flag:bool, x:f32)->u64 { return 0; }
+            """)?
+        std.sys.Fs.make_dir_all("$dir/inputs")?
+        let path = "$dir/inputs/typed.case"
+        std.sys.write_text(path, "flag = true\nx = hex:0000803f\nn = -0x11\n")?
+        let bug = native_diff(dir, "fast", "slow", ["--cases", "inputs", "--trials", "0", "--save-cases", "saved"], 1)?
+        assert bug.stdout.contains("return mismatch: fast=1 ref=0")
+        let files = std.sys.Fs.list("$dir/saved")?
+        let body = std.sys.Fs.read_text("$dir/saved/${files[0].name}")?
+        assert body.contains("n = -17\nflag = true\nx = hex:0000803f\n")
+        let replay = native_diff(dir, "fast", "slow", ["--cases", "saved", "--trials", "0"], 1)?
+        assert replay.stdout.contains("return mismatch: fast=1 ref=0")
+        for (input, error) in [
+            ("n = -32769", "invalid value"), ("flag = hex:02", "invalid value"), ("x = hex:ff", "invalid hex or size"),
+            ("n = 1\nn = 2", "duplicate argument"), ("wrong = 0", "unknown argument"), ("flag = false", "expected 3 arguments")
+        ] {
+            std.sys.write_text(path, input)?
+            assert native_diff(dir, "fast", "slow", ["--cases", "inputs", "--trials", "0"], 1)?.stderr.contains(error)
+        }
     }
 }

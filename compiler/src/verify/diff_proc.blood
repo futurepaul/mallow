@@ -5,6 +5,7 @@ priv struct ProcDiffOptions {
     fast: str = ""
     slow: str = ""
     other: str = ""
+    ref_so: str = ""
     bail: str = ""
     trials: u64 = 200
     seed: u64 = 1
@@ -14,7 +15,7 @@ priv struct ProcDiffOptions {
 
 priv fn proc_diff_options(args: Vec<str>) -> Option<ProcDiffOptions> {
     if args.len() < 2 || args[1].starts_with("-") { return .None }
-    let o = ProcDiffOptions { path: args[1].clone(), other: args[1].clone() }
+    let o = ProcDiffOptions { path: args[1].clone() }
     let i = 2u64
     while i < args.len() {
         let flag = args[i]
@@ -29,6 +30,7 @@ priv fn proc_diff_options(args: Vec<str>) -> Option<ProcDiffOptions> {
             "--proc" => { o.fast = v.clone() }
             "--ref" => { o.slow = v.clone() }
             "--ref-file" => { o.other = v.clone() }
+            "--ref-so" => { o.ref_so = v.clone() }
             "--on-bail" => { o.bail = v.clone() }
             "--cases" => { o.cases = v.clone() }
             "--save-cases" => { o.save = .Some(v.clone()) }
@@ -42,6 +44,8 @@ priv fn proc_diff_options(args: Vec<str>) -> Option<ProcDiffOptions> {
         i += 1
     }
     if o.fast.is_empty() || o.slow.is_empty() { return .None }
+    if !o.other.is_empty() && !o.ref_so.is_empty() { return .None }
+    if o.other.is_empty() { o.other = o.path.clone() }
     .Some(o)
 }
 
@@ -52,13 +56,18 @@ priv fn proc_bail(sig: mallow.ir.FrozenProcSig, value: str) -> Result<Option<u64
     }
     let .Some(t) = sig.ret_ty.lang_ty() else { return .Err("--on-bail requires an integer or bool return") }
     if mallow.ir.lang_is_float(t) { return .Err("--on-bail requires an integer or bool return") }
-    if t is .Bool && (value == "true" || value == "false") { return .Ok(.Some(mallow.ir.lang_truth_word(value == "true"))) }
+    if proc_literal(t, value) is .Some(w) { return .Ok(.Some(w)) }
+    .Err("--on-bail '$value' does not fit ${sig.ret_ty.display()}")
+}
+
+priv fn proc_literal(t: mallow.ir.LangScalarTy, value: str) -> Option<u64> {
+    if t is .Bool && (value == "true" || value == "false") { return .Some(mallow.ir.lang_truth_word(value == "true")) }
     let neg = value.starts_with("-")
     let digits = if neg { value[1..].clone() } else { value.clone() }
     if mallow.syntax.parse_int_lit(digits) is .Some(w) && mallow.ir.lang_literal_fits(w, t, neg) && (!(t is .Bool) || w <= 1) {
-        return .Ok(.Some(if neg { w.wrapping_neg() & mallow.ir.lang_scalar_mask(mallow.ir.lang_storage_bits(t)) } else { w }))
+        return .Some(if neg { w.wrapping_neg() & mallow.ir.lang_scalar_mask(mallow.ir.lang_storage_bits(t)) } else { w })
     }
-    .Err("--on-bail '$value' does not fit ${sig.ret_ty.display()}")
+    .None
 }
 
 // Equal type names in different modules need not imply the same memory layout.
@@ -104,7 +113,7 @@ priv fn proc_library(target: LeanTarget, base: str) -> Result<(), str> needs { M
 
 // One persistent process, two local symbol tables (even for identical names).
 // The original bytes stay separate from both calls, including layout padding.
-priv fn proc_runner(plan: DiffPlan, slow: str, bail: Option<u64>) -> str {
+priv fn proc_runner(plan: DiffPlan, bail: Option<u64>) -> str {
     let (types, args, _) = diff_c_args(plan)
     let n = plan.args.len()
     let ret = "void"
@@ -129,6 +138,9 @@ priv fn proc_runner(plan: DiffPlan, slow: str, bail: Option<u64>) -> str {
         #include <stdio.h>
         #include <stdlib.h>
         #include <string.h>
+        #include <unistd.h>
+        static FILE *reply;
+        static void report(const char *line) { fprintf(reply, "%s\\n", line); }
         typedef $ret (*proc)($types);
         static uint8_t *orig[${n + 1}], *fast[${n + 1}], *slow[${n + 1}];
         static uint64_t len[${n + 1}];
@@ -143,32 +155,41 @@ priv fn proc_runner(plan: DiffPlan, slow: str, bail: Option<u64>) -> str {
           if (!memcmp(x, y, size)) return 0;
           size_t i = 0;
           while (x[i] == y[i]) ++i;
-          printf("%s %s byte %zu: fast=0x%02x %s=0x%02x\\n",
+          fprintf(reply, "%s %s byte %zu: fast=0x%02x %s=0x%02x\\n",
                  bail ? "mutated on bail:" : "mismatch:", name, i, x[i], bail ? "input" : "ref", y[i]);
           return 1;
         }
         static void compare(proc f, proc g) {
           uint64_t a = 0, b = 0;
           int ft = invoke(f, fast, &a), rt = invoke(g, slow, &b);
-          if (ft) { puts(rt ? "both procedures trapped" : "fast procedure trapped"); return; }
+          if (ft) { report(rt ? "both procedures trapped" : "fast procedure trapped"); return; }
           int bailed = $check;
-          if (!bailed && rt) { puts("reference procedure trapped"); return; }
+          if (!bailed && rt) { report("reference procedure trapped"); return; }
           if (!bailed && a != b) {
-            printf("return mismatch: fast=%" PRIu64 " ref=%" PRIu64 "\\n", a, b);
+            fprintf(reply, "return mismatch: fast=%" PRIu64 " ref=%" PRIu64 "\\n", a, b);
             return;
           }
-        $checks  puts(bailed ? "bail" : "hit");
+        $checks  report(bailed ? "bail" : "hit");
         }
         static proc load(const char *path, const char *name) {
           void *so = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-          proc f = so ? dlsym(so, name) : NULL;
-          if (!f) { puts(dlerror()); exit(1); }
+          if (!so) { fprintf(reply, "cannot open '%s': %s\\n", path, dlerror()); exit(1); }
+          dlerror();
+          proc f = dlsym(so, name);
+          const char *err = dlerror();
+          if (err || !f) {
+            fprintf(reply, "cannot load symbol '%s' from '%s': %s\\n", name, path, err ? err : "null address");
+            exit(1);
+          }
           return f;
         }
         static int digit(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
         int main(int argc, char **argv) {
-          if (argc != 3) return 1;
-          proc f = load(argv[1], "${plan.name}"), g = load(argv[2], "$slow");
+          if (argc != 4) return 1;
+          // Keep host logging (including library constructors) out of the reply pipe.
+          reply = fdopen(dup(STDOUT_FILENO), "w");
+          if (!reply || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
+          proc f = load(argv[1], "${plan.name}"), g = load(argv[2], argv[3]);
           signal(SIGILL, trap);
           signal(SIGTRAP, trap);
           signal(SIGFPE, trap);
@@ -180,8 +201,8 @@ priv fn proc_runner(plan: DiffPlan, slow: str, bail: Option<u64>) -> str {
           }
           char *line = NULL;
           size_t cap = 0;
-          puts("ready");
-          fflush(stdout);
+          report("ready");
+          fflush(reply);
           while (getline(&line, &cap, stdin) > 0) {
             char *c = line;
             for (int i = 0; i < $n; ++i, ++c) {
@@ -196,7 +217,7 @@ priv fn proc_runner(plan: DiffPlan, slow: str, bail: Option<u64>) -> str {
               memcpy(slow[i], orig[i], len[i]);
             }
             compare(f, g);
-            fflush(stdout);
+            fflush(reply);
           }
           return 0;
         }
@@ -204,43 +225,113 @@ priv fn proc_runner(plan: DiffPlan, slow: str, bail: Option<u64>) -> str {
         """
 }
 
-// One argument per line in ABI order. "-" is an empty slice or pool.
+// Use raw little-endian memory bytes for layouts (including padding) and
+// floating point (including NaN payloads). Scalars can also use hex: explicitly.
+priv fn proc_case_bytes(a: DiffArg, word: str, named: bool) -> Result<Vec<u8>, str> {
+    if !named || word.starts_with("hex:") {
+        let raw = if named { word[4..].trim().clone() } else { word.clone() }
+        let bytes = diff_unhex(raw)
+        if bytes.is_empty() && raw != "-" && !raw.is_empty() || bytes.len() > DIFF_MAX_BYTES ||
+            bytes.len() % a.size != 0 || !a.many && bytes.len() != a.size {
+            return .Err("invalid hex or size for '${a.name}' (${a.ty})")
+        }
+        return .Ok(bytes)
+    }
+    let .Scalar(p, _) = a.shape else { return .Err("expected hex: bytes for '${a.name}'") }
+    let .Some(t) = mallow.ir.lang_scalar_ty(p) else { return .Err("expected hex: bytes for '${a.name}'") }
+    if mallow.ir.lang_is_float(t) { return .Err("expected hex: bytes for '${a.name}'") }
+    let values: Vec<str> = []
+    if a.many {
+        if !word.starts_with("[") || !word.ends_with("]") { return .Err("expected [...] for '${a.name}'") }
+        let inside = word[1..(word.len() - 1)].trim()
+        if !inside.is_empty() { values = inside.split(",") }
+    } else { values.push(word.clone()) }
+    if values.len() > DIFF_MAX_BYTES / a.size { return .Err("too many elements for '${a.name}'") }
+    let bytes = diff_zeros(values.len() * a.size)
+    for i in 0..values.len() {
+        let value = values[i].trim()
+        let .Some(w) = proc_literal(t, value) else { return .Err("invalid value '$value' for '${a.name}' (${a.ty})") }
+        diff_put(mut bytes, i * a.size, p, w)
+    }
+    .Ok(bytes)
+}
+
+// Named inputs may be reordered. Legacy files have one hex argument per
+// line in ABI order, with "-" for an empty slice or pool.
 priv fn proc_case(path: str, plan: DiffPlan) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Fs } {
     let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    if !(stat is .Some(s) && s.kind is .File && s.len <= 4096 + plan.args.len() * (2 * DIFF_MAX_BYTES + 2)) {
+    // Even a slice of "false, " fits in seven characters per input byte.
+    if !(stat is .Some(s) && s.kind is .File && s.len <= 4096 + plan.args.len() * (7 * DIFF_MAX_BYTES + 2)) {
         return .Err("expected a regular .case file within the input size limit")
     }
     let body: Option<str> = try std.sys.Fs.read_text(path)
     let .Some(text) = body else { return .Err("cannot read case") }
     let trial: Vec<Vec<u8>> = []
+    let seen: Vec<bool> = []
+    for _ in plan.args { trial.push([]); seen.push(false) }
+    let count = 0u64
+    let named = false
     for line in text.split("\n") {
         let word = line.trim()
         if word.is_empty() || word.starts_with("#") { continue }
-        if trial.len() >= plan.args.len() { return .Err("too many arguments") }
-        let a = plan.args[trial.len()]
-        let bytes = diff_unhex(word)
-        if bytes.is_empty() && word != "-" || bytes.len() > DIFF_MAX_BYTES || bytes.len() % a.size != 0 || !a.many && bytes.len() != a.size {
-            return .Err("invalid hex or size for '${a.name}' (${a.ty})")
+        let parts = word.split("=")
+        if count == 0 { named = parts.len() > 1 }
+        if named != (parts.len() > 1) || parts.len() > 2 { return .Err("expected either name = value lines or positional hex") }
+        let i = count
+        if named {
+            let name = parts[0].trim()
+            let .Some(index) = plan.args.find_index({ a => a.name == name }) else { return .Err("unknown argument '$name'") }
+            if seen[index] { return .Err("duplicate argument '$name'") }
+            i = index
+        } else if i >= plan.args.len() { return .Err("too many arguments") }
+        let a = plan.args[i]
+        let bytes = match proc_case_bytes(a, parts[parts.len() - 1].trim(), named) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
         }
         for leaf in a.leaves {
             if leaf.domain.is_empty() { continue }
-            for i in 0..(bytes.len() / a.size) {
-                if !leaf.domain.contains(diff_get(bytes, i * a.size + leaf.at, leaf.prim)) { return .Err("invalid value for '${a.name}'") }
+            for j in 0..(bytes.len() / a.size) {
+                if !leaf.domain.contains(diff_get(bytes, j * a.size + leaf.at, leaf.prim)) { return .Err("invalid value for '${a.name}'") }
             }
         }
-        trial.push(bytes)
+        trial[i] = bytes
+        seen[i] = true
+        count += 1
     }
-    if trial.len() != plan.args.len() { return .Err("expected ${plan.args.len()} arguments, got ${trial.len()}") }
+    if count != plan.args.len() { return .Err("expected ${plan.args.len()} arguments, got $count") }
     .Ok(trial)
 }
 
-priv fn proc_save(o: ProcDiffOptions, trial: Vec<Vec<u8>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn proc_case_value(a: DiffArg, bytes: Vec<u8>) -> str {
+    if a.shape is .Scalar(p, _) && !(p is .F32 | .F64) {
+        let out = if a.many { "[" } else { "" }
+        for i in 0..(bytes.len() / a.size) {
+            if i > 0 { out.push(", ") }
+            let v = diff_get(bytes, i * a.size, p)
+            if p is .Bool { out.push(if v == 0 { "false" } else { "true" }) }
+            else if diff_signed(p) { out.push("${diff_extend(p, v)}") }
+            else { out.push("$v") }
+        }
+        if a.many { out.push("]") }
+        return out
+    }
+    let raw = std.bytes.Bytes.new()
+    for b in bytes { raw.push_hex(b.to_u64(), 2, .Lower) }
+    "hex:${raw.into_str_lossy()}"
+}
+
+priv fn proc_save(o: ProcDiffOptions, plan: DiffPlan, trial: Vec<Vec<u8>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(dir) = o.save else {
         say("hint: re-run with --save-cases [dir] to save this shrunk counterexample")
         return .Ok(())
     }
     let root = if dir.is_empty() { "cases/${o.fast}" } else { dir.clone() }
-    let body = "# proc=${o.fast} ref=${o.slow}\n${diff_request(trial).replace(" ", "\n")}"
+    let body = "# mallow-case v2\n# proc=${o.fast} ref=${o.slow}\n"
+    for i in 0..plan.args.len() {
+        let a = plan.args[i]
+        body.push("${a.name} = ${proc_case_value(a, trial[i])}\n")
+    }
     let hash = mallow.runtime.sha256_hex(std.bytes.of_str(body))
     let path = std.path.join(root, "${hash[..16]}.case")
     if (try std.sys.Fs.make_dir_all(root)).is_err() { return .Err("cannot create '$root'") }
@@ -285,7 +376,7 @@ priv fn proc_compare(
     }
     if broken { return .Err(stopped) }
     say("shrunk counterexample ($origin):\n${diff_show_trial(idx, plan, DiffForm {}, found.trial)}${found.native}")
-    proc_save(o, found.trial)
+    proc_save(o, plan, found.trial)
 }
 
 priv fn proc_session(
@@ -306,6 +397,7 @@ priv fn proc_session(
             .Ok(t) => t
             .Err(e) => return .Err("$path: $e")
         }
+        if !o.ref_so.is_empty() && !diff_met(plan, trial) { return .Err("$path: input violates '${o.fast}' preconditions") }
         if proc_compare(o, idx, plan, move trial, mut runner, mut counts, path) is .Err(e) { return .Err(e) }
     }
     if counts.diffs > 0 { return .Ok(1) }
@@ -323,40 +415,32 @@ priv fn proc_session(
     let stats = ""
     if bail is .Some(w) {
         stats = ", bails=${counts.bails}, fast_hits=${counts.hits}"
-        if counts.bails == 0 { return .Err("bail path (ret == $w) was never exercised$stats") }
-        if counts.hits == 0 { return .Err("fast path (ret != $w) was never exercised — dead fast path$stats") }
+        let hint = "\nhint: use --cases <dir> with a .case input that triggers the missing path"
+        if counts.bails == 0 { return .Err("bail path (ret == $w) was never exercised$stats$hint") }
+        if counts.hits == 0 { return .Err("fast path (ret != $w) was never exercised — dead fast path$stats$hint") }
     }
     if total == 0 { return .Err(if o.trials == 0 { "no cases to replay in '$root'" } else { "no input satisfied both procedures' preconditions" }) }
-    say("ok: $total of $total agree (${o.fast} vs ${o.slow}, ${paths.len()} replayed$stats)")
+    say("ok [TESTED, not proved]: $total of $total agree (${o.fast} vs ${o.slow}, ${paths.len()} replayed$stats)")
     .Ok(0)
 }
 
-priv fn proc_diff(o: ProcDiffOptions) -> Result<u8, str> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let fast = match load_lean_target(o.path, o.fast) {
-        .Ok(t) => t
-        .Err(e) => return .Err(e)
+// A Mallow reference supplies a second checked signature and preconditions.
+// A host symbol instead assumes the fast procedure's ABI and input contract.
+priv fn proc_reference(o: ProcDiffOptions, sig: mallow.ir.FrozenProcSig, mut plan: DiffPlan, dir: str) -> Result<str, str>
+    needs { MwCert, std.sys.Fs, std.sys.Process } {
+    if !o.ref_so.is_empty() {
+        // dlopen searches system libraries for bare names. Treat these as paths.
+        return .Ok(if o.ref_so.contains("/") { o.ref_so.clone() } else { "./${o.ref_so}" })
     }
     let slow = match load_lean_target(o.other, o.slow) {
         .Ok(t) => t
         .Err(e) => return .Err(e)
     }
-    let left = fast.modules[0].ir
     let right = slow.modules[0].ir
-    let .Some(fi) = left.index.proc_by_name.get_cloned(o.fast) else { return .Err("no procedure '${o.fast}'") }
     let .Some(si) = right.index.proc_by_name.get_cloned(o.slow) else { return .Err("no procedure '${o.slow}'") }
-    let sig = left.index.procs[fi]
     let mismatch = "ABI mismatch between '${o.fast}' and '${o.slow}'"
     if !mallow.ir.sigs_abi_identical(sig, right.index.procs[si]) {
         return .Err("$mismatch: parameter types, modifiers, order and return type must match")
-    }
-    if sig.params.any({ p => p.is_guarded_u32 }) { return .Err("guarded_u32 needs a reserved arena") }
-    let bail = match proc_bail(sig, o.bail) {
-        .Ok(s) => s
-        .Err(e) => return .Err(e)
-    }
-    let plan = match diff_plan(left, o.fast) {
-        .Ok(p) => p
-        .Err(e) => return .Err(e)
     }
     let other = match diff_plan(right, o.slow) {
         .Ok(p) => p
@@ -370,17 +454,41 @@ priv fn proc_diff(o: ProcDiffOptions) -> Result<u8, str> needs { MwCert, std.sys
         if !plan.pre.contains(pred) { plan.pre.push(pred) }
     }
     for mark in other.marks { if !plan.marks.contains(mark) { plan.marks.push(mark) } }
+    if proc_library(slow, "$dir/slow") is .Err(e) { return .Err("${o.slow}: $e") }
+    .Ok("$dir/slow.so")
+}
+
+priv fn proc_diff(o: ProcDiffOptions) -> Result<u8, str> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let fast = match load_lean_target(o.path, o.fast) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let left = fast.modules[0].ir
+    let .Some(fi) = left.index.proc_by_name.get_cloned(o.fast) else { return .Err("no procedure '${o.fast}'") }
+    let sig = left.index.procs[fi]
+    if sig.params.any({ p => p.is_guarded_u32 }) { return .Err("guarded_u32 needs a reserved arena") }
+    let bail = match proc_bail(sig, o.bail) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let plan = match diff_plan(left, o.fast) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
     let tmp = std.r#test.TempDir.with_prefix("mallow_diff_") catch {
         std.sys.IoError { kind, .. } => return .Err("cannot create a temporary directory: $kind")
     }
     defer std.r#test.TempDir.close_quiet(move tmp)
     let dir = tmp.path()
+    let reference = match proc_reference(o, sig, mut plan, dir) {
+        .Ok(path) => path
+        .Err(e) => return .Err(e)
+    }
     if proc_library(fast, "$dir/fast") is .Err(e) { return .Err("${o.fast}: $e") }
-    if proc_library(slow, "$dir/slow") is .Err(e) { return .Err("${o.slow}: $e") }
-    if (try std.sys.write_text("$dir/runner.c", proc_runner(plan, o.slow, bail))).is_err() { return .Err("cannot write runner") }
+    if (try std.sys.write_text("$dir/runner.c", proc_runner(plan, bail))).is_err() { return .Err("cannot write runner") }
     if proc_cc(["-O2", "-o", "$dir/runner", "$dir/runner.c", "-ldl"]) is .Err(e) { return .Err("cannot build runner:\n$e") }
     let cmd = std.sys.command("$dir/runner")
-    cmd.args = ["$dir/fast.so", "$dir/slow.so"]
+    cmd.args = ["$dir/fast.so", reference, o.slow.clone()]
     let runner = match diff_spawn(cmd, "$dir/runner.log") {
         .Ok(child) => move child
         .Err(e) => return .Err(e)
@@ -396,7 +504,7 @@ pub fn run_diff_proc(args: Vec<str>) -> u8 needs { MwCert, std.sys.Env, std.sys.
     let .Some(o) = proc_diff_options(args) else {
         std.sys.Stdio.eprintln("""
             usage: mallow diff <file.mlw> --proc <fast> --ref <slow>
-                       [--ref-file <other.mlw>] [--on-bail <val>]
+                       [--ref-file <other.mlw> | --ref-so <path.so>] [--on-bail <val>]
                        [--trials N] [--seed S]
                        [--cases <dir>] [--save-cases [<dir>]]
             """)

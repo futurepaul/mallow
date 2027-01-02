@@ -1,4 +1,4 @@
-import Std
+import MallowCert.Core.GpuScalar
 
 /-! Canonical Vulkan compute profile. Words are unsigned and little endian.
     The certificate is a typed decoding witness. The decoder must consume
@@ -121,6 +121,8 @@ inductive Ty where
   | u | f | pred
   deriving DecidableEq, BEq, Inhabited, Repr
 
+def Ty.ofScalar : Core.GpuScalar.Kind → Ty | .u32 => .u | .f32 => .f
+
 def Ty.id : Ty → Nat | .u => 2 | .f => 3 | .pred => 4
 def Ty.ptr : Ty → Nat | .u => 11 | .f => 12 | .pred => 0
 
@@ -142,6 +144,7 @@ structure Policy where
   threads : Nat
   buffers : List Binding
   shared : List Nat
+  scalars : Core.GpuScalar.Layout
 
 inductive Bin where
   | add | sub | mul | udiv | band | bor | xor | shl | shr | eq | ne | lt | le | gt | ge
@@ -165,6 +168,7 @@ inductive Term where
   | num (n : Nat)
   | gid | tid | group
   | len (binding : Nat)
+  | param (slot : Nat)
   | unknown (id : Nat)
   | bin (op : Bin) (x y : Term)
   deriving DecidableEq, BEq, Repr, Inhabited
@@ -202,6 +206,7 @@ inductive Calc where
   | literal (ty : Ty) (n : Nat)
   | builtin (axis : Nat)
   | length (binding : Nat)
+  | param (slot : Nat) (kind : Core.GpuScalar.Kind)
   | bin (op : Bin) (x y : Value)
 
 structure Phi where
@@ -243,17 +248,29 @@ private def sharedDecl (k n : Nat) : List Inst :=
   let v := sharedId k
   [⟨43,[2,v+1,n]⟩,⟨28,[v+2,2,v+1]⟩,⟨32,[v+3,4,v+2]⟩,⟨59,[v+3,v,4]⟩]
 
+-- IDs 20..24 are the Block struct, Uniform block pointer, variable and
+-- two Uniform member pointer types. IDs 32..63 are constant field indices.
+private def scalarDecorations (p : Policy) : List Inst :=
+  if p.scalars.fields.isEmpty then [] else
+  [⟨71,[20,2]⟩,⟨71,[22,34,0]⟩,⟨71,[22,33,Core.GpuScalar.binding p.buffers.length false]⟩] ++
+  p.scalars.fields.zipIdx.map fun (_,i) => ⟨72,[20,i,35,Core.GpuScalar.offset i]⟩
+
+private def scalarDecl (p : Policy) : List Inst :=
+  if p.scalars.fields.isEmpty then [] else
+  [⟨30,20 :: p.scalars.fields.map (fun t => (Ty.ofScalar t).id)⟩,
+   ⟨32,[21,2,20]⟩,⟨32,[23,2,2]⟩,⟨32,[24,2,3]⟩,⟨59,[21,22,2]⟩]
+
 /-- Shader, Logical/GLSL450, GLCompute, LocalSize. Only Input variables
     occur in the SPIR-V 1.3 entry interface. Set zero in source ABI order. -/
 def preludeRows (p : Policy) : List Inst :=
   [⟨17,[1]⟩,⟨14,[0,1]⟩,⟨15,[5,18] ++ p.name ++ [8,9,10]⟩,⟨16,[18,17,p.threads,1,1]⟩,
    ⟨71,[8,11,28]⟩,⟨71,[9,11,27]⟩,⟨71,[10,11,26]⟩] ++
-  p.buffers.zipIdx.flatMap (fun (b,k) => decorate k b) ++
+  p.buffers.zipIdx.flatMap (fun (b,k) => decorate k b) ++ scalarDecorations p ++
   [⟨19,[1]⟩,⟨21,[2,32,0]⟩,⟨22,[3,32]⟩,⟨20,[4]⟩,⟨33,[5,1]⟩,⟨23,[6,2,3]⟩,
    ⟨32,[7,1,6]⟩,⟨32,[11,12,2]⟩,⟨32,[12,12,3]⟩,⟨32,[13,4,2]⟩,
    ⟨59,[7,8,1]⟩,⟨59,[7,9,1]⟩,⟨59,[7,10,1]⟩,⟨43,[2,14,264]⟩] ++
   (List.range 32).map (fun i => ⟨43,[2,32+i,i]⟩) ++
-  p.buffers.zipIdx.flatMap (fun (b,k) => bufferDecl k b) ++
+  p.buffers.zipIdx.flatMap (fun (b,k) => bufferDecl k b) ++ scalarDecl p ++
   p.shared.zipIdx.flatMap (fun (n,k) => sharedDecl k n)
 
 def Access.rows (p : Policy) (d : Nat) (a : Access) : List Inst :=
@@ -278,6 +295,9 @@ def Code.constants : Code → List Inst
 def Code.rows (p : Policy) (prev : Nat) : Code → List Inst × Nat
   | .done | .calc _ (.literal ..) => ([],prev)
   | .calc d (.builtin n) => ([⟨61,[6,d+1,8+n]⟩,⟨81,[2,d,d+1,0]⟩],prev)
+  | .calc d (.param i t) =>
+    let ptr := if t == .u32 then 23 else 24
+    ([⟨65,[ptr,d+1,22,32+i]⟩,⟨61,[(Ty.ofScalar t).id,d,d+1]⟩],prev)
   | .calc d (.length k) => ([⟨68,[2,d,bufId k,0]⟩],prev)
   | .calc d (.bin op x y) => ([⟨op.opcode,[op.result.id,d,x.id,y.id]⟩],prev)
   | .access d a => (a.rows p d,prev)

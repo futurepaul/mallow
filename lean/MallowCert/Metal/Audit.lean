@@ -3,6 +3,11 @@ import MallowCert.Metal.Ffi
 
 namespace MallowCert.Metal
 
+example := @MallowCert.Core.GpuScalar.field_grant
+example := @MallowCert.Spirv.scalar_readonly
+example := @MallowCert.Spirv.belowScalar_sound
+example := @MallowCert.Metal.metal_checkObject_defined
+
 private def wire (ws : List Nat) : ByteArray := ⟨(ws.flatMap Spirv.pack).toArray⟩
 
 open Lean in
@@ -30,7 +35,8 @@ run_cmd do
   for (name, ci) in env.constants do
     if let some idx := env.getModuleIdxFor? name then
       let owner := env.header.moduleNames[idx.toNat]!
-      unless owner == `MallowCert.Core.RaceFree || owner.toString.startsWith "MallowCert.Metal." do continue
+      unless owner == `MallowCert.Core.RaceFree || owner == `MallowCert.Core.GpuScalar ||
+          owner.toString.startsWith "MallowCert.Metal." do continue
       unless seen.contains owner do seen := owner :: seen
     if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
       throwError "Incomplete Metal declaration {name}"
@@ -41,7 +47,8 @@ run_cmd do
     for ax in ← collectAxioms name do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
-  for owner in [`MallowCert.Core.RaceFree, `MallowCert.Metal.Mach, `MallowCert.Metal.Machine, `MallowCert.Metal.Certify,
+  for owner in [`MallowCert.Core.RaceFree, `MallowCert.Core.GpuScalar,
+      `MallowCert.Metal.Mach, `MallowCert.Metal.Machine, `MallowCert.Metal.Certify,
       `MallowCert.Metal.Object, `MallowCert.Metal.Ffi] do
     unless seen.contains owner do throwError "Missing Metal module {owner}"
   logInfo m!"Audited {count} Metal theorems, 0 forbidden axioms, 0 unexpected axioms, 0 sorry ({stated} stated in source, the rest generated)"

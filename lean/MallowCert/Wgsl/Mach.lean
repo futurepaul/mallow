@@ -53,9 +53,16 @@ private def syntaxWGSL : SyntaxProfile where
   access := access
   barrier := "workgroupBarrier();"
 
+private def scalarBlock (p : Policy) : Doc :=
+  if p.scalars.fields.isEmpty then .empty else
+  let k := Core.GpuScalar.binding p.buffers.length false
+  .seq (.scope (s!"struct {paramType p} " ++ "{") (lines (p.scalars.fields.zipIdx.map fun (t,i) =>
+    s!"  f{i} : {scalar (.ofScalar t)},")) "}")
+    (.line s!"@group(0) @binding({k}) var<uniform> {paramName p} : {paramType p};")
+
 def program (p : Policy) (m : Module) : Doc :=
   let c := Context.mk p (atomicFields m.code)
-  let decls := p.buffers.zipIdx.foldr (fun (b,k) t => Doc.seq (buffer c k b) t) .empty
+  let decls := p.buffers.zipIdx.foldr (fun (b,k) t => Doc.seq (buffer c k b) t) (scalarBlock p)
   let arrays := p.shared.zipIdx.map fun (n,k) => s!"var<workgroup> sh{k} : array<u32, {n}>;"
   let header := [s!"@compute @workgroup_size({p.threads}) fn {entry p}(",
     "  @builtin(global_invocation_id) gid : vec3<u32>,",

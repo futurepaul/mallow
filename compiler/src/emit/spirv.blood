@@ -1,7 +1,8 @@
 namespace mallow.emit
 
-/// One Vulkan compute entry. Descriptor set zero follows ABI parameter
-/// order. The host must satisfy the source length requirements in SPP1.
+/// One Vulkan compute entry. Descriptor set zero holds storage buffers in declaration
+/// order, followed by one optional uniform block of u32 and f32 parameters.
+/// The host must satisfy the source length requirements in SPP1.
 pub struct SpirvArtifact {
     pub entry: str
     pub policy: Vec<u8>
@@ -20,12 +21,12 @@ priv fn spv_words(mut wire: std.bytes.Bytes, words: Vec<u32>) {
 }
 
 // Only a frozen source contract can relate two descriptor lengths.
-priv fn spv_at_least(pr: mallow.ir.IrProc, binding: u64) -> u32 {
-    let name = pr.abi_params[binding].name
+priv fn spv_at_least(pr: mallow.ir.IrProc, buffers: Vec<mallow.ir.IrParam>, binding: u64) -> u32 {
+    let name = buffers[binding].name
     for pred in pr.requires_preds {
         if pred.lhs is .ParamLen(a) && pred.rhs is .ParamLen(b) {
-            for i in 0..pr.abi_params.len() {
-                let other = pr.abi_params[i].name
+            for i in 0..buffers.len() {
+                let other = buffers[i].name
                 if (a == name && b == other && pred.op is .Ge | .Eq)
                     || (b == name && a == other && pred.op is .Le | .Eq) {
                     return i.to_u32()
@@ -36,19 +37,33 @@ priv fn spv_at_least(pr: mallow.ir.IrProc, binding: u64) -> u32 {
     binding.to_u32()
 }
 
+// Only direct source comparisons authorize using a scalar guard in place
+// of a descriptor length. A strict inequality also implies the weak bound.
+priv fn spv_scalar_bound(pr: mallow.ir.IrProc, scalar: str, buffer: str) -> bool {
+    for pred in pr.requires_preds {
+        if pred.lhs is .Param(x) && x == scalar && pred.rhs is .ParamLen(y) && y == buffer
+            && pred.op is .Le | .Lt | .Eq { return true }
+        if pred.rhs is .Param(x) && x == scalar && pred.lhs is .ParamLen(y) && y == buffer
+            && pred.op is .Ge | .Gt | .Eq { return true }
+    }
+    false
+}
+
 priv fn spv_policy(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Vec<u8> fails { SpvError } {
     spv_require(pr.workgroup_size > 0 && pr.workgroup_size <= 1024, "expected workgroup(1..1024)")?
     let w = std.bytes.Bytes.new()
     w.push_str("SPP1")
     w.push_u32_le(pr.name.len().to_u32())
     for i in 0..pr.name.len() { w.push_u32_le(pr.name.byte(i).to_u32()) }
-    spv_words(mut w, [pr.workgroup_size, pr.abi_params.len().to_u32()])
-    for k in 0..pr.abi_params.len() {
-        let p = pr.abi_params[k]
+    let buffers = pr.abi_params.filter { p => p.ty is .Buffer { .. } }
+    let scalars = pr.abi_params.filter { p => !(p.ty is .Buffer { .. }) }
+    spv_words(mut w, [pr.workgroup_size, buffers.len().to_u32()])
+    for k in 0..buffers.len() {
+        let p = buffers[k]
         let .Buffer { elem_label, elem_size, is_mut } = p.ty else {
             fail SpvError { message: "expected storage buffer parameter '${p.name}'" }
         }
-        spv_words(mut w, [if is_mut { 1 } else { 0 }, spv_at_least(pr, k), elem_size])
+        spv_words(mut w, [if is_mut { 1 } else { 0 }, spv_at_least(pr, buffers, k), elem_size])
         if elem_label == "u32" || elem_label == "f32" {
             spv_words(mut w, [0, 1, if elem_label == "u32" { 0 } else { 1 }, 0])
         } else {
@@ -71,6 +86,26 @@ priv fn spv_policy(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Vec<u8> 
         }
         spv_require(slot.is_shared && slot.size == count * 4, "invalid shared array")?
         w.push_u32_le(count)
+    }
+    // Optional SPP1 trailer: types, then (scalar slot, storage binding)
+    // pairs. The witness cannot add requirements or choose byte offsets.
+    if !scalars.is_empty() {
+        w.push_u32_le(scalars.len().to_u32())
+        let bounds: Vec<(u32, u32)> = []
+        for i in 0..scalars.len() {
+            let p = scalars[i]
+            spv_require(p.ty is .Prim(.U32 | .F32), "expected buffer, u32 or f32 parameter '${p.name}'")?
+            w.push_u32_le(if p.ty is .Prim(.U32) { 0 } else { 1 })
+            if p.ty is .Prim(.U32) {
+                for k in 0..buffers.len() {
+                    if spv_scalar_bound(pr, p.name, buffers[k].name) {
+                        bounds.push((i.to_u32(), k.to_u32()))
+                    }
+                }
+            }
+        }
+        w.push_u32_le(bounds.len().to_u32())
+        for (i, k) in bounds { spv_words(mut w, [i, k]) }
     }
     std.bytes.Bytes.into_vec(move w)
 }
@@ -344,13 +379,22 @@ priv fn spv_path(mut b: SpvBuilder, start: u64, stop: u64, depth: u64) -> Vec<ma
 priv fn spv_certificate(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Vec<u8> fails { SpvError } {
     let b = SpvBuilder { pr: pr.clone(), wire: std.bytes.Bytes.new(), bindings: Map.new(),
         fields: Map.new(), seen: Vec.filled(pr.blocks.len(), false) }
-    for i in 0..pr.abi_params.len() { b.bindings.insert(pr.abi_params[i].val.idx, i.to_u32()) }
+    b.wire.push_str("SPC1")
+    let slot: u32 = 0
+    for p in pr.abi_params {
+        if p.ty is .Buffer { .. } {
+            let k = b.bindings.len().to_u32()
+            b.bindings.insert(p.val.idx, k)
+        } else {
+            spv_words(mut b.wire, [11, p.val.idx, slot])
+            slot += 1
+        }
+    }
     for layout in idx.layouts {
         for i in 0..layout.fields.len() {
             b.fields.insert((layout.name.clone(), layout.fields[i].name.clone()), i.to_u32())
         }
     }
-    b.wire.push_str("SPC1")
     let _ = spv_path(mut b, 0, pr.blocks.len(), 0)?
     // If both arms return to inline_exit the IR still allocates an
     // isolated if_merge. It has no instructions or incident edges.

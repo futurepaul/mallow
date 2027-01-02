@@ -11,6 +11,7 @@ open Spirv
 structure Dispatch where
   group : Nat
   bindingBytes : Nat → Nat
+  words : Core.GpuScalar.Words
   regions : Core.Regions
   base : Nat → BitVec 64
 
@@ -18,10 +19,12 @@ def Dispatch.length (d : Dispatch) (p : Policy) (k : Nat) :=
   d.bindingBytes k / (p.buffers[k]?.getD default).stride
 
 def Dispatch.launch (d : Dispatch) (p : Policy) : Launch :=
-  ⟨d.group,d.length p,d.regions,d.base⟩
+  ⟨d.group,d.length p,d.words,d.regions,d.base⟩
 
 structure Conforms (p : Policy) (d : Dispatch) : Prop where
   group : d.group < 2^32
+  scalars : Core.GpuScalar.Conforms p.scalars d.words (d.length p) d.regions
+    (region false p.buffers.length) (d.base (region false p.buffers.length))
   storage : ∀ k b, p.buffers[k]? = some b →
     d.length p k < 2^32 ∧ d.length p b.atLeast ≤ d.length p k ∧
     Core.Grant d.regions (region false k) (d.base (region false k)) (d.bindingBytes k) b.writable
@@ -34,7 +37,7 @@ theorem arrayLength {p d k b} (v : Conforms p d) (hb : p.buffers[k]? = some b) (
   simp [Dispatch.length,hb]
 
 theorem Conforms.grants {p d} (v : Conforms p d) : Spirv.Conforms p (d.launch p) := by
-  refine ⟨v.group,?_,v.arrays⟩
+  refine ⟨v.group,v.scalars,?_,v.arrays⟩
   intro k b hb
   obtain ⟨size,le,g⟩ := v.storage _ _ hb
   refine ⟨size,le,?_⟩

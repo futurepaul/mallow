@@ -2,7 +2,7 @@ import MallowCert.Spirv.Certify
 
 /-! SPP1 and SPC1 consist entirely of little-endian u32s. SPP1, supplied
     separately from the object, fixes the entry, LocalSize, set-zero ABI,
-    layout, length dependencies, permissions and shared array lengths.
+    layout, length dependencies, permissions, shared arrays and scalar fields.
     SPC1 is a compact structured instruction witness with local value names.
     Physical IDs are assigned here, never taken on trust from the witness. -/
 namespace MallowCert.Spirv
@@ -30,11 +30,13 @@ private def full {α} (tag : Nat) (read : Read α) (bytes : ByteArray) : Except 
   unless s.words.isEmpty do throw "trailing words"
   return x
 
-private def scalar : Read Ty := do
+private def scalarKind : Read Core.GpuScalar.Kind := do
   match ← word with
-  | 0 => return .u
-  | 1 => return .f
+  | 0 => return .u32
+  | 1 => return .f32
   | _ => throw "expected u32 or f32"
+
+private def scalar : Read Ty := Ty.ofScalar <$> scalarKind
 
 private def flag : Read Bool := do
   let w ← word
@@ -59,6 +61,22 @@ private def readBinding (count : Nat) : Read Binding := do
   require (record || (n == 1 && stride == 4)) "invalid scalar stride"
   return ⟨stride,fields.reverse,record,writable,atLeast⟩
 
+-- An optional nonempty trailer keeps buffer-only policies byte-identical.
+-- Only the independent policy can supply a scalar-to-length requirement.
+private def readScalars (count : Nat) : Read Core.GpuScalar.Layout := do
+  if (← get).words.isEmpty then return ⟨[],[]⟩
+  let n ← word
+  require (0 < n && n ≤ 32) "expected 1..32 scalar parameters"
+  let fields ← (List.range n).mapM fun _ => scalarKind
+  let size ← word
+  require (size ≤ count * n) "too many scalar bounds"
+  let bounds ← (List.range size).mapM fun _ => do
+    let i ← word
+    let k ← word
+    require (fields[i]? == some .u32 && k < count) "invalid scalar bound"
+    pure (i,k)
+  return ⟨fields,bounds⟩
+
 private def readPolicy : Read Policy := do
   let size ← word
   require (0 < size && size ≤ 255) "invalid entry length"
@@ -78,7 +96,7 @@ private def readPolicy : Read Policy := do
   require (n ≤ 32) "too many shared arrays"
   let arrays ← (List.range n).mapM fun _ => word
   require (arrays.sum ≤ 12288 && arrays.all (· > 0)) "invalid workgroup storage"
-  return ⟨packed,threads,bs,arrays⟩
+  return ⟨packed,threads,bs,arrays,← readScalars count⟩
 
 def decodePolicy := full 0x31505053 readPolicy
 
@@ -169,6 +187,11 @@ private def simple (p : Policy) (env : Locals) (tag d : Nat) : Read (Code × Loc
   | 9 =>
     let key ← word
     return (.done,← define env key (← operand env))
+  | 11 =>
+    let key ← word
+    let i ← word
+    let some t := p.scalars.fields[i]? | throw "unknown scalar parameter"
+    return (.calc d (.param i t),← define env key { id := d, ty := .ofScalar t, term := .param i })
   | _ => throw "unsupported SPC1 instruction"
 
 -- Every block ends in 0. Selections (7) have two lexical children. Loop

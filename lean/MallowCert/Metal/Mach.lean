@@ -85,6 +85,12 @@ def payload (tag base : String) (b : ByteArray) : Except String ByteArray := do
 def entry (p : Policy) : String :=
   String.ofList (((p.name.flatMap pack).takeWhile (· != 0)).map (Char.ofNat ·.toNat))
 
+-- The entry point is a user identifier in the same module scope as the
+-- uniform declaration. Keep both generated names distinct even for a
+-- kernel named params or ScalarParams.
+def paramName (p : Policy) := if entry p == "params" then "params_" else "params"
+def paramType (p : Policy) := if entry p == "ScalarParams" then "ScalarParams_" else "ScalarParams"
+
 def policy (tag : String) (b : ByteArray) : Except String Policy := do
   let p ← Spirv.decodePolicy (← payload tag "SPP1" b)
   let name := entry p
@@ -160,6 +166,7 @@ def statement (s : SyntaxProfile) (c : Context) : Code → Doc
   | .seq a b => .seq (statement s c a) (statement s c b)
   | .calc d (.literal ty n) => .line (s.literal d ty n)
   | .calc d (.builtin n) => .line (s.letVal d .u (s.axis n))
+  | .calc d (.param i t) => .line (s.letVal d (.ofScalar t) s!"{paramName c.p}.f{i}")
   | .calc d (.length k) => .line (s.letVal d .u (s.length k))
   | .calc d (.bin op x y) => .line (s.letVal d op.result s!"v{x.id} {symbol op} v{y.id}")
   | .access d a => s.access c d a
@@ -235,14 +242,22 @@ private def syntaxMSL : SyntaxProfile where
   access := access
   barrier := "threadgroup_barrier(mem_flags::mem_threadgroup);"
 
+private def scalarBlock (p : Policy) : Doc :=
+  if p.scalars.fields.isEmpty then .empty else
+  .scope (s!"struct {paramType p} " ++ "{") (lines (p.scalars.fields.zipIdx.map fun (t,i) =>
+    s!"  {scalar (.ofScalar t)} f{i};")) "};"
+
 /-- Device pointers occupy slots 0..B-1, u32 element counts B..2B-1.
+    The optional constant scalar block occupies slot 2B.
     Launch exactly the declared number of threads along x. -/
 def program (p : Policy) (m : Module) : Doc :=
   let c := Context.mk p (atomicFields m.code)
-  let decls := p.buffers.zipIdx.foldr (fun (b,k) t => Doc.seq (record c k b) t) .empty
+  let decls := p.buffers.zipIdx.foldr (fun (b,k) t => Doc.seq (record c k b) t) (scalarBlock p)
   let args := p.buffers.zipIdx.map (fun (b,k) => buffer c k b) ++
     (List.range p.buffers.length).map (fun k =>
       s!"  constant uint& len{k} [[buffer({p.buffers.length+k})]],") ++
+    (if p.scalars.fields.isEmpty then [] else
+      [s!"  constant {paramType p}& {paramName p} [[buffer({Core.GpuScalar.binding p.buffers.length true})]],"]) ++
     ["  uint gid [[thread_position_in_grid]],", "  uint tid [[thread_position_in_threadgroup]],",
      "  uint bid [[threadgroup_position_in_grid]])"]
   let arrays := p.shared.zipIdx.map fun (n,k) => s!"threadgroup uint sh{k}[{n}];"

@@ -113,6 +113,7 @@ theorem upper_sound {p a u path} (v : Conforms p a) (lane : u.lane < p.threads)
   have := v.group
   induction x with
   | num => exact Nat.le_refl _
+  | param i => exact refine_sound h (Nat.le_sub_one_of_lt (a.words i).toNat_lt)
   | bin op x y ih jh => rw [upper]; exact refine_sound h (binHi_sound ih jh op)
   | _ => simp only [upper]; apply refine_sound h; simp only [Term.eval]; omega
 
@@ -134,6 +135,17 @@ theorem below_sound {p a u path x y} (v : Conforms p a) (lane : u.lane < p.threa
     exact Nat.lt_of_le_of_lt (Nat.le_trans (upper_sound v lane h x) (of_decide_eq_true test))
       (h _ mem)
 
+def belowScalar (p : Policy) (path : Path) (x : Term) (binding : Nat) :=
+  p.scalars.bounds.any fun (i,k) => k == binding && below p path x (.param i)
+
+theorem belowScalar_sound {p a u path x k} (v : Conforms p a) (lane : u.lane < p.threads)
+    (h : Holds p a u path) (ok : belowScalar p path x k) :
+    x.eval p a u < a.lengths k := by
+  obtain ⟨⟨i,j⟩,mem,test⟩ := List.any_eq_true.mp ok
+  simp only [Bool.and_eq_true,beq_iff_eq] at test
+  obtain ⟨rfl,lt⟩ := test
+  exact Nat.lt_of_lt_of_le (below_sound v lane h lt) (v.scalars.bounds _ _ mem)
+
 def checkAccess (p : Policy) (path : Path) (m : Access) : Option String :=
   if m.shared then
     match p.shared[m.binding]? with
@@ -145,7 +157,8 @@ def checkAccess (p : Policy) (path : Path) (m : Access) : Option String :=
     | some b =>
       if m.effect.writes && !b.writable then some "write to read-only storage buffer"
       else if m.offset p + 4 > b.stride then some "field exceeds ArrayStride"
-      else if below p path m.index.term (.len m.binding) || below p path m.index.term (.len b.atLeast)
+      else if below p path m.index.term (.len m.binding) || below p path m.index.term (.len b.atLeast) ||
+          belowScalar p path m.index.term m.binding
       then none else some s!"storage buffer {m.binding}: index not proved in bounds"
 
 theorem element_grant {a : Launch} {r n stride i off wr write}
@@ -184,9 +197,11 @@ theorem access_sound {p a u path m} (v : Conforms p a) (lane : u.lane < p.thread
     have mode : m.effect.writes → b.writable := by simpa using hw
     obtain ⟨_,le,g⟩ := v.buffers _ _ hb
     have hi : m.index.term.eval p a u < a.lengths m.binding := by
-      rcases Bool.or_eq_true_iff.mp proved with lt | lt
+      simp only [Bool.or_eq_true] at proved
+      rcases proved with (lt | lt) | lt
       · exact Nat.lt_of_lt_of_le (below_sound v lane h lt) (Nat.mod_le ..)
       · exact Nat.lt_of_lt_of_le (below_sound v lane h lt) (Nat.le_trans (Nat.mod_le ..) le)
+      · exact belowScalar_sound v lane h lt
     simp only [sh,Bool.false_eq_true,↓reduceIte,hb,Option.getD_some]
     exact ⟨⟨b,rfl,hi,mode⟩,by omega,element_grant g hi (by omega) mode⟩
 
@@ -195,7 +210,9 @@ theorem access_sound {p a u path m} (v : Conforms p a) (lane : u.lane < p.thread
     A read or a phi contributes a fresh word, never a guessed constant. -/
 def positiveLiteral : Term → Bool | .num n => n != 0 | _ => false
 
-def arithmeticIssue (p : Policy) (path : Path) : Calc → Option String
+def calcIssue (p : Policy) (path : Path) : Calc → Option String
+  | .param i t =>
+    if p.scalars.fields[i]? = some t then none else some "invalid scalar parameter read"
   | .bin .udiv _ y =>
     if positiveLiteral y.term || below p path (.num 0) y.term
     then none else some "integer divisor may be zero"
@@ -204,6 +221,10 @@ def arithmeticIssue (p : Policy) (path : Path) : Calc → Option String
   | _ => none
 
 def Defined (p : Policy) (a : Launch) (u : Input) : Code → Prop
+  | .calc _ (.param i t) =>
+    let r := region false p.buffers.length
+    p.scalars.fields[i]? = some t ∧
+      Core.Grant a.regions r (a.base r + BitVec.ofNat 64 (Core.GpuScalar.offset i)) 4 false
   | .calc _ (.bin .udiv _ y) => y.term.eval p a u ≠ 0
   | .calc _ (.bin .shl _ y) | .calc _ (.bin .shr _ y) => y.term.eval p a u < 32
   | .seq x y => Defined p a u x ∧ Defined p a u y
@@ -215,7 +236,7 @@ def Defined (p : Policy) (a : Launch) (u : Input) : Code → Prop
   | _ => True
 
 def issue (p : Policy) (path : Path) : Code → Option String
-  | .calc _ rhs => arithmeticIssue p path rhs
+  | .calc _ rhs => calcIssue p path rhs
   | .access _ m => checkAccess p path m
   | .seq x y => issue p path x <|> issue p path y
   | .branch _ c x y _ => issue p (assume path true c.term) x <|> issue p (assume path false c.term) y
@@ -230,10 +251,14 @@ theorem issue_defined {p a u path} (v : Conforms p a) (lane : u.lane < p.threads
   | done | sync | access => trivial
   | «calc» d rhs =>
     cases rhs <;> try trivial
+    case param i t =>
+      simp only [issue,calcIssue] at ok
+      split at ok <;> try contradiction
+      exact ⟨by assumption,Core.GpuScalar.field_grant v.scalars (t := t) (by assumption)⟩
     case bin op x y =>
       cases op <;> try trivial
       case udiv =>
-        simp only [issue,arithmeticIssue] at ok
+        simp only [issue,calcIssue] at ok
         split at ok <;> try contradiction
         rename_i good
         rcases Bool.or_eq_true_iff.mp good with pos|pos
@@ -241,7 +266,7 @@ theorem issue_defined {p a u path} (v : Conforms p a) (lane : u.lane < p.threads
           rename_i n e; rw [e]; exact bne_iff_ne.mp pos
         · exact Nat.ne_of_gt (show 0 < _ from below_sound (x := .num 0) v lane h pos)
       all_goals
-        simp only [issue,arithmeticIssue] at ok
+        simp only [issue,calcIssue] at ok
         split at ok <;> try contradiction
         exact Nat.lt_of_le_of_lt (upper_sound v lane h _) (by assumption)
   | seq x y ih jh =>

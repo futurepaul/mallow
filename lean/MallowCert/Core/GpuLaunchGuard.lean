@@ -39,7 +39,7 @@ structure KernelPolicy where
 def KernelPolicy.policy (k : KernelPolicy) : Policy :=
   match decodePolicy k.policyBytes with
   | .ok p => p
-  | .error _ => ⟨[],0,[],[]⟩
+  | .error _ => ⟨[],0,[],[],⟨[],[]⟩⟩
 
 def KernelPolicy.slot (k : KernelPolicy) (i : Nat) := k.slots[i]?.getD 0
 def KernelPolicy.binding (k : KernelPolicy) (i : Nat) := k.policy.buffers[i]?.getD default
@@ -69,6 +69,9 @@ def KernelPolicy.count (k : KernelPolicy) (g : GpuLaunchGuard) (i : Nat) :=
 /-- atLeast is a binding index. Descriptor lengths are counts of complete
     elements, so cross-binding comparisons can have different strides. -/
 def LayoutOK (g : GpuLaunchGuard) (k : KernelPolicy) : Prop :=
+  -- This loader only binds storage descriptors. Never install a pass
+  -- that requires an additional uniform block or scalar launch facts.
+  (k.policy.scalars.fields = [] ∧ k.policy.scalars.bounds = []) ∧
   k.slots.length = k.policy.buffers.length ∧ 0 < k.policy.threads ∧
   0 < k.alignment ∧ k.alignment % 4 = 0 ∧
   (∀ n ∈ k.policy.shared, n*4 < 2^64) ∧
@@ -212,7 +215,7 @@ theorem lifecycle (g s c) : Lifecycle s c (step g s c) := by
     arrays, each with its own address space, starting at offset zero. -/
 def LaunchRecord.launch (r : LaunchRecord) (group : Nat) : Launch :=
   let base := fun id : Nat => if id%2 = 0 then BitVec.ofNat 64 (r.bases (id/2)) else 0
-  { group, lengths := r.lengths, base,
+  { group, lengths := r.lengths, words := fun _ => 0, base,
     regions := fun id =>
       let i := id/2
       if id%2 = 0 then
@@ -255,10 +258,11 @@ theorem conforming {g : GpuLaunchGuard} {r : LaunchRecord} {commands}
     (base : r.bases = fun i => (g.slot (r.kernel.slot i)).base)
     (lengths : r.lengths = r.kernel.count g)
     (budget : Budget r.kernel r.firstGroup r.groups commands) : DispatchSafe r := by
-  obtain ⟨_,_,_,_,arrays,bindings⟩ := layout
+  obtain ⟨⟨fields,bounds⟩,_,_,_,_,arrays,bindings⟩ := layout
   obtain ⟨_,_,limit,lanes,_⟩ := budget
   intro group _ hg
-  refine ⟨⟨Nat.lt_trans hg limit,?_,?_⟩,?_⟩
+  refine ⟨⟨Nat.lt_trans hg limit,?_,?_,?_⟩,?_⟩
+  · exact ⟨by simp [fields],by simp [bounds]⟩
   · intro i b lookup
     have e : r.kernel.binding i = b := by simp [KernelPolicy.binding,lookup]
     have mem : i ∈ r.kernel.indices := List.mem_range.mpr (List.getElem?_eq_some_iff.mp lookup).choose
@@ -299,7 +303,7 @@ theorem record_safe {g s c r} (ok : checkGuard g = true) (hi : Inv g s)
     refine ⟨selected,checked,by simp [KernelPolicy.policy,decoded],layout,?_,
       conforming ok.1 layout rfl rfl allowed.2,?_,page,commands,rfl,allowed⟩
     · intro i mem
-      have bindings := layout.2.2.2.2.2
+      have bindings := layout.2.2.2.2.2.2
       obtain ⟨slot,aligned,_,size,_,_,sep⟩ := bindings i mem
       obtain ⟨lo,hi',apart⟩ := ok.1.2 _ (List.mem_range.mpr slot)
       dsimp only

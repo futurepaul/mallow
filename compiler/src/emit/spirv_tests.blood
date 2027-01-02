@@ -1,5 +1,17 @@
 namespace mallow.emit
 
+priv fn scaled_copy() -> str {
+    """
+    target ptx;
+    gpu proc scaled_copy(src: buffer<f32>, dst: mut buffer<f32>, n: u32, scale: f32) workgroup(64)
+      requires n <= src.len && dst.len >= n
+    {
+      lease gid: u32 = global_id.x;
+      if gid < n { dst[gid] = src[gid] * scale; }
+    }
+    """
+}
+
 priv fn spv_cases() -> Vec<(str, str)> {
     [
         ("vec_add_f32", """
@@ -145,6 +157,24 @@ priv fn spv_cases() -> Vec<(str, str)> {
           }
         }
         """),
+        ("scaled_copy", scaled_copy()),
+        ("params", """
+        target ptx;
+        gpu proc params(dst: mut buffer<f32>, gain: f32) workgroup(64) {
+          lease gid: u32 = global_id.x;
+          if u64(gid) < dst.len { dst[gid] = dst[gid] * gain; }
+        }
+        """),
+        ("scalar_loop", """
+        target ptx;
+        gpu proc scalar_loop(rounds: u32, dst: mut buffer<u32>, bias: u32) workgroup(64) {
+          lease gid: u32 = global_id.x;
+          for i in 0..rounds {
+            barrier();
+            if gid < dst.len { dst[gid] = bias + i; }
+          }
+        }
+        """),
     ]
 }
 
@@ -190,6 +220,49 @@ test "SPIR-V compute source through in-process Lean and Khronos spirv-val" {
             assert a.entry == pair.0
             spv_validate(tmp.path(), a)?
         }
+    }
+}
+
+test "Portable GPU scalar guards need the right source bounds and cannot authorize races" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for (src, reason) in [
+            (scaled_copy().replace("n <= src.len", "n >= src.len"), "storage buffer 0"),
+            (scaled_copy().replace(" && dst.len >= n", ""), "storage buffer 1"),
+            (scaled_copy().replace("gid < n", "gid <= n"), "index not proved in bounds"),
+            (scaled_copy().replace("dst[gid]", "dst[0]").replace("gid < n", "0 < n").replace("src[gid]", "src[0]"), "data race"),
+            (scaled_copy().replace("dst[gid] =", "barrier(); dst[gid] ="), "divergent workgroup barrier"),
+        ] {
+            let c = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+            assert c.diags.is_empty()
+            assert emit_spirv_artifact(c.ir) is .Err(msg) && msg.contains("Rejected by Lean") && msg.contains(reason)
+            assert emit_metal_artifact(c.ir) is .Err(msg) && msg.contains("Rejected by Lean") && msg.contains(reason)
+            assert emit_wgsl_artifact(c.ir) is .Err(msg) && msg.contains("Rejected by Lean") && msg.contains(reason)
+        }
+    }
+}
+
+test "SPIR-V rejects out-of-range uniform members in the binary and witness" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = spv_checked(scaled_copy())
+        let changed = a.spv.clone()
+        // OpAccessChain into the uniform block. Change the first field's
+        // constant index from zero to two (past both members).
+        let pos: u64 = 20
+        while pos < changed.len() {
+            if changed[pos] == 65 && changed[pos+2] == 5 && changed[pos+12] == 22 {
+                assert changed[pos+16] == 32
+                changed[pos+16] = 34
+                break
+            }
+            pos += 4 * (changed[pos+2].to_u64() + 256 * changed[pos+3].to_u64())
+        }
+        assert pos < changed.len()
+        assert mallow.verify.check_spirv_object_inproc(a.policy, a.cert, changed) is .Rejected
+        let bad = a.cert.clone()
+        bad[12] = 2
+        assert mallow.verify.check_spirv_object_inproc(a.policy, bad, a.spv) is .ParseError
+        bad[12] = 1
+        assert mallow.verify.check_spirv_object_inproc(a.policy, bad, a.spv) is .ParseError
     }
 }
 
@@ -344,7 +417,9 @@ priv fn spv_runner() -> str {
       uint32_t *data[3], ref[3][WORDS], count = 1, lengths[3] = {N,N,N};
       int vec = !strcmp(name,"vec_add_f32"), layout = !strcmp(name,"layout_transform");
       int append = !strcmp(name,"atomic_append"), reduce = !strcmp(name,"shared_reduce");
-      if (vec || append) count = 3;
+      int scaled = !strcmp(name,"scaled_copy");
+      if (vec || append || scaled) count = 3;
+      if (scaled) lengths[2] = 2;
       if (append) lengths[2] = 1;
       if (layout) lengths[0] = 4*N;
       if (reduce) lengths[0] = GROUPS;
@@ -355,8 +430,9 @@ priv fn spv_runner() -> str {
       VkDescriptorSetLayoutBinding bindings[3];
       VkDescriptorBufferInfo info[3];
       for (uint32_t k = 0; k < count; k++) {
+        int uniform = scaled && k == 2;
         VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-          .size = WORDS*4, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
+          .size = WORDS*4, .usage = uniform ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
         OK(CreateBuffer(dev, &bi, NULL, &buf[k]));
         VkMemoryRequirements req;
         GetBufferMemoryRequirements(dev, buf[k], &req);
@@ -372,16 +448,22 @@ priv fn spv_runner() -> str {
         OK(MapMemory(dev, mem[k], 0, VK_WHOLE_SIZE, 0, &ptr));
         data[k] = ptr;
         memset(data[k], 0xa5, WORDS*4);
-        bindings[k] = (VkDescriptorSetLayoutBinding){ k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        bindings[k] = (VkDescriptorSetLayoutBinding){ k,
+          uniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
           1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
         info[k] = (VkDescriptorBufferInfo){ buf[k], 0, lengths[k]*4 };
       }
 
+      if (scaled) {
+        data[2][0] = N-7;
+        data[2][1] = bits(-1.5f);
+      }
       // Use exactly representable fractions. Keep all out-of-descriptor
       // words as canaries. Equal nonzero payloads make the compacted stream
       // bit-exact for every permitted ordering of the racing atomic adds.
       for (int i = 0; i < N; i++) {
-        if (vec) {
+        if (scaled) data[0][i] = bits((i-63)*0.25f);
+        else if (vec) {
           data[0][i] = bits((i-63)*0.25f);
           data[1][i] = bits((i%11)*0.125f);
         } else if (layout) {
@@ -396,7 +478,9 @@ priv fn spv_runner() -> str {
       }
       for (uint32_t k = 0; k < count; k++) memcpy(ref[k], data[k], WORDS*4);
       for (int i = 0; i < N; i++) {
-        if (vec) ref[2][i] = bits((i-63)*0.25f + (i%11)*0.125f);
+        if (scaled) {
+          if (i < N-7) ref[1][i] = bits((i-63)*0.25f * -1.5f);
+        } else if (vec) ref[2][i] = bits((i-63)*0.25f + (i%11)*0.125f);
         else if (layout) {
           ref[0][4*i+1] = bits((i-17)*0.5f + (i%7)*0.25f);
           ref[0][4*i+3] ^= ref[0][4*i];
@@ -414,9 +498,10 @@ priv fn spv_runner() -> str {
         .bindingCount = count, .pBindings = bindings };
       OK(CreateDescriptorSetLayout(dev, &sc, NULL, &sl));
       VkDescriptorPool pool;
-      VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count };
+      VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count - scaled },
+                                    { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 } };
       VkDescriptorPoolCreateInfo pc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
+        .maxSets = 1, .poolSizeCount = scaled ? 2 : 1, .pPoolSizes = ps };
       OK(CreateDescriptorPool(dev, &pc, NULL, &pool));
       VkDescriptorSet set;
       VkDescriptorSetAllocateInfo sa = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -424,7 +509,7 @@ priv fn spv_runner() -> str {
       OK(AllocateDescriptorSets(dev, &sa, &set));
       for (uint32_t k = 0; k < count; k++) {
         VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
-          .dstBinding = k, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          .dstBinding = k, .descriptorCount = 1, .descriptorType = bindings[k].descriptorType,
           .pBufferInfo = &info[k] };
         UpdateDescriptorSets(dev, 1, &write, 0, NULL);
       }
@@ -511,8 +596,10 @@ test "SPIR-V live Vulkan 1.4 compute matches CPU and untouched canaries" {
             """]
         let _ = std.sys.Process.run(build)?
         let cases = spv_cases()
-        for i in 0..5 {
-            let a = spv_checked(cases[i].1)
+        cases.truncate(5)
+        cases.push(("scaled_copy", scaled_copy()))
+        for pair in cases {
+            let a = spv_checked(pair.1)
             spv_validate(dir, a)?
             let run = std.sys.command("./runner")
             run.cwd = dir.clone()

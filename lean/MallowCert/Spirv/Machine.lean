@@ -11,6 +11,7 @@ namespace MallowCert.Spirv
 structure Launch where
   group : Nat
   lengths : Nat → Nat
+  words : Core.GpuScalar.Words
   regions : Core.Regions
   base : Nat → BitVec 64
 
@@ -21,6 +22,8 @@ def region (shared : Bool) (binding : Nat) := 2*binding + (if shared then 1 else
     the workgroup's private array. -/
 structure Conforms (p : Policy) (a : Launch) : Prop where
   group : a.group < 2^32
+  scalars : Core.GpuScalar.Conforms p.scalars a.words a.lengths a.regions
+    (region false p.buffers.length) (a.base (region false p.buffers.length))
   buffers : ∀ k b, p.buffers[k]? = some b →
     a.lengths k < 2^32 ∧ a.lengths b.atLeast ≤ a.lengths k ∧
     Core.Grant a.regions (region false k) (a.base (region false k))
@@ -65,6 +68,7 @@ def Term.eval (p : Policy) (a : Launch) (u : Input) : Term → Nat
   | .gid => (a.group*p.threads + u.lane) % 2^32
   | .group => a.group
   | .len k => a.lengths k % 2^32
+  | .param i => (a.words i).toNat
   | .unknown d => u.regs d % 2^32
   | .bin op x y => op.eval (x.eval p a u) (y.eval p a u)
 
@@ -189,8 +193,8 @@ theorem preserved {n} {p a} {s t : Group n} (h : Invariant p a s) (st : Step s t
 
 /-- A step preserves the entire contents of each read-only binding.
     The region tags put shared arrays in a separate address space. -/
-theorem readonly_step {n} {p a} {s t : Group n} {k b} (h : Invariant p a s)
-    (bound : p.buffers[k]? = some b) (ro : b.writable = false) (st : Step s t) :
+theorem readonly_region_step {n} {p a} {s t : Group n} {k} (h : Invariant p a s)
+    (ro : ∀ b, p.buffers[k]? = some b → b.writable = false) (st : Step s t) :
     t.memory (region false k) = s.memory (region false k) := by
   cases st with
   | rendezvous => rfl
@@ -204,10 +208,20 @@ theorem readonly_step {n} {p a} {s t : Group n} {k b} (h : Invariant p a s)
         have tag := eq.1
         cases sh <;> simp [region] at tag ⊢ <;> omega
       obtain ⟨rfl,rfl⟩ := same
-      have mem := safe.1
-      simp [bound,ro] at mem
+      obtain ⟨b,hb,_,hw⟩ := safe.1
+      rw [ro b hb] at hw
       cases op <;> simp_all [Update.writes,Update.apply]
     · rfl
+
+theorem readonly_step {n} {p a} {s t : Group n} {k b} (h : Invariant p a s)
+    (bound : p.buffers[k]? = some b) (ro : b.writable = false) (st : Step s t) :
+    t.memory (region false k) = s.memory (region false k) :=
+  readonly_region_step h (by simp [bound,ro]) st
+
+/-- A storage write cannot target the uniform block, even after a barrier. -/
+theorem scalar_readonly {n} {p a} {s t : Group n} (h : Invariant p a s) (st : Step s t) :
+    t.memory (region false p.buffers.length) = s.memory (region false p.buffers.length) :=
+  readonly_region_step h (by simp) st
 
 theorem progress {n} {p a} {s : Group n} (h : Invariant p a s) :
     (∀ i, s.pending i = []) ∨ ∃ t, Step s t := by

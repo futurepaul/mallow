@@ -29,6 +29,10 @@ test "WGSL certifies GPU programs with WebGPU bindings, builtins and Naga or Tin
                     assert text.contains("@group(0) @binding(2) var<storage, read_write> b2 : array<f32>;")
                     assert text.contains("arrayLength(&b2)")
                 }
+                "scaled_copy" => {
+                    assert text.contains("@group(0) @binding(2) var<uniform> params : ScalarParams;")
+                    assert text.contains("f0 : u32,") && text.contains("f1 : f32,")
+                }
                 "layout_transform" => assert text.contains("struct Record0 {")
                 "shared_reduce" => {
                     assert text.contains("var<workgroup> sh0 : array<u32, 256>;")
@@ -70,6 +74,22 @@ test "WGSL Lean rejects storage and workgroup OOB, immutable writes and divergen
         let restricted = mallow.ir.compile_to_ir(spv_cases()[3].1, .Some(.Ptx))
         restricted.ir.procs[0].abi_params[2].ty = .Buffer { elem_label: "u32", elem_size: 4, is_mut: false }
         assert emit_wgsl_artifact(restricted.ir) is .Err(reason) && reason.contains("Rejected by Lean: write to read-only")
+    }
+}
+
+test "WGSL rejects out-of-range scalar reads and writes to the uniform block" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = wgsl_checked(scaled_copy())
+        let text = std.text.from_utf8_lossy(a.wgsl)
+        assert text.contains("params.f0;") && text.contains("params.f1;")
+        for change in ["params.f2;", "params.f1; params.f0 = 0u;"] {
+            let bad = std.bytes.Bytes.new()
+            bad.push_str(text.replace("params.f1;", change))
+            assert mallow.verify.check_wgsl_object_inproc(a.policy, a.cert, std.bytes.Bytes.into_vec(move bad)) is .Rejected
+        }
+        let cert = a.cert.clone()
+        cert[12] = 2
+        assert mallow.verify.check_wgsl_object_inproc(a.policy, cert, a.wgsl) is .ParseError
     }
 }
 

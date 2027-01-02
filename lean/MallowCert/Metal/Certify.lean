@@ -25,7 +25,8 @@ namespace MallowCert.Metal
 open Spirv
 
 def certify (p : Policy) (m : Module) : Except String Unit :=
-  if 2 * p.buffers.length > 31 then .error "too many Metal buffer and length arguments"
+  if Core.GpuScalar.binding p.buffers.length true + (!p.scalars.fields.isEmpty).toNat > 31 then
+    .error "too many Metal buffer and length arguments"
   else if p.shared.sum > 8192 then .error "Metal threadgroup storage exceeds 32 KiB"
   else ShaderText.check p m
 

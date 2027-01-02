@@ -69,9 +69,22 @@ Each Mallow kernel replaces that loop with 64-byte data-parallel classification 
 
 What each layer proves or checks:
 - **Rust (`src/lib.rs`)**: borrow checker guarantees live, aligned, non-aliasing slices; wrapper checks `out_bits.len() >= words_for_len(input.len())` and runtime CPU features (`is_x86_feature_detected!`) before crossing FFI.
-- **Lean 4 (inside `mallow`)**: proves the emitted `.o` bytes never read outside `[src_ptr, src_ptr + src_len)` or write outside `[out_ptr, out_ptr + out_len * 8)`, preserve ABI registers/stack, enforce `ensures ret <= src.len`, and match IR scalar control flow/addresses via CFG-TV.
-- **Differential tests (`cargo test --release`)**: verify `0` bits different between `scan_csv` and `scan_csv_rust` across all edge lengths, misaligned subslices, quote-boundary corner cases, untouched sentinel words, and 500 fuzz trials. (Lean proves memory safety, not SIMD lane values.)
+- **Lean 4 (inside `mallow`)**: proves the emitted `.o` bytes never read outside `[src_ptr, src_ptr + src_len)` or write outside `[out_ptr, out_ptr + out_len * 8)`, preserve ABI registers/stack, enforce `ensures ret <= src.len`, and match both IR scalar control flow/addresses and emitted integer SIMD lane operations (`vpcmpeqb`, `vpmovmskb`, `vpclmulqdq`, NEON `uabd`/`umin`/`cmhi`/`orr`, etc.) via CFG-TV.
+- **Differential tests (`cargo test --release`)**: verify `0` bits different between `scan_csv` and `scan_csv_rust` across all edge lengths, misaligned subslices, quote-boundary corner cases, untouched sentinel words, and 500 fuzz trials. (CFG-TV proves the emitted SIMD binary matches its `.mlw` IR; differential tests check that the SIMD prefix-XOR algorithm matches `scan_csv_rust`.)
 - **Still trusted**: the Rust host, linker, Mallow front end, and CPU hardware.
+
+## Optional: Upgrade to an All-Inputs Proof via `.wasm` (`mallow import-wasm`)
+
+You never have to install or write Lean to use Mallow. If you *do* want a mathematical proof that a hand-tuned Mallow binary matches your original Rust function for **every possible input** (no sampling, and no hand-transcribing a spec into Lean):
+
+1. Compile the pure Rust function to WebAssembly (`rustc --crate-type cdylib --target wasm32-unknown-unknown -O`).
+2. Import the compiled `.wasm` binary directly as your Lean oracle:
+   ```sh
+   mallow import-wasm ref.wasm --export my_func -o RefWasm.lean
+   ```
+3. Export your compiled Mallow binaries (`mallow export-lean ... -o Impl.lean`) and prove in Lean that the emitted x86-64 / ARM64 machine traces equal `RefWasm`.
+
+See [`examples/wasm_oracle_demo/`](../wasm_oracle_demo/README.md) for a complete zero-`sorry` worked proof compiling pure Rust with `rustc` to a 464-byte `.wasm` and proving Mallow x86-64 ELF, ARM64 ELF, and ARM64 Mach-O binaries bit-exact to it across all 16,777,216 inputs. (This CSV scanner uses differential tests for its 64-byte slice SIMD loop; `import-wasm` currently covers closed scalar Wasm32 functions.)
 
 ## Fail Publicly Once (`E0341`)
 

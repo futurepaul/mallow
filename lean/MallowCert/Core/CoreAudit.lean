@@ -38,6 +38,7 @@ run_cmd do
 -- A renamed or weakened headline theorem should break here, not in a later lane.
 example := @CfgTv.cfgTv_simulation
 #print axioms MallowCert.Core.CfgTv.cfgTv_simulation
+#print axioms MallowCert.Core.CfgTv.walk_sound
 example := @placeParams_aligned
 example := @placeParams_no_overlap
 example := @placeParams_gp_regs_disjoint
@@ -53,6 +54,88 @@ example := @flowJoin_comm
 example := @flowJoin_le
 example := @ct_trace_eq_of_low_equiv
 example := @ct_declassify_sound
+
+/-! One input register. A nonzero word skips the trap and is returned unchanged. -/
+namespace GuardAudit
+open CfgTv
+
+private inductive Insn where
+  | branch (yes no : Nat)
+  | nop | ret | trap | stuck
+  deriving DecidableEq
+
+private def live : Bindings Unit := [(0, .reg ())]
+
+private def model : MachineModel Unit Unit (Nat × Word) Bool Insn where
+  lang := { eval := fun _ x _ _ => x, apply := Term.app, branch := Plan.test,
+            address := fun a b _ m k => (a,b,m,k) }
+  abi := fun _ => some live
+  result := .reg ()
+  seed := fun hs => decide ((0, .reg ()) ∈ hs)
+  read := fun a _ => if a then some (.input 0) else none
+  lift := fun a pc i _ => if a then some (match i with
+    | .branch y n => .test (.input 0) y n a
+    | .nop => .next (pc+1) a
+    | .ret => .ret
+    | .trap | .stuck => .trap) else none
+  atPC := fun s pc => s.1 = pc
+  step := fun s i t => match i with
+    | .branch y n => t = ((if s.2 != 0 then y else n), s.2)
+    | .nop => t = (s.1+1, s.2)
+    | .ret => t = s
+    | .trap | .stuck => False
+  value := fun s _ => s.2
+  holds := fun v _ a s => a = true → s.2 = v 0
+  silent := fun i => match i with | .branch .. | .nop => True | _ => False
+  returning := fun i => i = .ret
+  trapping := fun i => i = .trap
+  observe := fun _ _ _ _ => False
+  response := fun _ _ _ => 0
+
+private theorem sound : Sound model where
+  branch := by intro v r c y n; rfl
+  switch := by intro v r x d cs _; rfl
+  seed := fun h ha => h (0, .reg ()) (of_decide_eq_true ha)
+  read := by
+    intro v r a s h x ha hx
+    cases a <;> simp [model] at hx
+    subst x
+    exact ha rfl
+  step := by
+    intro v r a s t pc i req tr ha hp hl hs
+    change s.1 = pc at hp
+    cases a <;> simp [model] at hl
+    cases i <;> simp [model] at hl hs <;> subst tr t <;>
+      simp [Accurate, model, Term.eval, ha rfl, hp]
+
+private def cert (stop : Nat) : BlockHomeCert Unit :=
+  { start := 0, stop, cuts := #[⟨0, live⟩] }
+private def guarded : CfgIrProc Unit :=
+  ⟨[0], #[{ ops := [.guard 0], exit := .ret (some 0) }]⟩
+private def code : Array Insn := #[.branch 2 1, .trap, .ret]
+
+#guard checkCfgTv model guarded code (cert 3)
+private theorem guarded_simulates (n : Nat) (v : Values) :
+    Simulates model guarded code (cert 3) n 0 v (0, v 0) := by
+  apply cfgTv_simulation model sound (by rfl)
+  refine ⟨⟨0, live⟩, rfl, rfl, ?_⟩
+  simp [Placed, live, model]
+#print axioms guarded_simulates
+
+#guard !checkCfgTv model guarded #[.branch 2 2, .trap, .ret] (cert 3)
+#guard !checkCfgTv model guarded #[.branch 1 2, .trap, .ret] (cert 3)
+#guard !checkCfgTv model guarded #[.branch 2 1, .nop, .ret] (cert 3)
+-- Even a lift claiming .trap cannot certify a stuck, non-trapping instruction.
+#guard !checkCfgTv model guarded #[.branch 2 1, .stuck, .ret] (cert 3)
+
+-- A home check after the guard belongs only to its passing arm.
+#guard checkCfgTv model ⟨[0], #[{ ops := [.guard 0, .record 0 2], exit := .ret (some 0) }]⟩
+  code { cert 3 with homes := #[some (.reg ())] }
+
+private def unreachableProc : CfgIrProc Unit := ⟨[0], #[{ ops := [], exit := .unreachable }]⟩
+#guard checkCfgTv model unreachableProc #[.trap] (cert 1)
+#guard !checkCfgTv model unreachableProc #[.ret] (cert 1)
+end GuardAudit
 
 /-! ABI samples beyond the closed theorems. `ir/abi_gen_tests.blood` compares the generated
     tables with clang on all four targets. -/

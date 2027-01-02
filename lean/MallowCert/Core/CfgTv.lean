@@ -46,8 +46,18 @@ inductive Event where
   | tailCall (callee : String)
   deriving DecidableEq, Repr
 
+/-- Both checks consume one SSA value and define none. Only a home check
+    is metadata that may be dropped when pruning unused renames. -/
+inductive ValueCheck where
+  | home (pc : Nat)
+  | nonzero
+  deriving DecidableEq, Repr
+
+instance : Coe Nat ValueCheck := ⟨.home⟩
+instance (pc : Nat) : OfNat ValueCheck pc := ⟨.home pc⟩
+
 inductive IrOp (O : Type) where
-  | record (d pc : Nat)
+  | record (d : Nat) (check : ValueCheck)
   | const (d : Nat) (k : Word)
   | copy (d a : Nat)
   | unop (d : Nat) (op : O) (a : Nat)
@@ -59,6 +69,8 @@ inductive IrOp (O : Type) where
   | reloc (d : Nat) (symbol : String) (low : Bool)
   | call (d : Option Nat) (name : String) (args : List Nat)
   deriving Repr
+
+@[match_pattern] def IrOp.guard (cond : Nat) : IrOp O := .record cond .nonzero
 
 structure Edge where
   target : Nat
@@ -113,6 +125,7 @@ inductive Plan (O : Type) where
   | jump (dest : Nat) (values : Terms O)
   | tailCall (callee : String) (args : List (Term O))
   | ret (result : Option (Term O))
+  | trap
 
 def PlanTarget.toPlan : PlanTarget O → Plan O
   | .jump dest values => .jump dest values
@@ -150,6 +163,12 @@ def Language.BranchCorrect (l : Language O) : Prop :=
   ∀ v r c y n, (l.branch c y n).follow l.eval v r =
     if c.eval l.eval v r != 0 then y.follow l.eval v r else n.follow l.eval v r
 
+theorem Language.BranchCorrect.guard {l : Language O} (ok : l.BranchCorrect)
+    (v r : Values) (c : Term O) (rest : Plan O) :
+    (l.branch c rest .trap).follow l.eval v r =
+      if c.eval l.eval v r != 0 then rest.follow l.eval v r else .trap :=
+  ok v r c rest .trap
+
 def Language.SwitchCorrect (l : Language O) : Prop :=
   ∀ v r x d cs, cs.length ≤ 4096 →
     (l.switch x d cs).follow l.eval v r =
@@ -170,7 +189,10 @@ def summary (lang : Language O) (ir : CfgIrProc O) (b : Block O)
     let mut dst := none
     let mut val := none
     match op with
-    | .record d pc => effects := Plan.record d pc (← env d) :: effects
+    | .record d (.home pc) => effects := Plan.record d pc (← env d) :: effects
+    | .guard cond =>
+      let c ← env cond
+      effects := (fun rest => lang.branch c rest .trap) :: effects
     | .const d x => dst := some d; val := some (.lit x)
     | .copy d a => dst := some d; val := env a
     | .unop d f a | .cast d f a =>
@@ -212,7 +234,7 @@ def summary (lang : Language O) (ir : CfgIrProc O) (b : Block O)
       let xs ← args.mapM env
       pure (lang.switch (← env idx) (.tailCall d xs) (ts.map fun name => .tailCall name xs))
     | .ret x => do pure (.ret (← x.mapM env))
-    | .unreachable => failure
+    | .unreachable => pure .trap
   return effects.foldl (fun k a => a k) tail
 
 inductive Transfer (O A : Type) where
@@ -224,6 +246,7 @@ inductive Transfer (O A : Type) where
   | tailCall (callee : String) (args : List (Term O))
   | tailCallTable (idx : Term O) (defaultCallee : String) (targets : List String) (args : List (Term O))
   | ret
+  | trap
 
 def Plan.request : Plan O → Nat × Nat
   | .effect _ args i _ => (i,args.length)
@@ -249,6 +272,9 @@ structure MachineModel (O R S A I : Type) where
   returning : I → Prop
   observe : S → I → Event → List Word → Prop
   response : S → I → S → Word
+  trapping : I → Prop := fun _ => False
+  -- A trap may have no successful step, so check the instruction itself.
+  decTrapping : DecidablePred trapping := by intro i; infer_instance
 
 variable (m : MachineModel O R S A I)
 
@@ -275,6 +301,7 @@ def Accurate (v r : Values) (s : S) (i : I) (t : S) (k : Nat) : Transfer O A →
       m.observe s i (.tailCall (targets[(idx.eval m.lang.eval v r).toNat]?.getD defName))
         (args.map (Term.eval m.lang.eval v r))
   | .ret => m.returning i
+  | .trap => m.trapping i
 
 structure Sound : Prop where
   branch : m.lang.BranchCorrect
@@ -375,6 +402,10 @@ def walk (code : Array I) (h : BlockHomeCert R) : Nat → Nat → Nat → A → 
             (targets.zip cs).all (fun (t, c) => c.eqTailCall t xs)
           | _ => false
         | some .ret => returns m a goal
+        | some .trap =>
+          match goal with
+          | .trap => letI := m.decTrapping i; decide (m.trapping i)
+          | _ => false
         | none => false)
 
 def checkBlock (ir : CfgIrProc O) (code : Array I) (h : BlockHomeCert R) (b : Nat) : Bool :=
@@ -440,6 +471,9 @@ inductive Implements (code : Array I) (h : BlockHomeCert R) (v r : Values)
       m.atPC s pc → code[pc]? = some i → (∀ t, m.step s i t → m.returning i) →
       (∀ e, x = some e → m.value s m.result = e.eval m.lang.eval v r) →
       Implements code h v r post s (.ret x)
+  | trap {s pc i} :
+      m.atPC s pc → code[pc]? = some i → m.trapping i →
+      Implements code h v r post s .trap
 
 def Related (h : BlockHomeCert R) (b : Nat) (v : Values) (s : S) : Prop :=
   ∃ cut, h.cuts[b]? = some cut ∧ m.atPC s cut.pc ∧ Placed m v cut.live s
@@ -584,6 +618,9 @@ theorem walk_sound (sound : Sound m) {code : Array I} {h : BlockHomeCert R}
       refine .ret (x := result) atpc fetch (fun _ ht => sound.step ha atpc tr ht) ?_
       rintro e rfl
       exact sound.read ha (of_decide_eq_true check)
+    · cases goal <;> try contradiction
+      letI := m.decTrapping i
+      exact .trap atpc fetch (of_decide_eq_true check)
     · contradiction
 
 theorem cfgTv_simulation [DecidableEq R] (sound : Sound m)

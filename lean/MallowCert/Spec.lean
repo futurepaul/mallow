@@ -87,6 +87,7 @@ def Proc.accepted (a : Proc) : Bool :=
 inductive Trace where
   | stop
   | ret (result : Option Word64)
+  | trap
   | effect (event : Event) (args : List Word64) (reply : Word64) (rest : Trace)
   deriving Repr
 
@@ -103,6 +104,7 @@ def blockTraceWith {O : Type} (eval : Algebra O) (v r : Values) (next : Nat → 
     | none => blockTraceWith eval v r next d
   | .tailCall name xs => .effect (.tailCall name) (xs.map (Term.eval eval v r)) 0 .stop
   | .ret x => .ret (x.map (Term.eval eval v r))
+  | .trap => .trap
   | .jump d env => next d (fun id => ((env id).map (Term.eval eval v r)).getD 0)
 
 abbrev blockTrace := blockTraceWith eval
@@ -139,6 +141,8 @@ inductive Realizes (code : Array Insn) (rid : Nat) : MachineState → Trace → 
       Realizes code rid s (.effect e xs x p)
   | ret {s i x} : code[s.pc]? = some i → (∀ t, transitions code rid s i t → i = .ret) →
       (∀ a, x = some a → s.regs.get .rax = a) → Realizes code rid s (.ret x)
+  | trap {s i} : code[s.pc]? = some i → (model code rid).trapping i →
+      Realizes code rid s .trap
 
 private theorem block_sound {code rid h v r post s p next}
     (ok : Implements (model code rid) code h v r post s p)
@@ -182,6 +186,7 @@ private theorem block_sound {code rid h v r post s p next}
     intro x hx
     obtain ⟨e,he,rfl⟩ := Option.map_eq_some_iff.mp hx
     exact val e he
+  | trap pc fetch trap => exact .trap (pc.symm ▸ fetch) trap
 
 private theorem run_sound {w : Witness} {code rid n b v s}
     (sim : Simulates (model code rid) w.ir code w.cert n b v s) (r : Replies) :
@@ -329,6 +334,8 @@ inductive ImplementsTrace (m : MachineModel O R S A I) (code : Array I) : S → 
   | ret {s pc i x} : m.atPC s pc → code[pc]? = some i →
       (∀ t, m.step s i t → m.returning i) →
       (∀ a, x = some a → m.value s m.result = a) → ImplementsTrace m code s (.ret x)
+  | trap {s pc i} : m.atPC s pc → code[pc]? = some i → m.trapping i →
+      ImplementsTrace m code s .trap
 
 private theorem plan_sound {m : MachineModel O R S A I} {code h v r post s p next}
     (ok : Implements m code h v r post s p)
@@ -370,6 +377,7 @@ private theorem plan_sound {m : MachineModel O R S A I} {code h v r post s p nex
     intro x hx
     obtain ⟨e,he,rfl⟩ := Option.map_eq_some_iff.mp hx
     exact val e he
+  | trap pc fetch trap => exact .trap pc fetch trap
 
 private theorem graph_sound {m : MachineModel O R S A I} {ir code h n b v s}
     (sim : Simulates m ir code h n b v s) (r : Replies) :

@@ -10,6 +10,8 @@ deriving instance DecidableEq for Ext
 /-- Scalar algebra for ARM64 register words. Immediate arithmetic has its
     own node because the ISA clips after the operation. -/
 inductive Op where
+  | carryIn (sub : Bool)
+  | carry (op : Carry) (cond : Option Arm64Cond)
   | alu (op : Alu) (w : Arm64Width)
   | bitop (op : BitOp) (w : Arm64Width)
   | lanes (op : Vec8)
@@ -81,6 +83,12 @@ theorem unpack_pack (f : NZCV) : unpackFlags (packFlags f) = f := by
   cases n <;> cases z <;> cases c <;> cases v <;> rfl
 
 def eval : Op → X → X → X → X
+  | .carryIn sub, x,_,_ => if (if sub then x == 0 else x != 0) then 1 else 0
+  | .carry op cond, x,y,z =>
+    let p := carryResult op x y (z != 0)
+    match cond with
+    | none => p.1
+    | some c => if p.2.holds c then 1 else 0
   | .alu op w, x,y,_ => aluResult w x y op
   | .bitop op w, x,_,_ => bitResult op w x
   | .lanes op, x,_,_ => (vec8Result op (x.zeroExtend 128)).truncate 64
@@ -241,6 +249,9 @@ def condition : E → E
 
 def source (o : Op) (x y z : E) : E := Id.run do
   match o with
+  -- CMP XZR,input for SBCS, CMP input,#1 for ADCS. Do not swap
+  -- a literal zero to the right as for an ordinary IR comparison.
+  | .carryIn sub => return if sub then bin (.cmp .hs) zero x else bin (.cmp .hs) x (.lit 1)
   | .alu op w =>
     -- ORR with the zero register as first operand decodes as MOV.
     if op == .orr && x == zero then return if w == .w32 then un .narrow y else y
@@ -549,8 +560,18 @@ def convert (toFP : Bool) (w iw : Arm64Width) (u : Bool) :=
 def compareFP (w : Arm64Width) (reg : Bool) := s!"\x00fcmp{w.bits}:{reg}"
 def selectFP (w : Arm64Width) := s!"\x00fcsel{w.bits}"
 
+def carryInput (a : Sym) (op : Carry) : Option E := do
+  if op.withInput then return (← a.cc) .hs
+  return zero
+
 def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) : Option Out := do
   match i with
+  | .carry op d n m =>
+    let x ← a.get n
+    let y ← a.get m
+    let z ← carryInput a op
+    let b := {a with cc := some fun c => mk (.carry op (some c)) x y z}
+    write b pc d (mk (.carry op none) x y z)
   | .alu op w d n m => write a pc d (bin (.alu op w) (← a.get n) (← a.get m))
   | .bitop op w d n => write a pc d (un (.bitop op w) (← a.get n))
   | .neon .. | .extractV .. | .shiftV .. | .crypto2 .. | .crypto3 .. =>
@@ -632,6 +653,11 @@ def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) :
     let .lit x ← a.get d | failure
     let j := hw.toNat*16
     write a pc d (.lit (clip w ((x &&& ~~~(65535#64 <<< j)) ||| (BitVec.ofNat 64 k.toNat <<< j))))
+  | .cmpSigned sxtw n m =>
+    let x ← a.get n
+    let y ← a.get m
+    let rhs := if sxtw then un (.ext .sxtw) y else bin (.alu .asr .w64) y (.lit 63)
+    return withFlags a pc (fun c => bin (.cmp c) x rhs)
   | .cmp .w64 n m =>
     let x ← a.get n
     let y ← a.get m
@@ -1245,6 +1271,15 @@ theorem write_ok {d x tr val i k}
   refine ⟨quiet,?_,(h.advance _).write hd eq⟩
   simp [model,State.put,hd]; split <;> simp <;> omega
 
+theorem carryInput_ok (h : Agrees base v r a s) {op z} (ok : carryInput a op = some z) (x y : X) :
+    carryResult op x y (z.eval eval v r != 0) = carryResult op x y s.nzcv.c := by
+  by_cases hi : op.withInput = true
+  · simp [carryInput,hi,Option.bind_eq_some_iff] at ok
+    obtain ⟨f,hf,rfl⟩ := ok
+    rw [h.flags hf]
+    cases hc : s.nzcv.c <;> simp [NZCV.holds,hc]
+  simp [carryResult,hi]
+
 theorem clip_bool (w : Arm64Width) (p : Bool) :
     clip w (if p then 1 else 0) = (if p then 1 else 0) := by
   cases w <;> cases p <;> rfl
@@ -1514,6 +1549,17 @@ theorem lift_ok {i req tr}
       simp
     simp only [model, hidx]
     exact htarget
+  case carry op d n m =>
+    simp [lift,write,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,z,hz,hd,rfl⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine ⟨trivial,?_,((h.advance (s.pc+4)).setFlags
+      (f := fun c => mk (.carry op (some c)) x y z)
+      (cc := (carryResult op (s.read n) (s.read m) s.nzcv.c).2) ?_).write hd
+      (x := mk (.carry op none) x y z) (val := (carryResult op (s.read n) (s.read m) s.nzcv.c).1) ?_⟩
+    · simp [model,State.put,hd]; split <;> exact inc
+    · intro c; simp only [mk_eval,eval,h.get hx,h.get hy,carryInput_ok h hz]
+    simp only [mk_eval,eval,h.get hx,h.get hy,carryInput_ok h hz]
   case alu =>
     simp [lift,Option.bind_eq_some_iff] at ok
     obtain ⟨x,hx,y,hy,hw⟩ := ok
@@ -1582,6 +1628,13 @@ theorem lift_ok {i req tr}
     refine write_ok h base ?_ hw ?_
     · trivial
     rw [h.get hx]; rfl
+  case cmpSigned sx _ _ =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,rfl⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine ⟨trivial,inc,(h.advance (s.pc+4)).setFlags ?_⟩
+    intro c
+    cases sx <;> simp only [bin,un,mk_eval,h.get hx,h.get hy, Bool.false_eq_true, ↓reduceIte] <;> rfl
   case cmp w _ _ =>
     cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
     obtain ⟨x,hx,y,hy,rfl⟩ := ok

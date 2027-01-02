@@ -71,7 +71,10 @@ def update (a : Flow) (z : Aux) : Insn → Flow
   | .cmpReg _ l r | .testReg _ l r => a.setF (flowJoin (a.x l) (a.x r))
   | .cmpImm _ l _ => a.setF (a.x l)
   | .cmpMem r .. => a.setF (flowJoin (a.x r) a.heap)
-  | .setcc d _ => a.write d .w8 a.flags
+  | .setcc d _ => a.put d a.flags
+  | .adcReg _ _ d r =>
+    let l := flowJoin a.flags (flowJoin (a.x d) (a.x r))
+    (a.setF l).put d l
   | .neg _ d => a.setF (a.x d)
   | .incDec _ _ d | .unary64 d _ => a.setF (flowJoin a.flags (a.x d))
   | .rotateCL _ _ d => a.setF (flowJoin a.flags (a.x d))

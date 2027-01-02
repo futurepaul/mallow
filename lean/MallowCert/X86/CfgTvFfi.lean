@@ -413,6 +413,28 @@ private def readOp (ts : Array UInt8) (homes : Array (Option H)) (baseRid : Nat)
     if x == noResult.toNat then return before ++ [.call none f args]
     if fp ts[x]! then return before ++ [.call none f args,fromVec x]
     return before ++ (.call (some x) f args :: normalize ts[x]! x x n)
+  | opAddOvf | opSubOvf | opMulOvf | opAddCarry | opSubBorrow =>
+    let d ← val
+    let f ← val
+    let a ← val
+    let b ← val
+    let t := ts[d]!
+    guard ([tyU32,tyU64,tyI32,tyI64].contains t && ts[a]! == t && ts[b]! == t && ts[f]! == tyBool)
+    let w := width t
+    let sub := tag == opSubOvf || tag == opSubBorrow
+    let chain := tag == opAddCarry || tag == opSubBorrow
+    let c := if isSigned t then Cond.overflow else .ltU
+    if chain then
+      let i ← val
+      guard (!isSigned t && ts[i]! == tyBool)
+      return [.binop (n+1) (.cmp .ltU .w64) n i,
+              .select d (.adc sub w none) a b (n+1), .select f (.adc sub w (some c)) a b (n+1)]
+    if tag == opMulOvf then
+      let op := if isSigned t then Op.mul w else .lowU w
+      return finish t d n (.binop d op a b) ++ [.binop f (.mulCC (isSigned t) w c) a b]
+    let op := if sub then AluOp.sub else .add
+    let value := if sub then Op.flaggedSub w else .alu .add w
+    return finish t d n (.binop d value a b) ++ [.binop f (.aluCC op w c) a b]
   | opMulHi => return [.binop (← val) .high (← val) (← val)]
   | opMin | opMax | opMinU64 | opMaxU64 =>
     let d ← val

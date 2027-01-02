@@ -339,6 +339,32 @@ priv fn eval_op(mut mem: InterpMem, mut f: InterpFrame, idx: ModuleIndex, pr: Ir
     let store = op is .StoreSlice { .. } | .StoreLe { .. } | .StoreLayoutField { .. } | .StoreLayoutArr { .. }
         | .StorePoolField { .. } | .StoreGlobal { .. } | .StoreGlobalField { .. } | .SlotStore { .. } | .SlotArrStore { .. }
     let pair = match op {
+        .ArithFlags { dst, flag, op: name, args } => {
+            let ty = reg_ty(pr, dst)?
+            let width = compute_bits(ty)
+            let mask = scalar_mask(width)
+            let sign = 1u64 << (width - 1)
+            let signed = is_signed_scalar(ty)
+            let a = f.read(args[0])?.integer()? & mask
+            let b = f.read(args[1])?.integer()? & mask
+            let c: u64 = if args.len() == 3 && f.read(args[2])?.truth()? { 1 } else { 0 }
+            let sub = name == "sub_ovf" || name == "sub_borrow"
+            let mul = name == "mul_ovf"
+            let r = (if mul { a.wrapping_mul(b) } else if sub { a.wrapping_sub(b).wrapping_sub(c) }
+                else { a.wrapping_add(b).wrapping_add(c) }) & mask
+            let overflow = if mul {
+                let x = if signed && a >= sign { 0u64.wrapping_sub(a) & mask } else { a }
+                let y = if signed && b >= sign { 0u64.wrapping_sub(b) & mask } else { b }
+                let limit = if !signed { mask } else if (a ^ b) >= sign { sign } else { sign - 1 }
+                y != 0 && x > (eval_const_binop_u64(.Div, limit, y, 64, false) ?? 0)
+            } else if signed {
+                ((a ^ b) >= sign) == sub && (a ^ r) >= sign
+            } else if sub { a < b || c != 0 && a == b }
+            else { r < a || c != 0 && r == a }
+            f.write(dst, .Int(if signed { sign_extend_word(r, width).to_u64() } else { r }))?
+            f.write(flag, boolean_val(overflow))?
+            return
+        }
         .CheckAssert { cond, .. } => {
             if !f.read(cond)?.truth()? { fail .AssertionFailed }
             return

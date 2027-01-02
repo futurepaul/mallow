@@ -8,6 +8,7 @@ deriving instance Lean.ToExpr for MallowCert.Arm64.Arm64Reg
 deriving instance Lean.ToExpr for MallowCert.Arm64.Arm64Cond
 deriving instance Lean.ToExpr for MallowCert.Arm64.Arm64Width
 deriving instance Lean.ToExpr for MallowCert.Arm64.Alu
+deriving instance Lean.ToExpr for MallowCert.Arm64.Carry
 deriving instance Lean.ToExpr for MallowCert.Arm64.BitOp
 deriving instance Lean.ToExpr for MallowCert.Arm64.Vec8
 deriving instance Lean.ToExpr for MallowCert.Arm64.Ext
@@ -41,7 +42,7 @@ def artifact : Binary where
   policy := hex "\
     413650310201040073746570010010000000000000000000"
   cert := hex "\
-    41364331050000801f8552e63d1c087d5308231e3328331e730a231e0028331ec0035fd6010400737465700101000000\
+    4136433105000080f4b1be4caa4458fd5308231e3328331e730a231e0028331ec0035fd6010400737465700101000000\
     0014000000010000000100000000000000000000000000000000"
   bytes := hex "\
     7f454c460201010000000000000000000100b70001000000000000000000000000000000000000004000000000000000\

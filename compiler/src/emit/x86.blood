@@ -937,6 +937,10 @@ priv fn lower_proc_x86(
         let e = s + blk.op_len.to_u64()
         for oi in s..e {
             let op = pr.ops[oi]
+            if op is .ArithFlags { flag, .. } {
+                def_op.insert(flag.idx, oi)
+                val_block[flag.idx.to_u64()] = bi
+            }
             if x86_op_def(op) is .Some(d) {
                 def_op.insert(d, oi)
                 if d.to_u64() < n_vals {
@@ -1625,7 +1629,8 @@ priv fn fold_zero_idioms(mut insns: Vec<mallow.isa.MachInsn>) {
     while pc > 0 {
         pc -= 1
         match insns[pc] {
-            .Jmp { .. } | .Jcc { .. } | .JmpTable { .. } | .TailCallTable { .. } | .CmovReg { .. } => live = true
+            .Jmp { .. } | .Jcc { .. } | .JmpTable { .. } | .TailCallTable { .. }
+            | .CmovReg { .. } | .Setcc { .. } | .AdcReg { .. } => live = true
             .CmpImm { w, lhs, imm: 0 } => {
                 insns[pc] = .TestReg { w, lhs, rhs: lhs }
                 live = false
@@ -2614,6 +2619,41 @@ priv fn float_builtin_x86(mut b: X86ProcBuilder, name: str, d: u32, s: u32) {
 
 priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { X86LowerError } {
     match op {
+        .ArithFlags { dst, flag, op: name, args } => {
+            let ty = b.pr.vals[dst.idx.to_u64()].ty
+            let w: mallow.isa.MachWidth = if ty is .Prim(.I32 | .U32) { .W32 } else { .W64 }
+            let signed = mallow.ir.is_signed_scalar(ty)
+            let sub = name == "sub_ovf" || name == "sub_borrow"
+            let mul = name == "mul_ovf"
+            let dh = b.homes[dst.idx.to_u64()].primary
+            let fh = b.homes[flag.idx.to_u64()].primary
+            let lhs = b.homes[args[0].idx.to_u64()].primary
+            let rhs = b.homes[args[1].idx.to_u64()].primary
+            // NEG seeds CF from the whole boolean, including a noncanonical byte.
+            if args.len() == 3 {
+                load_home_into(mut b, b.homes[args[2].idx.to_u64()].primary, .R11)
+                b.insns.push(.Neg { w: .W64, dst: .R11 })
+            }
+            let d = if mul && !signed || rhs == dh { mallow.isa.MachReg.Rax } else { dh.reg_or(.Rax) }
+            if !mul || signed { b.hint(dh, lhs) }
+            load_home_into(mut b, lhs, d)
+            let src = load_home_to_reg(mut b, rhs, .R10)
+            if args.len() == 3 {
+                b.insns.push(.AdcReg { sub, w, dst: d, src })
+            } else if mul && !signed {
+                b.insns.push(.Mul { w, src })
+                b.clobber([.Rax, .Rdx])
+            } else if mul {
+                b.insns.push(.ImulReg { w, dst: d, src })
+            } else {
+                b.insns.push(.AluReg { op: if sub { .Sub } else { .Add }, w, dst: d, src })
+            }
+            let f = fh.reg_or(.R11)
+            b.insns.push(.Setcc { dst: f, cond: if signed { .Overflow } else { .LtU } })
+            if ty is .Prim(.I32) { emit_reg_narrow_norm(mut b, d, .SextI32) }
+            store_reg_to_home(mut b, d, dh)
+            store_reg_to_home(mut b, f, fh)
+        }
         .Const { dst, value, float_text, ty } => {
             let d = dst.idx
             if ty is .Prim(.F32 | .F64) {
@@ -4489,6 +4529,11 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64, globals:
             }
         }
         .AluImm { op, w, dst, imm } => "${op.mnem()} ${w.reg_name(dst)}, $imm"
+        .AdcReg { sub, w, dst, src } => "${if sub { "sbb" } else { "adc" }} ${w.reg_name(dst)}, ${w.reg_name(src)}"
+        .Setcc { dst, cond } => {
+            let suffix = cond.gas_jcc().replace("j", "")
+            "set$suffix ${dst.name8()}\n  movzx ${dst.name32()}, ${dst.name8()}"
+        }
         .ImulReg { w, dst, src } => "imul ${w.reg_name(dst)}, ${w.reg_name(src)}"
         .ImulImm { w, dst, src, imm } => "imul ${w.reg_name(dst)}, ${w.reg_name(src)}, $imm"
         .Cqo { w } => if w is .W32 { "cdq" } else { "cqo" }

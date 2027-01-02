@@ -3,12 +3,12 @@ namespace mallow.isa
 
 pub const MACH_WIRE_MAGIC: u32 = 827152205
 pub const MACH_WIRE_VERSION: u16 = 1
-pub const MACH_SCHEMA_FINGERPRINT: u64 = 16081150331642061283
+pub const MACH_SCHEMA_FINGERPRINT: u64 = 2927401473441646360
 pub const CERT_WIRE_MAGIC: u32 = 826496845
 pub const POLICY_WIRE_MAGIC: u32 = 827348813
 pub const CERT_WIRE_VERSION: u16 = 2
 pub const CERT_SCHEMA_FINGERPRINT: u64 = 5466499067687135561
-pub const MACH_INSN_COUNT: u64 = 70
+pub const MACH_INSN_COUNT: u64 = 72
 
 pub const MACH_TAG_NOP: u16 = 1
 pub const MACH_TAG_TRAP: u16 = 2
@@ -80,6 +80,8 @@ pub const MACH_TAG_VEC_LOAD_MASKED: u16 = 151
 pub const MACH_TAG_VEC_STORE_MASKED: u16 = 152
 pub const MACH_TAG_VEC_TO_MASK: u16 = 153
 pub const MACH_TAG_VEC_CMP_MASK: u16 = 154
+pub const MACH_TAG_SETCC: u16 = 155
+pub const MACH_TAG_ADC_REG: u16 = 156
 
 @derive(Copy, Eq, Show)
 pub enum MachMaskReg {
@@ -162,6 +164,8 @@ pub enum MachCond {
     GeS
     GtS
     LeS
+    Overflow
+    NoOverflow
 }
 
 @derive(Copy, Eq, Show)
@@ -657,6 +661,8 @@ pub enum MachInsn {
     VecStoreMasked { op: MachVecStoreOp, src: MachVecOperand, mask: MachMaskReg, mem: MachVecMem }
     VecToMask { dst: MachMaskReg, src: MachVecOperand }
     VecCmpMask { signed_gt: bool, dst: MachMaskReg, lhs: MachVecOperand, rhs: MachVecOperand }
+    Setcc { dst: MachReg, cond: MachCond }
+    AdcReg { sub: bool, w: MachWidth, dst: MachReg, src: MachReg }
 }
 
 pub fn write_mach_mask_reg(mut out: Vec<u8>, x: MachMaskReg) {
@@ -746,6 +752,8 @@ priv fn write_mach_cond(mut out: Vec<u8>, x: MachCond) {
         .GeS => out.push(9)
         .GtS => out.push(10)
         .LeS => out.push(11)
+        .Overflow => out.push(12)
+        .NoOverflow => out.push(13)
     }
 }
 
@@ -1681,6 +1689,18 @@ pub fn encode_mach_insn(mut out: Vec<u8>, insn: MachInsn) {
             write_mach_mask_reg(mut out, dst)
             write_mach_vec_operand(mut out, lhs)
             write_mach_vec_operand(mut out, rhs)
+        }
+        .Setcc { dst, cond } => {
+            out.push_u16_le(MACH_TAG_SETCC)
+            write_mach_reg(mut out, dst)
+            write_mach_cond(mut out, cond)
+        }
+        .AdcReg { sub, w, dst, src } => {
+            out.push_u16_le(MACH_TAG_ADC_REG)
+            out.push(if sub { 1 } else { 0 })
+            write_mach_width(mut out, w)
+            write_mach_reg(mut out, dst)
+            write_mach_reg(mut out, src)
         }
     }
 }
@@ -3136,7 +3156,7 @@ priv fn x86_encodable(x: MachInsn) -> bool {
         | .KmovToGpr { .. } | .DivU { .. } | .DivS { .. } | .Mul { .. } | .CmpReg { .. } | .CmpMem { .. }
         | .TestReg { .. } | .Jmp { .. } | .Jcc { .. } | .StackArrLoad { .. } | .StackArrStore { .. }
         | .CallSafe { .. } | .AssertOrder { .. } | .IoSubmit { .. } | .IoReclaim { .. }
-        | .VecToMask { .. } => true
+        | .VecToMask { .. } | .Setcc { .. } => true
         .MovImm { w, imm, .. } => ((w == MachWidth.W64) || x86_imm_ok(w, imm))
         .MovzxReg { dst_w, src_w, .. } => ((dst_w.bytes() > src_w.bytes()) && (src_w != MachWidth.W32))
         .MovsxReg { dst_w, src_w, .. } => (dst_w.bytes() > src_w.bytes())
@@ -3149,7 +3169,7 @@ priv fn x86_encodable(x: MachInsn) -> bool {
         .AluImm { op, w, imm, .. } => (if x86_is_shift(op) { ((imm >= 0i64) && (imm <= 0xffi64)) } else { x86_imm_ok(w, imm) })
         .AluMem { op, .. } => !x86_is_shift(op)
         .Bswap { w, .. } | .Shlx { w, .. } | .Bzhi { w, .. } | .Shrx { w, .. } | .Sarx { w, .. }
-        | .Cqo { w } | .CallerStackLoad { w, .. } => x86_wide(w)
+        | .Cqo { w } | .CallerStackLoad { w, .. } | .AdcReg { w, .. } => x86_wide(w)
         .ScalarReg { op, w, .. } => (x86_wide(w) || (op == MachScalarOp.Crc32))
         .ScalarMem { op, mem, .. } => (x86_wide(mem.width) || (op == MachScalarOp.Crc32))
         .MaskAlu { op, lhs, rhs, .. } => ((op != MachMaskAluOp.Knot) || (lhs == rhs))
@@ -3219,6 +3239,8 @@ priv fn x86_cc(x: MachCond) -> u8 {
         .GeS => 0xdu8
         .GtS => 0xfu8
         .LeS => 0xeu8
+        .Overflow => 0u8
+        .NoOverflow => 1u8
     }
 }
 
@@ -4037,6 +4059,11 @@ pub fn encode_x86_insn(mut buf: std.bytes.Bytes, sp: i64, ins: MachInsn) -> X86P
         }
         .VecPure { op } => x86_pure_vec(mut buf, mut patch, op)
         .VecPtestMem { lhs, mem } => x86_vex(mut buf, mut patch, 0x217u16, 1u8, false, (lhs.w == MachVecWidth.W256), lhs.reg.number(), 0u8, X86RM.Mem(mem.addr), false)
+        .Setcc { dst, cond } => {
+            x86_raw_legacy(mut buf, mut patch, MachWidth.W8, (0xf90u32 | x86_cc(cond).to_u32()), 0u8, x86_rm(dst))
+            x86_extend(mut buf, mut patch, false, MachWidth.W32, MachWidth.W8, dst, x86_rm(dst))
+        }
+        .AdcReg { sub, w, dst, src } => x86_pair(mut buf, mut patch, w, (if sub { 0x18u32 } else { 0x10u32 }), x86_gpr(src), x86_rm(dst), false)
         .VecAluMem { op, dst, lhs, mem } => x86_vector(mut buf, mut patch, x86_rrr(op.rrr()), x86_rrr_prefix(op.rrr()), dst, lhs.reg.number(), X86RM.Mem(mem.addr), false, mem.bytes.to_u64().to_i64(), false)
     }
     patch

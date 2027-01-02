@@ -1,0 +1,191 @@
+namespace mallow.emit
+
+priv fn flag_kernel(ty: str, name: str, result: str) -> str {
+    let chain = name == "add_carry" || name == "sub_borrow"
+    let input = if chain { ", c:bool" } else { "" }
+    let arg = if chain { ", c" } else { "" }
+    """
+    target x86_64, arm64, wasm32;
+    export proc probe(a:$ty, b:$ty$input) -> $ty {
+        lease (r,f) = $name(a,b$arg);
+        $result
+    }
+    """
+}
+
+test "arithmetic flags paired leases round trip and require matching word types" {
+    for name in ["add_ovf", "sub_ovf", "mul_ovf", "add_carry", "sub_borrow"] {
+        let src = flag_kernel("u32", name, "return select(f, r, a);")
+        let .Ok(fmt) = mallow.syntax.format_source(src) else { assert false; return }
+        assert fmt.contains("lease (r, f) = $name(")
+        assert mallow.syntax.format_source(fmt) is .Ok(again) && again == fmt
+        assert mallow.ir.compile_to_ir(fmt, .Some(.X86_64)).diags.is_empty()
+        for bad in [src.replace("(r,f)", "(r,r)"), src.replace("b:u32", "b:u64"),
+            src.replace("u32", "u16"), src.replace("a,b", "a")] {
+            assert !mallow.ir.compile_to_ir(bad, .Some(.X86_64)).diags.is_empty()
+        }
+        if name == "add_carry" || name == "sub_borrow" {
+            for bad in [src.replace("c:bool", "c:u32"), src.replace("u32", "i32")] {
+                assert !mallow.ir.compile_to_ir(bad, .Some(.Arm64)).diags.is_empty()
+            }
+        }
+    }
+}
+
+test "arithmetic flags verify both outputs for every width and signedness on four artifacts" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let probes: Vec<str> = []
+        for ty in ["u32", "i32", "u64", "i64"] {
+            for name in ["add_ovf", "sub_ovf", "mul_ovf", "add_carry", "sub_borrow"] {
+                if ty.starts_with("i") && (name == "add_carry" || name == "sub_borrow") { continue }
+                probes.push(flag_kernel(ty, name, "if f { return a; } return r;"))
+                probes.push(flag_kernel(ty, name, "return select(f, a, r);").replace("a:$ty", "secret a:$ty"))
+            }
+        }
+        // A late zero idiom must not clobber the CF seeded from a bool.
+        probes.push("""
+            target x86_64, arm64, wasm32;
+            export proc probe(secret a:u64) -> u64 {
+                lease (r,f) = add_carry(a,0,true);
+                lease (s,c) = sub_borrow(0,r,f);
+                return select(c,r,s);
+            }
+            """)
+        probes.push(flag_kernel("i32", "sub_ovf", "return select(f,b,r);").replace("(a,b)", "(0,b)"))
+        for name in ["add_carry", "sub_borrow"] {
+            probes.push("""
+                target x86_64, arm64, wasm32;
+                export proc probe(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64) -> u64 {
+                    lease (r0,c0) = $name(a,e,false);
+                    lease (r1,c1) = $name(b,f,c0);
+                    lease (r2,c2) = $name(c,g,c1);
+                    lease (r3,c3) = $name(d,h,c2);
+                    return select(c3,r0 ^ r1,r2 ^ r3);
+                }
+                """)
+        }
+        for src in probes {
+            let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+            assert x.diags.is_empty()
+            let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+            let good = certify_with_policy(x.ir, xm, mallow.verify.public_policy_wire(x.ir))?
+            assert good.cfg.checked_procs == 1 && good.cfg.skipped_procs == 0
+            arm_parity_verdict(src, "")?
+            let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+            assert w.diags.is_empty()
+            let .Ok(a) = emit_wasm_artifact(w.ir) else { assert false; return }
+            assert a.cfg.checked_procs == 1 && a.cfg.skipped_procs == 0
+            assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+            wasm_cfg_check("probe", a)
+        }
+    }
+}
+
+test "arithmetic flags x86 CFG-TV rejects SETO to SETC and ADD to SUB with fresh safety" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = flag_kernel("i32", "add_ovf", "if f { return a; } return r;")
+        let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        let policy = mallow.verify.public_policy_wire(x.ir)
+        for swap_flag in [true, false] {
+            let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+            let good = certify_with_policy(x.ir, xm, policy)?
+            let .Safe(body) = xm.procs[0].body.clone() else { assert false; return }
+            let changed = false
+            for i in 0..body.len() {
+                if swap_flag && body[i] is .Setcc { dst, cond: .Overflow } {
+                    body[i] = .Setcc { dst, cond: .LtU }
+                } else if !swap_flag && body[i] is .AluReg { op: .Add, w: .W32, dst, src: rhs } {
+                    body[i] = .AluReg { op: .Sub, w: .W32, dst, src: rhs }
+                } else { continue }
+                changed = true
+                break
+            }
+            assert changed
+            xm.procs[0].body = .Safe(move body)
+            let obj = emit_x86_elf64(xm)?
+            let wire = serialize_lean_cert(x.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, obj) is .Ok
+            assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, obj) is .Rejected
+        }
+    }
+}
+
+test "arithmetic flags ARM64 CFG-TV rejects wrong CSET polarity with fresh ELF and Mach-O safety" {
+    provide { mallow.verify.MwCert } {
+        for (ty, name) in [("i32", "add_ovf"), ("u64", "sub_borrow")] {
+            let src = flag_kernel(ty, name, "if f { return a; } return r;")
+            let a = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+            assert a.diags.is_empty()
+            for fmt in [Arm64Format.Elf64, .MachO64] {
+                let (policy, cert, obj, cfg) = arm64_cfg_artifact([a.ir.clone()], fmt)?
+                check_arm64_artifact(policy, cert, obj, cfg)?
+                let code = arm64_code(a.ir.index, a.ir.procs[0], Set.new(), Set.new(), fmt is .MachO64)
+                let changed = false
+                for i in 0..code.insns.len() {
+                    if code.insns[i] is .Cset { w, d, c: .Vs | .Lo } {
+                        code.insns[i] = .Cset { w, d, c: .Hs }
+                        changed = true
+                        break
+                    }
+                }
+                assert changed
+                let bad = arm_matrix(code)?
+                let wire = arm_certificate(bad)?
+                let file = arm_image(bad, fmt)?
+                assert mallow.verify.check_arm64_object_inproc(policy, wire, file) is .Ok
+                assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, wire, file) is .Rejected
+            }
+        }
+    }
+}
+
+test "arithmetic flags Wasm CFG-TV rejects a newly certified subtraction for addition" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = flag_kernel("i64", "add_ovf", "if f { return a; } return r;")
+        let x = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        let y = mallow.ir.compile_to_ir(src.replace("add_ovf", "sub_ovf"), .Some(.Wasm32))
+        let .Ok(a) = emit_wasm_artifact(x.ir) else { assert false; return }
+        let .Ok(b) = emit_wasm_artifact(y.ir) else { assert false; return }
+        wasm_cfg_check("probe", a)
+        assert mallow.verify.check_wasm_object_inproc(b.policy, b.cert, b.wasm) is .Ok
+        assert mallow.verify.check_wasm_cfg_tv_inproc(a.cfg.wire(), b.policy, b.cert, b.wasm) is .Rejected
+    }
+}
+
+test "arithmetic flags constant-time rejects a branch on either secret output" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for name in ["add_ovf", "sub_ovf", "mul_ovf", "add_carry", "sub_borrow"] {
+            let chain = name == "add_carry" || name == "sub_borrow"
+            let ty = if chain { "u64" } else { "i32" }
+            for cond in ["f", "r == 0"] {
+                let src = flag_kernel(ty, name, "if $cond { return a; } return b;")
+                src = if chain { src.replace("c:bool", "secret c:bool") } else { src.replace("a:i32", "secret a:i32") }
+                let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+                assert x.diags.is_empty()
+                let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+                let wire = serialize_lean_cert(x.ir, xm, .Inproc)?
+                let xr = mallow.verify.check_object_wire_inproc(mallow.verify.public_policy_wire(x.ir), wire.cert_wire, emit_x86_elf64(xm)?)
+                assert xr is .Rejected && mallow.verify.mach_check_error(xr).contains("constant-time")
+                arm_parity_verdict(src, "constant-time")?
+                let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+                let .Ok(a) = emit_wasm_artifact(w.ir) else { assert false; return }
+                let wr = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+                assert wr is .Rejected && mallow.verify.mach_check_error(wr).contains("constant-time")
+            }
+        }
+    }
+}
+
+test "arithmetic flags ARM64 assembly uses the architectural operand widths" {
+    for op in ["adds", "subs", "adcs", "sbcs"] {
+        assert mallow.isa.parse_arm64_asm(op, ["w0", "w1", "w2"]) is .Some
+        assert mallow.isa.parse_arm64_asm(op, ["x0", "x1", "x2"]) is .Some
+        assert mallow.isa.parse_arm64_asm(op, ["w0", "x1", "w2"]) is .None
+    }
+    for op in ["smull", "umull"] {
+        assert mallow.isa.parse_arm64_asm(op, ["x0", "w1", "w2"]) is .Some
+        assert mallow.isa.parse_arm64_asm(op, ["x0", "x1", "x2"]) is .None
+    }
+    assert mallow.isa.parse_arm64_asm("smulh", ["x0", "x1", "x2"]) is .Some
+    assert mallow.isa.parse_arm64_asm("smulh", ["w0", "w1", "w2"]) is .None
+}

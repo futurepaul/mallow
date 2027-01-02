@@ -1011,7 +1011,7 @@ priv fn parse_block(mut p: Parser) -> Vec<StmtId> {
             continue
         }
         if peek_kind(p) is .KwLease && peek_kind_at(p, 1) is .LParen {
-            parse_split(mut p, mut stmts)
+            parse_pair_lease(mut p, mut stmts)
         } else if parse_stmt(mut p) is .Some(sid) {
             stmts.push(sid)
         }
@@ -1023,17 +1023,38 @@ priv fn parse_block(mut p: Parser) -> Vec<StmtId> {
     stmts
 }
 
-// Evaluate the midpoint once and bind both half-open views in the enclosing scope.
-priv fn parse_split(mut p: Parser, mut out: Vec<StmtId>) {
+// Paired leases bind either two split views or a wrapping result and its flag.
+priv fn parse_pair_lease(mut p: Parser, mut out: Vec<StmtId>) {
     let span = advance(mut p).span
     let _ = advance(mut p)
-    let left = expect_ident_like(mut p, "left view")
+    let left = expect_ident_like(mut p, "first binding")
     let _ = expect(mut p, .Comma, "','")
-    let right = expect_ident_like(mut p, "right view")
+    let right = expect_ident_like(mut p, "second binding")
     let _ = expect(mut p, .RParen, "')'")
     let _ = expect(mut p, .Eq, "'='")
-    let op = expect_ident(mut p, "split")
+    let op = expect_ident(mut p, "split or a paired arithmetic operation")
     let _ = expect(mut p, .LParen, "'('")
+    if op == "add_ovf" || op == "sub_ovf" || op == "mul_ovf" || op == "add_carry" || op == "sub_borrow" {
+        let args: Vec<ExprId> = []
+        parse_expr_list(mut p, .RParen, mut args)
+        let _ = expect(mut p, .RParen, "')'")
+        let _ = expect(mut p, .Semi, "';'")
+        let arity: u64 = if op == "add_carry" || op == "sub_borrow" { 3 } else { 2 }
+        if left == right || args.len() != arity {
+            p.diags.push(mallow.diag.Diag.at("E0102", span, "$op expects two distinct result names and $arity arguments"))
+            return
+        }
+        // Keep both names as ordinary leases through hygienic inline expansion.
+        let first = p.module.stmts.len().to_u32()
+        p.module.source_forms.insert(first, .ArithFlags { left: left.clone(), right: right.clone(), op: op.clone(), args: args.clone() })
+        p.module.source_forms.insert(first + 1, .Continuation)
+        let value = p.module.add_expr(Expr { kind: .Call { callee: ".arith.$op", args }, span })
+        let flag = p.module.add_expr(Expr { kind: .Call { callee: ".arith_flag", args: [] }, span })
+        for (name, expr) in [(left, value), (right, flag)] {
+            out.push(p.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, pinned: false, ty: .None, init: .Some(expr) }, span }))
+        }
+        return
+    }
     let parent = expect_ident_like(mut p, "split buffer")
     let _ = expect(mut p, .Comma, "','")
     let at = parse_expr(mut p)

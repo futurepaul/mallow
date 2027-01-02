@@ -15,6 +15,19 @@ namespace MallowCert.Arm64
 #print axioms arm64_checkObject_sound
 #print axioms arm64_hermetic_policy_sound
 
+-- Clang integrated assembler, aarch64-linux-gnu.
+open Lean in
+run_cmd do
+  let flags : List (Arm64Insn × UInt32) := [
+    (.cmpSigned true .x0 .x1, 0xeb21c01f), (.cmpSigned false .x0 .x1, 0xeb81fc1f),
+    (.carry .adds32 .x0 .x1 .x2, 0x2b020020), (.carry .subs32 .x0 .x1 .x2, 0x6b020020),
+    (.carry .adcs32 .x0 .x1 .x2, 0x3a020020), (.carry .sbcs32 .x0 .x1 .x2, 0x7a020020),
+    (.alu .smull .w64 .x0 .x1 .x2, 0x9b227c20), (.alu .umull .w64 .x0 .x1 .x2, 0x9ba27c20),
+    (.alu .smulh .w64 .x0 .x1 .x2, 0x9b427c20), (.cset .w32 .x9 .vs, 0x1a9f77e9)]
+  for (i, word) in flags do
+    unless encodeArm64 i == word && decodeArm64Word word == some i do
+      throwError "arithmetic instruction differs from Clang: {repr i}"
+
 private def guest : Arm64Policy := { stackBytes := 0, hermetic := true }
 private def closedGuest : ObjectSpec := { code := #[.bl "f", .ret], symbols := [⟨"f",true,1,0,8⟩] }
 #guard checkHermetic guest closedGuest

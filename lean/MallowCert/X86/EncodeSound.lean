@@ -194,6 +194,7 @@ private def scalarPatterns (w : Width) : List Pattern :=
     fun f => .stackArrStore w f.address.disp (f.address.index.getD .rsp) f.address.scale (gp f.r)]
   one ++ ([false,true].flatMap fun b => [
     fun f => .cmpMem (gp f.r) ⟨f.address,w⟩ b,
+    fun f => .adcReg b w (gp f.m) (gp f.r),
     fun f => .incDec b w (gp f.m),
     fun f => .rotateCL b w (gp f.m)]) ++
   (regs.toList.flatMap fun r => [
@@ -207,6 +208,7 @@ private def scalarPatterns (w : Width) : List Pattern :=
   ((values scalarOpWire).flatMap fun op => [
     fun f => .scalarReg op w (gp f.r) (gp f.m),
     fun f => .scalarMem op (gp f.r) ⟨f.address,w⟩]) ++
+  ((values condWire).map fun c f => .setcc (gp f.m) c) ++
   ((values condWire).map fun c f => .cmovReg c w (gp f.r) (gp f.m)) ++
   ((values aluOpWire).flatMap fun op => [
     fun f => .aluReg op w (gp f.m) (if isShift op then .rcx else gp f.r),
@@ -383,7 +385,7 @@ private theorem sameFlags {w x y op} (h : readBits w x = readBits w y)
     (shift : isShift op = false) (a f) :
     aluFlags op w a x f = aluFlags op w a y f := by
   cases op <;> simp only [isShift] at shift <;> try contradiction
-  all_goals simp only [aluFlags,sameAlu h,h]
+  all_goals simp only [aluFlags,arithResult,sameAlu h,h]
 
 private theorem sameStore {n m : Int64} {size : Nat}
     (same : ∀ k ∈ List.range size, octet n k = octet m k) (r off) :
@@ -426,7 +428,7 @@ theorem aliases_step {i j : MachInsn} (ok : aliases i j) (s : MachineState) (n :
   · obtain ⟨rfl,rfl,h⟩ := ok
     simp only [stepInsn,stepConcrete,get_step,Insn.stackSafe,MachInsn.toInsn,cmpFlags,h]; rfl
   · obtain ⟨rfl,rfl,rfl,h⟩ := ok
-    simp only [stepInsn,stepConcrete,get_step,Insn.stackSafe,MachInsn.toInsn,h]
+    simp only [stepInsn,stepConcrete,get_step,Insn.stackSafe,MachInsn.toInsn,productFlags,h]
   · obtain ⟨rfl,rfl,rfl,shift,h⟩ := ok
     simp only [stepInsn,stepConcrete,get_step,Insn.stackSafe,MachInsn.toInsn,sameAlu h,sameFlags h shift]
   · obtain ⟨⟨rfl,rfl⟩,h⟩ := ok

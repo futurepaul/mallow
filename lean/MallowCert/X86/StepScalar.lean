@@ -32,7 +32,7 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
         have htn : (if w == .w32 then Tnum.u32Any else Tnum.unknown).contains v := by
           exact (writeBits_contains w _ _).2
         have hstep := writeFresh_sound (dst := dst) (newVal := v) (cap := (abs.regCaps dst).derived (abs.regCaps src))
-          (keepFlags := false) (newFlags := {}) hwf hs hiv htn derived_valid (by intro h; cases h)
+          (keepFlags := false) (newFlags := productFlags true w (s.regs.get dst) (s.regs.get src)) hwf hs hiv htn derived_valid (by intro h; cases h)
         exact finishNext hchk hstep
   | imulImm w dst src imm =>
       rw [h_ins] at hchk
@@ -47,7 +47,7 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
         have htn : (if w == .w32 then Tnum.u32Any else Tnum.unknown).contains v := by
           exact (writeBits_contains w _ _).2
         have hstep := writeFresh_sound (dst := dst) (newVal := v) (cap := (abs.regCaps src).derived)
-          (keepFlags := false) (newFlags := {}) hwf hs hiv htn derived_valid (by intro h; cases h)
+          (keepFlags := false) (newFlags := productFlags true w (s.regs.get src) (BitVec.ofInt 64 imm)) hwf hs hiv htn derived_valid (by intro h; cases h)
         by_cases hw : w = .w64
         · subst w
           simp only [beq_self_eq_true, ↓reduceIte] at hchk
@@ -84,7 +84,17 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
                 { abs with flags := .none } env := { hs with flags := trivial }
             exact finishNext hchk hv
       · simp [hmem] at hchk
-  | setcc dst cond => simp [h_ins] at hchk
+  | setcc d c =>
+      simp only [h_ins, Bool.and_eq_true, bne_iff_ne] at hchk
+      simp only [beq_false_of_ne hchk.1, Bool.false_eq_true, ↓reduceIte]
+      refine finishNext hchk.2 (writeFresh_sound (keepFlags := true) (cap := .scalar)
+        hwf hs ?_ (Tnum.unknown_contains _) trivial (fun _ => rfl))
+      split <;> unfold Interval.contains <;> decide
+  | adcReg sub w d r =>
+      simp only [h_ins, Bool.and_eq_true, bne_iff_ne] at hchk
+      simp only [beq_false_of_ne hchk.1, Bool.false_eq_true, ↓reduceIte]
+      exact finishNext hchk.2 (writeFresh_sound (dst := d) (cap := (abs.regCaps d).derived (abs.regCaps r))
+        (keepFlags := false) hwf hs (Interval.full_contains _) (Tnum.unknown_contains _) derived_valid (by simp))
   | rotateCL right w dst =>
       rw [h_ins] at hchk
       by_cases hrsp : (dst == .rsp) = true
@@ -105,7 +115,7 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
       let lo := BitVec.ofNat 64 prod
       let rf := s.regs.write .rax w lo
       obtain ⟨_, step⟩ := writePair_sound .rax .rdx src (writeBits w (s.regs.get .rax) lo)
-        (writeBits w (rf.get .rdx) hi) { cf := hi != 0, of := hi != 0 } hwf hs
+        (writeBits w (rf.get .rdx) hi) (productFlags false w (s.regs.get .rax) (s.regs.get src)) hwf hs
       exact finishNext hchk step
   | xchg w l r =>
       rw [h_ins] at hchk

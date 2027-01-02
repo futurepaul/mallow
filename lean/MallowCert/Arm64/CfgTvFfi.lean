@@ -244,6 +244,37 @@ private def operation (ts : Array UInt8)
     if fp ts[d]! then
       return [.unop (n+1) .fpCondition c, .call none (selectFP (width ts[d]!)) [n+1]]
     return [.select d .choose c a b]
+  | opAddOvf | opSubOvf | opMulOvf | opAddCarry | opSubBorrow =>
+    let d ← val
+    let f ← val
+    let a ← val
+    let b ← val
+    let t := ts[d]!
+    guard ([tyU32,tyU64,tyI32,tyI64].contains t && ts[a]! == t && ts[b]! == t && ts[f]! == tyBool)
+    let w := width t
+    let sub := tag == opSubOvf || tag == opSubBorrow
+    let chain := tag == opAddCarry || tag == opSubBorrow
+    let sx := isSigned t
+    if tag == opMulOvf then
+      if w == .w32 then
+        let op := if sx then Alu.smull else .umull
+        let wide := [IrOp.binop (n+1) (.alu op .w64) a b,normalize t d (n+1)]
+        if sx then return wide ++ [.binop f (.cmp .ne) (n+1) d]
+        return wide ++ [.const (n+2) 32,.binop (n+2) (.alu .lsr .w64) (n+1) (n+2),.binop f (.cmp .ne) (n+2) n]
+      let op := if sx then Alu.smulh else .umulh
+      let lo := [IrOp.binop d (.alu .mul .w64) a b,.binop (n+1) (.alu op .w64) a b]
+      if sx then
+        return lo ++ [.const (n+2) 63,.binop (n+2) (.alu .asr .w64) d (n+2),.binop f (.cmp .ne) (n+1) (n+2)]
+      return lo ++ [.binop f (.cmp .ne) (n+1) n]
+    let c := if sx then Arm64Cond.vs else if sub then .lo else .hs
+    if chain then
+      let i ← val
+      guard (!sx && ts[i]! == tyBool)
+      let op := if w == .w32 then (if sub then Carry.sbcs32 else .adcs32) else (if sub then .sbcs else .adcs)
+      let setup : List U := [.unop (n+1) (.carryIn sub) i]
+      return setup ++ [.select d (.carry op none) a b (n+1), .select f (.carry op (some c)) a b (n+1)]
+    let op := if w == .w32 then (if sub then Carry.subs32 else .adds32) else (if sub then .subs else .adds)
+    return finish t d (.binop d (.carry op none) a b) ++ [.binop f (.carry op (some c)) a b]
   | opMulHi => return [.binop (← val) (.alu .umulh .w64) (← val) (← val)]
   | _ => failure
 

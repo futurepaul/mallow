@@ -143,14 +143,18 @@ theorem Low.advance {p : Array Insn} {k i}
       exact {h with flags := fun _ => rfl}
   case imulReg w d r =>
     exposeSteps ss tt
-    refine {h with flags := fun _ => rfl,regs := ?_}
-    apply h.regs.write d w (flowJoin (a.x d) (a.x r))
-    intro pub; rw [h.get d (flowJoin_pub.mp pub).1,h.get r (flowJoin_pub.mp pub).2]
+    refine {h with flags := fun pub => ?_,regs := ?_}
+    · apply h.regs.write d w (flowJoin (a.x d) (a.x r))
+      intro pub; rw [h.get d (flowJoin_pub.mp pub).1,h.get r (flowJoin_pub.mp pub).2]
+    · simp only [update, Flow.write, Flow.setF, Flow.put, flowJoin_pub] at pub
+      rw [h.get d pub.1,h.get r pub.2]
   case imulImm w d r imm =>
     exposeSteps ss tt
-    refine {h with flags := fun _ => rfl,regs := ?_}
-    apply h.regs.write d w (a.x r)
-    intro pub; rw [h.get r pub]
+    refine {h with flags := fun pub => ?_,regs := ?_}
+    · apply h.regs.write d w (a.x r)
+      intro pub; rw [h.get r pub]
+    · simp only [update, Flow.write, Flow.setF, Flow.put] at pub
+      rw [h.get r pub]
   case xchg w l r =>
     exposeSteps ss tt
     exact {h with regs := (h.regs.write l w (a.x r) (h.get r)).write r w (a.x l) (h.get l)}
@@ -164,12 +168,12 @@ theorem Low.advance {p : Array Insn} {k i}
     by_cases byte : (w == .w8) = true <;> simp only [update,byte,Bool.false_eq_true,↓reduceIte]
     · refine {h with flags := fun pub => ?_,regs := ?_}
       · apply h.regs.write .rax .w16 l; intro pub; rw [prod pub]
-      · simp only [prod pub]
+      · rw [h.get .rax (flowJoin_pub.mp pub).1,h.get r (flowJoin_pub.mp pub).2]
     · refine {h with flags := fun pub => ?_,regs := ?_}
       · apply RegEq.write _ .rdx w l
         · intro pub; rw [prod pub]
         · apply h.regs.write .rax w l; intro pub; rw [prod pub]
-      · simp only [prod pub]
+      · rw [h.get .rax (flowJoin_pub.mp pub).1,h.get r (flowJoin_pub.mp pub).2]
   case cqo w =>
     exposeSteps ss tt
     refine {h with regs := ?_}
@@ -202,8 +206,16 @@ theorem Low.advance {p : Array Insn} {k i}
   case setcc d c =>
     exposeSteps ss tt
     refine {h with regs := ?_}
-    apply h.regs.write d .w8 a.flags
+    apply h.regs.put d a.flags
     intro pub; rw [h.flags pub]
+  case adcReg sub w d r =>
+    exposeSteps ss tt
+    refine {h with regs := ?_, flags := ?_}
+    · apply h.regs.put d (flowJoin a.flags (flowJoin (a.x d) (a.x r)))
+      simp only [flowJoin_pub]
+      rintro ⟨hf,hd,hr⟩; rw [h.flags hf,h.get d hd,h.get r hr]
+    · simp only [update,Flow.put,Flow.setF,flowJoin_pub]
+      rintro ⟨hf,hd,hr⟩; rw [h.flags hf,h.get d hd,h.get r hr]
   case shrx w d r c | shlx w d r c | sarx w d r c =>
     exposeSteps ss tt
     refine {h with regs := ?_}

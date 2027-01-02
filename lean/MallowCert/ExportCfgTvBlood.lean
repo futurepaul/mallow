@@ -23,6 +23,11 @@ def exportCfgTvBlood : String :=
     ("CFG_TV_ARM_HOME_CALLER", armHomeCaller),
     ("CFG_TV_X86_MAX_WORDS", x86MaxWords)] ++ "\n" ++
   cfgTvConsts "u8" [
+    ("CFG_TV_OP_ADD_OVF", opAddOvf),
+    ("CFG_TV_OP_SUB_OVF", opSubOvf),
+    ("CFG_TV_OP_MUL_OVF", opMulOvf),
+    ("CFG_TV_OP_ADD_CARRY", opAddCarry),
+    ("CFG_TV_OP_SUB_BORROW", opSubBorrow),
     ("CFG_TV_OP_NOP", opNop),
     ("CFG_TV_OP_CONST", opConst),
     ("CFG_TV_OP_COPY", opCopy),

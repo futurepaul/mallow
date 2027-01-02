@@ -971,7 +971,7 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
   | .madd sub w d n m r => do
     guard (n ≠ .sp ∧ m ≠ .sp ∧ r ≠ .sp)
     put a d (if w = .w32 then .bits .u32Any .u32Any else maddVal sub w (a.reg n) (a.reg m) (a.reg r))
-  | .fcmp .. | .tst .. | .tstByte .. | .cmp .w32 .. | .cmpImm .w32 .. => some {a with cmp := none}
+  | .cmpSigned .. | .fcmp .. | .tst .. | .tstByte .. | .cmp .w32 .. | .cmpImm .w32 .. => some {a with cmp := none}
   | .carry _ d .. => put {a with cmp := none} d .top
   | .crypto2 _ d .. | .crypto3 _ d .. | .fp _ d _ | .vec8 _ d _
   | .neon _ _ d .. | .extractV _ d .. | .shiftV _ d .. => if d ∈ savedV then none else some a
@@ -1210,7 +1210,7 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     obtain ⟨hn,rfl⟩ := ok
     simp [DivSafe,step,guard,valid]
     exact ht.setCmp (cmp_sound (h.reg _ hn) (z := .lit _) rfl)
-  case fcmp | tst | tstByte =>
+  case cmpSigned | fcmp | tst | tstByte =>
     simp at ok
     subst b
     simp [DivSafe,step,guard,valid]

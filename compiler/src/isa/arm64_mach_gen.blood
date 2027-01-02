@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Arm64Mach.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
-pub const ARM64_SCHEMA_FINGERPRINT: u64 = 9009482106737427743
+pub const ARM64_SCHEMA_FINGERPRINT: u64 = 18255416587769000436
 
 /// BRK immediate that Lean must prove unreachable.
 pub const ARM64_PROOF_TRAP: u16 = 2
@@ -117,6 +117,9 @@ pub enum Arm64Alu {
     Lsl
     Lsr
     Asr
+    Smulh
+    Smull
+    Umull
 }
 
 @derive(Copy, Eq, Show)
@@ -228,6 +231,10 @@ pub enum Arm64Carry {
     Adcs
     Subs
     Sbcs
+    Adds32
+    Adcs32
+    Subs32
+    Sbcs32
 }
 
 @derive(Copy, Eq, Show)
@@ -346,6 +353,7 @@ pub enum Arm64Insn {
     ShiftV { op: Arm64VShift, d: Arm64VReg, n: Arm64VReg, imm: u32 }
     Bitop { op: Arm64BitOp, w: Arm64Width, d: Arm64Reg, n: Arm64Reg }
     Vec8 { op: Arm64Vec8, d: Arm64VReg, n: Arm64VReg }
+    CmpSigned { sxtw: bool, n: Arm64Reg, m: Arm64Reg }
 }
 
 pub fn Arm64Reg.code(x: Arm64Reg) -> u32 {
@@ -473,12 +481,16 @@ priv fn Arm64Alu.opcode(x: Arm64Alu) -> u32 {
         .Lsl => 0x1ac02000u32
         .Lsr => 0x1ac02400u32
         .Asr => 0x1ac02800u32
+        .Smulh => 0x1b407c00u32
+        .Smull => 0x1b207c00u32
+        .Umull => 0x1ba07c00u32
     }
 }
 
 priv fn Arm64Alu.shift(op: Arm64Alu, bits: u32, k: u32) -> u32 {
     match op {
-        .Add | .Sub | .And | .Orr | .Eor | .Mul | .Umulh | .Sdiv | .Udiv | .Lsr => (0x53000000u32 | (k << 16u32) | ((bits - 1u32) << 10u32))
+        .Add | .Sub | .And | .Orr | .Eor | .Mul | .Umulh | .Sdiv | .Udiv | .Lsr | .Smulh | .Smull
+        | .Umull => (0x53000000u32 | (k << 16u32) | ((bits - 1u32) << 10u32))
         .Lsl => (0x53000000u32 | (((bits - k) & (bits - 1u32)) << 16u32) | (((bits - 1u32) - k) << 10u32))
         .Asr => (0x13000000u32 | (k << 16u32) | ((bits - 1u32) << 10u32))
     }
@@ -518,6 +530,10 @@ priv fn Arm64Carry.opcode(x: Arm64Carry) -> u32 {
         .Adcs => 0xba000000u32
         .Subs => 0xeb000000u32
         .Sbcs => 0xfa000000u32
+        .Adds32 => 0x2b000000u32
+        .Adcs32 => 0x3a000000u32
+        .Subs32 => 0x6b000000u32
+        .Sbcs32 => 0x7a000000u32
     }
 }
 
@@ -852,6 +868,7 @@ priv fn arm64_word(x: Arm64Insn) -> u32 {
         .ShiftV { op, d, n, imm } => (Arm64VShift.opcode(op) | (imm << 16u32) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32))
         .Bitop { op, w, d, n } => (Arm64Width.sf(w) | Arm64BitOp.opcode(w, op) | Arm64Reg.code(d) | (Arm64Reg.code(n) << 5u32))
         .Vec8 { op, d, n } => (Arm64Vec8.opcode(op) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32))
+        .CmpSigned { sxtw, n, m } => ((if sxtw { 0xeb20c000u32 } else { 0xeb80fc00u32 }) | arm64_r3(Arm64Reg.Xzr, n, m))
     }
 }
 
@@ -868,7 +885,7 @@ priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
         | .Fcmp { .. } | .Vec8 { .. } => true
         .Carry { d, n, m, .. } | .Csel { d, n, m, .. } => !(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp)
         .Tb { n, .. } | .TstByte { n } | .Cbz { n, .. } | .Cbnz { n, .. } | .Tbnz63 { n, .. } => (n != Arm64Reg.Sp)
-        .Alu { op, w, d, n, m } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && ((op != Arm64Alu.Umulh) || (w == Arm64Width.W64)))
+        .Alu { op, w, d, n, m } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && (!(Arm64Alu.Umulh == op || Arm64Alu.Smulh == op || Arm64Alu.Smull == op || Arm64Alu.Umull == op) || (w == Arm64Width.W64)))
         .ShiftImm { op, w, d, n, k } => ((Arm64Alu.Lsl == op || Arm64Alu.Lsr == op || Arm64Alu.Asr == op) && (d != Arm64Reg.Sp) && (n != Arm64Reg.Sp) && (k < Arm64Width.bits(w)))
         .AddShift { w, d, n, m, shift } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && (shift < Arm64Width.bits(w)))
         .AdjustSP { m, .. } => (m != Arm64Reg.Sp)
@@ -892,6 +909,7 @@ priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
         .Neon { op, arr, .. } => Arm64Neon.valid(op, arr)
         .ExtractV { full, k, .. } => (full || (k < 8u32))
         .ShiftV { op, imm, .. } => Arm64VShift.valid(op, imm)
+        .CmpSigned { sxtw, n, m } => ((n != Arm64Reg.Sp) && (m != Arm64Reg.Sp) && (!sxtw || (n != Arm64Reg.Xzr)))
     }
 }
 
@@ -909,7 +927,8 @@ priv fn Arm64Insn.fits(x: Arm64Insn) -> bool {
         | .Mvn { .. } | .BitOne { .. } | .Madd { .. } | .Mov { .. } | .Cmp { .. } | .Tst { .. }
         | .TstByte { .. } | .Cset { .. } | .Csel { .. } | .Extend { .. } | .Stp { .. } | .Ldp { .. }
         | .Bl { .. } | .Ret | .Adrp { .. } | .AddLo12 { .. } | .Br { .. } | .Brk { .. } | .Fp { .. }
-        | .Fcmp { .. } | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } | .Bitop { .. } | .Vec8 { .. } => true
+        | .Fcmp { .. } | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } | .Bitop { .. } | .Vec8 { .. }
+        | .CmpSigned { .. } => true
         .Tb { bit, delta, .. } => bit < 64 && delta < 16384
         .ShiftImm { k, .. } => k < 64
         .AddShift { shift, .. } => shift < 64
@@ -1256,6 +1275,9 @@ pub fn Arm64Alu.name(x: Arm64Alu) -> str {
         .Lsl => "lsl"
         .Lsr => "lsr"
         .Asr => "asr"
+        .Smulh => "smulh"
+        .Smull => "smull"
+        .Umull => "umull"
     }
 }
 
@@ -1368,6 +1390,10 @@ pub fn Arm64Carry.name(x: Arm64Carry) -> str {
         .Adcs => "adcs"
         .Subs => "subs"
         .Sbcs => "sbcs"
+        .Adds32 => "adds32"
+        .Adcs32 => "adcs32"
+        .Subs32 => "subs32"
+        .Sbcs32 => "sbcs32"
     }
 }
 
@@ -1377,6 +1403,10 @@ pub fn arm64_carry(name: str) -> Option<Arm64Carry> {
         "adcs" => .Some(.Adcs)
         "subs" => .Some(.Subs)
         "sbcs" => .Some(.Sbcs)
+        "adds32" => .Some(.Adds32)
+        "adcs32" => .Some(.Adcs32)
+        "subs32" => .Some(.Subs32)
+        "sbcs32" => .Some(.Sbcs32)
         _ => .None
     }
 }
@@ -1515,6 +1545,9 @@ pub fn arm64_alu(name: str) -> Option<Arm64Alu> {
         "lsl" => .Some(.Lsl)
         "lsr" => .Some(.Lsr)
         "asr" => .Some(.Asr)
+        "smulh" => .Some(.Smulh)
+        "smull" => .Some(.Smull)
+        "umull" => .Some(.Umull)
         _ => .None
     }
 }

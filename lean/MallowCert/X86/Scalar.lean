@@ -211,7 +211,7 @@ def Insn.validWidths : Insn → Bool
   | .movReg w .. | .movImm w .. | .cmovReg _ w .. | .lea w .. | .aluImm _ w ..
   | .imulReg w .. | .imulImm w .. | .incDec _ w .. | .cmpReg w .. | .cmpImm w ..
   | .testReg w .. | .cqo w | .divU w .. | .divS w .. | .bswap w .. | .bzhi w .. | .shrx w .. | .shlx w .. | .sarx w ..
-  | .mul w .. | .xchg w ..
+  | .adcReg _ w .. | .mul w .. | .xchg w ..
   | .neg w .. | .callerStackLoad w .. | .rotateCL _ w _ | .vecToGpr _ w _ => w.wide
   | .assertFact (.ltUnsigned x y) | .assertFact (.leUnsigned x y) => x.w.wide && y.w.wide
   | .assertFact (.ltConst x _) | .assertFact (.geConst x _)
@@ -229,7 +229,7 @@ def Insn.validWidths : Insn → Bool
   | .maskedMove wr lane _ k z m =>
       k != .k0 && (!wr || !z) && m.size == .w512 && [1,4,8].contains lane
   | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. => true
-  | .setcc .. => false
+  | .setcc .. => true
   | .nop | .unary64 .. | .jmp .. | .jcc .. | .jmpTable .. | .stackStore .. | .stackLoad .. | .arrStore ..
   | .crc32 .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest .. | .gprToVec .. | .stackZero .. | .adjRsp ..
   | .callSafe .. | .tailCallTable .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret | .unsafeOp => true

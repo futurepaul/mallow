@@ -36,6 +36,7 @@ private def decodeBase (word : UInt32) : Option Arm64Insn := Id.run do
     .tb (bits 24 % 2 == 1) d (BitVec.ofNat 6 (bits 19 % 32 + 32 * bits 31)) (BitVec.ofNat 14 (bits 5)),
     .adjustSP false m, .adjustSP true m,
     .movz w d (bits 5).toUInt16 (BitVec.ofNat 2 (bits 21)),
+    .cmpSigned true n m, .cmpSigned false n m,
     .cmp w n m, .cmpImm w (g 5) imm, .csel w d n m (cc (bits 12)),
     .cset w d (cc (bits 12 ^^^ 1)), .alu .add w d n m, .addShift w d n m (BitVec.ofNat 6 (bits 10)),
     .addImm true w (g 0) (g 5) imm, .addImm false w (g 0) (g 5) imm,
@@ -43,7 +44,7 @@ private def decodeBase (word : UInt32) : Option Arm64Insn := Id.run do
     .cbz w d delta, .cbnz w d delta,
     .adr d (BitVec.ofNat 21 (((bits 5 &&& 0x7ffff) <<< 2) ||| (bits 29 &&& 3))),
     .br n]
-  let alu := [Alu.sub,.and,.orr,.eor,.mul,.umulh,.udiv,.sdiv,.lsl,.lsr,.asr]
+  let alu := [Alu.sub,.and,.orr,.eor,.mul,.umulh,.smulh,.smull,.umull,.udiv,.sdiv,.lsl,.lsr,.asr]
   let ext := [Ext.uxtb,.uxth,.sxtb,.sxth,.sxtw]
   let mem := [Access.ldr .w64,.ldr .w32,.str .w64,.str .w32,.ldrb,.strb,.ldrh,.strh,.ldrsb,.ldrsh,.ldrsw]
   let fp : List Arm64Insn := [Arm64Width.w32,.w64].flatMap fun fw =>
@@ -71,6 +72,7 @@ private def decodeBase (word : UInt32) : Option Arm64Insn := Id.run do
 /-- SUBS XZR,Xn,Xm is CMP. Preserve the comparison facts used by
     the existing branch refinement and bounds proofs. -/
 def preferCompare : Arm64Insn → Arm64Insn
+  | .carry .subs32 .xzr n m => .cmp .w32 n m
   | .carry .subs .xzr n m => .cmp .w64 n m
   | i => i
 
@@ -78,6 +80,8 @@ private theorem preferCompare_sound {i : Arm64Insn} (ok : i.valid = true) :
     encodeArm64 (preferCompare i) = encodeArm64 i ∧ (preferCompare i).valid = true := by
   unfold preferCompare
   split
+  · simp [Arm64Insn.valid] at ok
+    exact ⟨rfl,by simp [Arm64Insn.valid,Ne.symm ok.1,Ne.symm ok.2]⟩
   · simp [Arm64Insn.valid] at ok
     exact ⟨rfl,by simp [Arm64Insn.valid,Ne.symm ok.1,Ne.symm ok.2]⟩
   · exact ⟨rfl,ok⟩

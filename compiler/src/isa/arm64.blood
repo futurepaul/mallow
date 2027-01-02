@@ -349,11 +349,16 @@ pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
             let (dst, src, last) = op.lanes()
             "${op.name()} ${d.arranged(dst)}, ${n.arranged(src)}, ${m.arranged(last)}"
         }
+        .Carry { op, d, n, m } if op is .Adds32 | .Adcs32 | .Subs32 | .Sbcs32 => {
+            let name = if op is .Adds32 { "adds" } else if op is .Adcs32 { "adcs" } else if op is .Subs32 { "subs" } else { "sbcs" }
+            "$name ${d.name32()}, ${n.name32()}, ${m.name32()}"
+        }
         .Carry { op, d, n, m } => "${op.name()} ${d.name64()}, ${n.name64()}, ${m.name64()}"
         .Tb { nonzero, n, bit, delta } => {
             let reg = if bit < 32 { n.name32() } else { n.name64() }
             "${if nonzero { "tbnz" } else { "tbz" }} $reg, #$bit, ${arm64_target(label, delta, 14)}"
         }
+        .Alu { op, d, n, m, .. } if op is .Smull | .Umull => "${op.name()} ${d.name64()}, ${n.name32()}, ${m.name32()}"
         .Alu { op: .Sub, w, d, n: .Xzr, m } => "neg ${w.reg(d)}, ${w.reg(m)}"
         .Alu { op, w, d, n, m } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}, ${w.reg(m)}"
         .ShiftImm { op, w, d, n, k } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}, #$k"
@@ -366,6 +371,8 @@ pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
         .Mov { w, d, n } => "mov ${w.reg(d)}, ${w.reg(n)}"
         .Movz { w, d, k, hw } => if hw == 0 { "mov ${w.reg(d)}, #$k" } else { "movz ${w.reg(d)}, #$k, lsl #${hw * 16}" }
         .Movk { w, d, k, hw } => "movk ${w.reg(d)}, #$k, lsl #${hw * 16}"
+        .CmpSigned { sxtw: true, n, m } => "cmp ${n.name64()}, ${m.name32()}, sxtw"
+        .CmpSigned { sxtw: false, n, m } => "cmp ${n.name64()}, ${m.name64()}, asr #63"
         .Cmp { w, n, m } => "cmp ${w.reg(n)}, ${w.reg(m)}"
         .CmpImm { w, n, k } => "cmp ${w.reg(n)}, #$k"
         .Tst { w, n, m } => "tst ${w.reg(n)}, ${w.reg(m)}"
@@ -650,7 +657,15 @@ priv fn asm_insn(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
         return asm_transfer(op, p[0], p[1])?
     }
     if arm64_carry(op) is .Some(kind) && len == 3 {
-        return .Carry { op: kind, d: asm_reg_of(p[0], .W64)?, n: asm_reg_of(p[1], .W64)?, m: asm_reg_of(p[2], .W64)? }
+        asm_need(!op.ends_with("32"))?
+        let (d, w) = asm_reg(p[0])?
+        let carry = if w is .W32 { asm_some(arm64_carry("${op}32"))? } else { kind }
+        return .Carry { op: carry, d, n: asm_reg_of(p[1], w)?, m: asm_reg_of(p[2], w)? }
+    }
+    if (op == "smull" || op == "umull") && !p[0].starts_with("v") {
+        asm_need(len == 3)?
+        return .Alu { op: asm_some(arm64_alu(op))?, w: .W64, d: asm_reg_of(p[0], .W64)?,
+            n: asm_reg_of(p[1], .W32)?, m: asm_reg_of(p[2], .W32)? }
     }
     if p[0].starts_with("v") || p[0].starts_with("q") || p[0].starts_with("b") {
         let parts = asm_some(arm64_neon_parts(op, p))?
@@ -765,6 +780,7 @@ priv fn asm_fp(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
 priv fn asm_integer(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
     let len = p.len()
     let (d, w) = asm_reg(p[0])?
+    if op == "smulh" || op == "umulh" { asm_need(w is .W64)? }
     if op == "adrp" && len == 2 { asm_need(w is .W64)?; return .Adrp { d, symbol: p[1].clone() } }
     if op == "cset" && len == 2 { return .Cset { w, d, c: asm_cond(p[1])? } }
     if op == "movz" || op == "movk" || (op == "mov" && len == 2 && p[1].starts_with("#")) {
@@ -773,6 +789,11 @@ priv fn asm_integer(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
         let shift = if len == 3 { asm_shift(p[2])? } else { 0u32 }
         asm_need(shift % 16 == 0)?
         return if op == "movk" { .Movk { w, d, k, hw: shift / 16 } } else { .Movz { w, d, k, hw: shift / 16 } }
+    }
+    if op == "cmp" && len == 3 {
+        let sxtw = p[2] == "sxtw"
+        asm_need(w is .W64 && (sxtw || p[2] == "asr #63"))?
+        return .CmpSigned { sxtw, n: d, m: asm_reg_of(p[1], if sxtw { .W32 } else { .W64 })? }
     }
     if op == "cmp" && len == 2 && p[1].starts_with("#") {
         return .CmpImm { w, n: d, k: asm_int(p[1], 0, 4095)?.to_u32() }

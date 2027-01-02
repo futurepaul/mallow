@@ -12,7 +12,7 @@ def Flow.write (a : Flow) (d : R) (l : FlowLevel) (literal : Bool := false) : Op
   some {out with literals := if literal then d :: out.literals else out.literals}
 
 def Flow.carry (a : Flow) (op : Carry) (n m : R) :=
-  flowJoin (flowJoin (a.x n) (a.x m)) (if op == .adcs || op == .sbcs then a.flags else .pub)
+  flowJoin (flowJoin (a.x n) (a.x m)) (if op.withInput then a.flags else .pub)
 
 def update (p : Arm64Policy) (a : Flow) : Arm64Insn → Option Flow
   | .alu _ _ d n m | .addShift _ d n m _ => a.write d (flowJoin (a.x n) (a.x m))
@@ -29,7 +29,7 @@ def update (p : Arm64Policy) (a : Flow) : Arm64Insn → Option Flow
       guard (w = .w64 ∧ n = .sp ∧ fits p a sub (k.zeroExtend 64).toNat)
       return a.resize sub (k.zeroExtend 64).toNat
     else a.write d (a.x n)
-  | .cmp _ n m | .tst _ n m => some (a.setF (flowJoin (a.x n) (a.x m)))
+  | .cmpSigned _ n m | .cmp _ n m | .tst _ n m => some (a.setF (flowJoin (a.x n) (a.x m)))
   | .cmpImm _ n _ | .tstByte n => some (a.setF (a.x n))
   | .cset _ d _ => a.write d a.flags
   | .csel _ d n m _ => a.write d (flowJoin a.flags (flowJoin (a.x n) (a.x m)))
@@ -252,10 +252,10 @@ theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e)
       intro hl
       simp only [Flow.carry,flowJoin_pub] at hl
       rw [h.x _ hl.1.1,h.x _ hl.1.2]
-      cases op <;> simp [carryResult] at hl ⊢ <;> simp [h.flags hl.2]
+      cases op <;> simp [carryResult,Carry.withInput] at hl ⊢ <;> simp [h.flags hl.2]
     exact (h'.setF (l := a.carry op n m) (fun hl => congrArg Prod.snd (eq hl))).write ok
       (fun hl => congrArg Prod.fst (eq hl))
-  case cmp | tst | cmpImm | tstByte | fcmp =>
+  case cmpSigned | cmp | tst | cmpImm | tstByte | fcmp =>
     cases ok; apply h'.setF
     intro hl
     first | contradiction | rw [h.x _ hl] | rw [h.x _ (flowJoin_pub.mp hl).1,h.x _ (flowJoin_pub.mp hl).2]

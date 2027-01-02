@@ -235,6 +235,7 @@ pub fn build_entry_inv(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Bloc
 pub fn build_def_op_map(pr: mallow.ir.IrProc) -> Map<u32, u64> {
     let m: Map<u32, u64> = Map.new()
     for oi in 0..pr.ops.len() {
+        if pr.ops[oi] is .ArithFlags { flag, .. } { m.insert(flag.idx, oi) }
         if pr.ops[oi].dst_val() is .Some(d) {
             m.insert(d, oi)
         }
@@ -611,6 +612,7 @@ pub fn step_op(
 ) {
     if (!st.mask_prefixes.is_empty() || !st.limits.is_empty() || !st.excluded_divisors.is_empty()) && op.dst_val() is .Some(d) {
         forget_relations(mut st, d)
+        if op is .ArithFlags { flag, .. } { forget_relations(mut st, flag.idx) }
     }
     if op is .Call { .. } | .TailCallTable { .. } { st.mask_prefixes = Map.new() }
     let features = mallow.isa.X86Features {
@@ -672,6 +674,18 @@ pub fn step_op(
             }
         }
         .ViewCheck { .. } => {}
+        .ArithFlags { dst, flag, args, .. } => {
+            init_loaded_val(mut st, pr, dst.idx)
+            st.caps.insert(dst.idx, RegCap.derived(st.caps.get_cloned(args[0].idx) ?? .Int, st.caps.get_cloned(args[1].idx) ?? .Int))
+            st.caps.insert(flag.idx, .Int)
+            st.dbm.set_bounds(flag.idx, 0, 1)
+            for a in args {
+                if st.non_uniform.contains(a.idx) {
+                    let _ = st.non_uniform.insert(dst.idx)
+                    let _ = st.non_uniform.insert(flag.idx)
+                }
+            }
+        }
         .CheckAssert { cond, is_static } => {
             if check_mode && pr.target is .X86_64 && pr.vals[cond.idx.to_u64()].ty.is_float() {
                 diags.push(mallow.diag.Diag.at("E0302", span, "floating-point assertion condition is unsupported"))
@@ -2645,6 +2659,7 @@ priv fn gpu_same_value(
                 && same_operand(st, pr, def_op, newer, a.idx, lhs) && same_operand(st, pr, def_op, newer, b.idx, rhs) {
                 return .Some(dst.idx)
             }
+            if pr.ops[at] is .ArithFlags { flag, .. } { let _ = newer.insert(flag.idx) }
             if pr.ops[at].dst_val() is .Some(v) { let _ = newer.insert(v) }
         }
         for p in pr.blocks[bb].params { let _ = newer.insert(p.idx) }

@@ -14,6 +14,11 @@ inductive Op where
   | alu (o : AluOp) (w : Width)
   | mul (w : Width)
   | high
+  | lowU (w : Width)
+  | flaggedSub (w : Width)
+  | aluCC (op : AluOp) (w : Width) (c : Cond)
+  | mulCC (signed : Bool) (w : Width) (c : Cond)
+  | adc (sub : Bool) (w : Width) (c : Option Cond)
   | bzhi (w : Width)
   | sign (w : Width)
   | divide (signed rem : Bool) (w : Width)
@@ -65,6 +70,15 @@ def eval : Algebra Op
   | .alu o w,x,y,_ => evalAlu o w x y
   | .bzhi w,x,y,_ => bzhiBits w x y
   | .mul w,x,y,_ => writeBits w 0 (readBits w x * readBits w y)
+  | .lowU w,x,y,_ => writeBits w 0 (BitVec.ofNat 64 ((readBits w x).toNat * (readBits w y).toNat))
+  | .flaggedSub w,x,y,_ => evalAlu .sub w x y
+  | .aluCC op w c,x,y,_ => if evalCond c (aluFlags op w x y {}) then 1 else 0
+  | .mulCC signed w c,x,y,_ => if evalCond c (productFlags signed w x y) then 1 else 0
+  | .adc sub w c,x,y,z =>
+    let p := arithResult sub w x y (z != 0)
+    match c with
+    | none => p.1
+    | some k => if evalCond k p.2 then 1 else 0
   | .high,x,y,_ => BitVec.ofNat 64 ((x.toNat * y.toNat) >>> 64)
   | .sign w,x,_,_ => signWord w x
   | .divide signed rem w,x,y,z =>
@@ -217,6 +231,8 @@ def source (o : Op) (x y z : E) : E :=
     | .app (.flagsOf c) a b _ => selectCC w c .w64 a b y z
     | _ => selectCC w .ne .w64 x zero y z
   | .minmax c => selectCC .w64 c .w64 x y y x
+  -- A paired subtraction must retain SUB even when the left operand is zero.
+  | .flaggedSub w => bin (.alu .sub w) x y
   | .alu .sub w => if x == zero then un (.minus w) y else bin o x y
   | _ => mk o x y z
 
@@ -432,20 +448,40 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
   | .cmovReg c w d s =>
     guard (wide w)
     return put d (choose w c (← a.cc) (← a.reg s) (← a.reg d))
+  | .setcc d c => return put d ((← a.cc) c)
+  | .adcReg sub w d s =>
+    let x ← a.reg d
+    let y ← a.reg s
+    let z := (← a.cc) .ltU
+    let b := {a with cc := some fun c => mk (.adc sub w (some c)) x y z}
+    return next (b.put d (some (mk (.adc sub w none) x y z)))
   | .aluReg o w d s =>
     if o == .xor && d == s && w == .w32 then return write d zero
-    return write d (regAlu o w (← a.reg d) (← a.reg s))
+    let x ← a.reg d
+    let y ← a.reg s
+    let cc := if o == .add || o == .sub then some fun c => bin (.aluCC o w c) x y else none
+    return next (({a with cc} : Sym).put d (some (regAlu o w x y)))
   | .aluImm o w d k => return write d (bin (.alu o w) (← a.reg d) (lit k))
   | .imulReg w d s =>
     guard (wide w)
-    return write d (bin (.mul w) (← a.reg d) (← a.reg s))
+    let x ← a.reg d
+    let y ← a.reg s
+    let b := {a with cc := some fun c => bin (.mulCC true w c) x y}
+    return next (b.put d (some (bin (.mul w) x y)))
   | .imulImm w d s k =>
     guard (wide w)
     return write d (bin (.mul w) (← a.reg s) (lit k))
-  | .mul .w64 s =>
-    let hi := bin .high (← a.reg .rax) (← a.reg s)
-    return next ((a.forget.put .rax none).put .rdx (some hi))
-  | .neg w d => return write d (un (.minus w) (← a.reg d))
+  | .mul w s =>
+    guard (wide w)
+    let x ← a.reg .rax
+    let y ← a.reg s
+    let b := {a with cc := some fun c => bin (.mulCC false w c) x y}
+    let hi := if w == .w64 then some (bin .high x y) else none
+    return next ((b.put .rax (some (bin (.lowU w) x y))).put .rdx hi)
+  | .neg w d =>
+    let x ← a.reg d
+    let b := {a with cc := some fun c => bin (.cmp c w) zero x}
+    return next (b.put d (some (un (.minus w) x)))
   | .unary64 d none => return put d (un .inv (← a.reg d))
   | .bswap w d =>
     guard (wide w)
@@ -622,6 +658,10 @@ theorem Agrees.write (h : Agrees v r a s) {d : Reg} {x : E} {val : Word}
 
 theorem Agrees.advance (h : Agrees v r a s) (j : Nat) : Agrees v r a {s with pc := j} :=
   ⟨h.reg,h.slot,h.flags⟩
+
+theorem Agrees.setFlags (h : Agrees v r a s) {cc : Option (Cond → E)} {fl : Flags}
+    (eq : ∀ {f}, cc = some f → ∀ c, (f c).eval eval v r = if evalCond c fl then 1 else 0) :
+    Agrees v r {a with cc} {s with flags := fl} := ⟨h.reg,h.slot,eq⟩
 
 theorem Agrees.forget (h : Agrees v r a s) (fl : Flags) :
     Agrees v r a.forget {s with flags := fl} := ⟨h.reg,h.slot,by simp [Sym.forget]⟩
@@ -1029,11 +1069,13 @@ theorem lift_ok {i req tr pc}
     refine ⟨trivial,rfl,(((h.advance _).forget _).write ?_).write ?_⟩
     all_goals simp only [mk_eval,eval,divide,← h.reg hx,← h.reg hy,← h.reg hz] <;> simp [result]
   case mul w src =>
-    cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
-    obtain ⟨x,hx,y,hy,rfl⟩ := ok
-    cases run
-    refine ⟨trivial,rfl,(((h.advance _).forget _).put (by simp)).write ?_⟩
-    simp only [bin,mk_eval,eval,full,h.reg hx,h.reg hy]; rfl
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨hw,x,hx,y,hy,rfl⟩ := ok
+    rcases hw with rfl | rfl <;> cases run
+    all_goals refine ⟨trivial,rfl,(((h.advance _).setFlags ?_).write ?_).put ?_⟩
+    all_goals first
+      | (intro f hf c; cases hf; simp only [bin,mk_eval,h.reg hx,h.reg hy]; rfl)
+      | (simp [bin,eval,writeBits,h.reg hx,h.reg hy,full,Width.bits])
   case cqo =>
     cases run
     simp [lift,Option.bind_eq_some_iff] at ok
@@ -1106,23 +1148,44 @@ theorem lift_ok {i req tr pc}
       simp [evalAlu,writeBits,zero,Term.eval]
     simp [lift,Option.bind_eq_some_iff,show ¬((op = .xor ∧ d = src) ∧ w = .w32) by grind] at ok
     obtain ⟨x,hx,y,hy,rfl⟩ := ok
-    refine ⟨trivial,rfl,((h.advance _).forget _).write ?_⟩
+    refine ⟨trivial,rfl,((h.advance _).setFlags ?_).write ?_⟩
+    · intro f hf c
+      cases op <;> simp at hf <;> subst f <;> simp only [bin,mk_eval,h.reg hx,h.reg hy] <;> rfl
     simp only [regAlu_eval,h.reg hx,h.reg hy]
+  case setcc =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨f,hf,rfl⟩ := ok
+    exact ⟨trivial,rfl,(h.advance _).write (h.flags hf _).symm⟩
+  case adcReg =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,f,hf,rfl⟩ := ok
+    have hc : ((f .ltU).eval eval v r != 0) = s.flags.cf := by
+      rw [h.flags hf]; cases hh : s.flags.cf <;> simp [evalCond,hh]
+    refine ⟨trivial,rfl,((h.advance _).setFlags ?_).write ?_⟩
+    · intro g hg c; cases hg; simp only [mk_eval,eval,h.reg hx,h.reg hy,hc]
+    simp only [mk_eval,eval,h.reg hx,h.reg hy,hc]
   case imulReg =>
     simp [lift,guard,Option.bind_eq_some_iff] at ok
     obtain ⟨hw,x,hx,y,hy,rfl⟩ := ok
-    refine ⟨trivial,rfl,((h.advance _).forget _).write ?_⟩
+    refine ⟨trivial,rfl,((h.advance _).setFlags ?_).write ?_⟩
+    · intro f hf c; cases hf; simp only [bin,mk_eval,h.reg hx,h.reg hy]; rfl
     simp only [bin,mk_eval,eval,wide_write hw,h.reg hx,h.reg hy]
   case imulImm =>
     simp [lift,guard,Option.bind_eq_some_iff] at ok
     obtain ⟨hw,x,hx,rfl⟩ := ok
     refine ⟨trivial,rfl,((h.advance _).forget _).write ?_⟩
     simp only [bin,mk_eval,eval,wide_write hw,h.reg hx,lit,Term.eval]
-  case aluImm | neg =>
+  case neg =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,rfl⟩ := ok
+    refine ⟨trivial,rfl,((h.advance _).setFlags ?_).write ?_⟩
+    · intro f hf c; cases hf; simp only [bin,mk_eval,h.reg hx]; rfl
+    simp only [un,mk_eval,h.reg hx]; rfl
+  case aluImm =>
     simp [lift,Option.bind_eq_some_iff] at ok
     obtain ⟨x,hx,rfl⟩ := ok
     refine ⟨trivial,rfl,((h.advance _).forget _).write ?_⟩
-    simp only [bin,un,mk_eval,h.reg hx]; rfl
+    simp only [bin,mk_eval,h.reg hx]; rfl
   case unary64 d rot =>
     cases rot <;> simp [lift,Option.bind_eq_some_iff] at ok
     obtain ⟨x,hx,rfl⟩ := ok

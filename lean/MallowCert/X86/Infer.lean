@@ -359,7 +359,6 @@ private def transferFailure : Insn → String
   | .stackLoad .. | .callerStackLoad .. => "invalid or uninitialized stack slot"
   | .ioSubmit .. | .ioReclaim .. => "I/O transfer requires a writable region"
   | .unsafeOp => "unsafe operation"
-  | .setcc .. => "unsupported setcc"
   | _ => "cannot derive fall-through invariant within fact limit"
 
 /-- Only joins and split comparisons can change names. Keep their latest

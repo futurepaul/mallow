@@ -1,3 +1,4 @@
+import MallowCert.Core.ArithFlags
 import MallowCert.Arm64.Crypto
 import MallowCert.Core.ScalarFp
 
@@ -12,14 +13,22 @@ structure NZCV where
   c : Bool := false
   v : Bool := false
 
+def Carry.withInput : Carry → Bool
+  | .adcs | .sbcs | .adcs32 | .sbcs32 => true
+  | _ => false
+
+def Carry.width : Carry → Arm64Width
+  | .adds32 | .subs32 | .adcs32 | .sbcs32 => .w32
+  | _ => .w64
+
 /-- AddWithCarry. For subtraction C means no borrow. -/
 def carryResult (op : Carry) (a b : X) (c : Bool) : X × NZCV :=
-  let sub := op == .subs || op == .sbcs
-  let cin := if op == .adcs || op == .sbcs then c else sub
-  let rhs := if sub then ~~~b else b
-  let sum := a.zeroExtend 65 + rhs.zeroExtend 65 + (if cin then 1 else 0)
-  let x := sum.truncate 64
-  (x, ⟨x.msb, x == 0, sum.msb, a.msb == rhs.msb && a.msb != x.msb⟩)
+  let sub := op == .subs || op == .sbcs || op == .subs32 || op == .sbcs32
+  let cin := if op.withInput then c else sub
+  let lhs := a.truncate op.width.bits
+  let rhs := b.truncate op.width.bits
+  let (x,cout,ov) := Core.ArithFlags.arm64AddWithCarry lhs (if sub then ~~~rhs else rhs) cin
+  (x.zeroExtend 64, ⟨x.msb, x == 0, cout, ov⟩)
 
 def NZCV.holds (f : NZCV) : Arm64Cond → Bool
   | .eq => f.z | .ne => !f.z | .hs => f.c | .lo => !f.c
@@ -79,6 +88,9 @@ def aluResult (w : Arm64Width) (l r : X) (op : Alu) : X :=
   let k := b.toNat % w.bits
   clip w (match op with
     | .add => a + b | .sub => a - b | .mul => a * b
+    | .smulh => Core.ArithFlags.mulHiS a b
+    | .smull => (signed .w32 a) * (signed .w32 b)
+    | .umull => (clip .w32 a) * (clip .w32 b)
     | .umulh => BitVec.ofNat 64 (a.toNat * b.toNat / 2^64)
     | .and => a &&& b | .orr => a ||| b | .eor => a ^^^ b
     | .lsl => a <<< k | .lsr => a >>> k | .asr => (signed w a).sshiftRight k
@@ -355,6 +367,9 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
     let shift := hw.toNat * 16
     let prev := if let .movk .. := i then r d &&& ~~~(65535#64 <<< shift) else 0
     return write w d (prev ||| (BitVec.ofNat 64 k.toNat <<< shift))
+  | .cmpSigned sxtw n m =>
+    let rhs := if sxtw then extend (r m) .sxtw else (r m).sshiftRight 63
+    return { t with nzcv := flags .w64 false (r n) rhs }
   | .cmp w n m | .tst w n m =>
     return { t with nzcv := flags w (if let .tst .. := i then true else false) (r n) (r m) }
   | .cmpImm w n k =>

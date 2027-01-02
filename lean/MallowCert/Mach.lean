@@ -240,6 +240,8 @@ inductive MachInsn where
   | vecToGpr (op : VecToGprOp) (dst : Reg) (src : VecOperand) (w outW : Width)
   | vecPure (op : VecPureOp)
   | vecPtestMem (lhs : VecOperand) (mem : Mach.VecMem)
+  | setcc (dst : Reg) (cond : Cond)
+  | adcReg (sub : Bool) (w : Width) (dst src : Reg)
   | vecAluMem (op : VecMemAluOp) (dst lhs : VecOperand) (mem : Mach.VecMem)
   deriving BEq, Repr
 
@@ -273,7 +275,7 @@ instance : WireField AluOp := aluOpWire.asField
 
 def condWire := wireType% Cond byte [
   0:sign(), 1:notSign(), 2:eq(), 3:ne(), 4:ltU(), 5:geU(), 6:gtU(), 7:leU(), 8:ltS(), 9:geS(),
-  10:gtS(), 11:leS()]
+  10:gtS(), 11:leS(), 12:overflow(), 13:noOverflow()]
 instance : WireField Cond := condWire.asField
 
 def vecRegWire := wireType% VecReg byte [
@@ -539,7 +541,8 @@ def machInsnWire := wireType% MachInsn word [
   0x0097:vecLoadMasked(op, dst, mask, zeroing, mem),
   0x0098:vecStoreMasked(op, src, mask, mem),
   0x0099:vecToMask(dst, src),
-  0x009a:vecCmpMask(signedGt, dst, lhs, rhs)]
+  0x009a:vecCmpMask(signedGt, dst, lhs, rhs),
+  0x009b:setcc(dst, cond), 0x009c:adcReg(sub, w, dst, src)]
 instance : WireField MachInsn := machInsnWire.asField
 
 end Mach
@@ -663,6 +666,8 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") (names : Array 
   | .vecStoreMasked op s k m => .maskedMove true op.maskLane s.index k false m.toMem
   | .shrx w d s c => .shrx w d s c
   | .sarx w d s c => .sarx w d s c
+  | .setcc d c => .setcc d c
+  | .adcReg sub w d s => .adcReg sub w d s
   | .imulReg w d s => .imulReg w d s
   | .imulImm w d s i => .imulImm w d s i.toInt
   | .cqo w => .cqo w
@@ -885,7 +890,7 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
   | .movReg _ d _ | .movsxReg _ _ d _ | .cmovReg _ _ d _ | .aluReg _ _ d _
   | .incDec _ _ d | .unaryNot d | .neg _ d | .bswap _ d | .scalarReg _ _ d _
   | .bzhi _ d .. | .rotateCL _ _ d | .shlx _ d .. | .shrx _ d .. | .sarx _ d .. | .imulReg _ d _
-  | .ioSubmit d | .ioReclaim d => d != .rsp
+  | .setcc d _ | .adcReg _ _ d _ | .ioSubmit d | .ioReclaim d => d != .rsp
   | .movzxReg _ v d _ => d != .rsp && v != .w32
   | .movzxMem _ d m => d != .rsp && (m.addr.valid || m.narrowSlot) && m.width != .w32
   | .loadMem w d m => d != .rsp && w == m.width && (m.addr.valid || m.narrowSlot)

@@ -2326,6 +2326,57 @@ priv fn arm64_neon_op(mut b: Arm64Builder, op: str, args: Vec<str>) {
     arm64_store_q(mut b, d, dst)
 }
 
+priv fn arm64_arith_flags(mut b: Arm64Builder, dst: u32, flag: u32, name: str, args: Vec<mallow.ir.ValId>) {
+    let ty = b.pr.vals[dst.to_u64()].ty
+    let narrow = ty is .Prim(.U32 | .I32)
+    let signed = mallow.ir.is_signed_scalar(ty)
+    let sub = name == "sub_ovf" || name == "sub_borrow"
+    let chain = args.len() == 3
+    let h = arm64_primary(b, dst)
+    let fh = arm64_primary(b, flag)
+    let d = arm64_target(h)
+    let n = arm64_read(mut b, args[0].idx, .X9)
+    let m = arm64_read(mut b, args[1].idx, .X10)
+    let c: mallow.isa.Arm64Cond = if signed { .Vs } else if sub { .Lo } else { .Hs }
+    if name == "mul_ovf" {
+        c = .Ne
+        if narrow {
+            b.code.push(.Alu { op: if signed { .Smull } else { .Umull }, w: .W64, d: .X16, n, m })
+            if signed {
+                b.code.push(.CmpSigned { sxtw: true, n: .X16, m: .X16 })
+            } else {
+                b.code.push(.ShiftImm { op: .Lsr, w: .W64, d: .X17, n: .X16, k: 32 })
+                b.code.push(.CmpImm { w: .W64, n: .X17, k: 0 })
+            }
+            arm64_extend(mut b, d, .X16, ty)
+        } else {
+            // Read both operands for the high half before d can overwrite one.
+            b.code.push(.Alu { op: if signed { .Smulh } else { .Umulh }, w: .W64, d: .X16, n, m })
+            b.code.push(.Alu { op: .Mul, w: .W64, d, n, m })
+            if signed {
+                b.code.push(.CmpSigned { sxtw: false, n: .X16, m: d })
+            } else { b.code.push(.CmpImm { w: .W64, n: .X16, k: 0 }) }
+        }
+    } else {
+        if chain {
+            let input = arm64_read(mut b, args[2].idx, .X17)
+            if sub { b.code.push(.Cmp { w: .W64, n: .Xzr, m: input }) }
+            else { b.code.push(.CmpImm { w: .W64, n: arm64_not_zero_reg(mut b, input, .X17), k: 1 }) }
+        }
+        let kind: mallow.isa.Arm64Carry = if narrow {
+            if chain { if sub { .Sbcs32 } else { .Adcs32 } } else { if sub { .Subs32 } else { .Adds32 } }
+        } else {
+            if chain { if sub { .Sbcs } else { .Adcs } } else { if sub { .Subs } else { .Adds } }
+        }
+        b.code.push(.Carry { op: kind, d, n, m })
+        if ty is .Prim(.I32) { arm64_extend(mut b, d, d, ty) }
+    }
+    arm64_store_home(mut b, d, h)
+    let f = arm64_target(fh)
+    b.code.push(.Cset { w: .W32, d: f, c })
+    arm64_store_home(mut b, f, fh)
+}
+
 priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
     // A masked literal is already in the register form of all three
     // types. Keep recording the operands until allocation fixes the homes.
@@ -2335,6 +2386,7 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
         if arm64_primary(b, src.idx) is .Reg(r) && arm64_primary(b, dst.idx) == .Reg(r) { return }
     }
     match op {
+        .ArithFlags { dst, flag, op: name, args } => arm64_arith_flags(mut b, dst.idx, flag.idx, name, args)
         .Const { dst, value, float_text, .. } => {
             // A vector declaration starts an uninitialized lease.
             if b.pr.vals[dst.idx.to_u64()].ty is .Prim(.V128) { return }

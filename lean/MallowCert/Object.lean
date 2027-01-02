@@ -32,6 +32,7 @@ private def vr := VecOperand.number
 
 private def cc : Cond → UInt8
   | .ltU => 2 | .geU => 3 | .eq => 4 | .ne => 5 | .leU => 6 | .gtU => 7
+  | .overflow => 0 | .noOverflow => 1
   | .sign => 8 | .notSign => 9 | .ltS => 12 | .geS => 13 | .leS => 14 | .gtS => 15
 
 private def literal (xs : Array UInt8) : Encoding := { bytes := ⟨xs⟩ }
@@ -333,7 +334,7 @@ private def encodable : MachInsn → Bool
   | .cmpImm w _ i => immOK w i
   | .scalarReg op w .. => w.wide || op == .crc32
   | .scalarMem op _ m => m.width.wide || op == .crc32
-  | .bzhi w .. | .bswap w .. | .cqo w | .callerStackLoad w .. | .shrx w .. | .shlx w .. | .sarx w .. => w.wide
+  | .adcReg _ w .. | .bzhi w .. | .bswap w .. | .cqo w | .callerStackLoad w .. | .shrx w .. | .shlx w .. | .sarx w .. => w.wide
   | .stackStore _ d push | .stackLoad _ d push => !push || d == 0
   | .adjRsp i => dispOK i && i != -2147483648
   | .stackZero n => n > 0 && n <= 4096 && n % 8 == 0
@@ -443,6 +444,10 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
   | .shlx w d s c => return bmi w 1 d s c
   | .shrx w d s c => return bmi w 3 d s c
   | .sarx w d s c => return bmi w 2 d s c
+  | .setcc d c =>
+    return { bytes := (rawLegacy .w8 (0x0f90 ||| (cc c).toUInt32) 0 (rm d)).bytes ++
+      (extend false .w32 .w8 d (rm d)).bytes }
+  | .adcReg sub w d s => return pair w (if sub then 0x18 else 0x10) (gpr s) (rm d)
   | .imulReg w d s => return legacy w 0x0faf (gpr d) (rm s)
   | .imulImm w d s n => return imm (legacy w 0x69 (gpr d) (rm s)) w n
   | .cqo w => return { bytes := (rex w 0).push 0x99 }

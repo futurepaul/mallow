@@ -62,13 +62,14 @@ def Arm64Width.bits : Arm64Width → Nat
   | .w32 => 32 | .w64 => 64
 
 inductive Alu where
-  | add | sub | and | orr | eor | mul | umulh | sdiv | udiv | lsl | lsr | asr
+  | add | sub | and | orr | eor | mul | umulh | sdiv | udiv | lsl | lsr | asr | smulh | smull | umull
   deriving DecidableEq, Repr
 
 def Alu.opcode : Alu → UInt32
   | .add => 0x0b000000 | .sub => 0x4b000000
   | .and => 0x0a000000 | .orr => 0x2a000000 | .eor => 0x4a000000
   | .mul => 0x1b007c00 | .umulh => 0x1bc07c00 | .sdiv => 0x1ac00c00 | .udiv => 0x1ac00800
+  | .smulh => 0x1b407c00 | .smull => 0x1b207c00 | .umull => 0x1ba07c00
   | .lsl => 0x1ac02000 | .lsr => 0x1ac02400 | .asr => 0x1ac02800
 
 /-- UBFM and SBFM fields of a shift by a constant below the width. The left
@@ -383,10 +384,11 @@ def vectorForms : List VectorForm :=
      {name := "addv", lanes := ["b","8b"], op := .vec8 .addv}]
 
 inductive Carry where
-  | adds | adcs | subs | sbcs
+  | adds | adcs | subs | sbcs | adds32 | adcs32 | subs32 | sbcs32
   deriving DecidableEq, Repr
 
 def Carry.opcode : Carry → UInt32
+  | .adds32 => 0x2b000000 | .adcs32 => 0x3a000000 | .subs32 => 0x6b000000 | .sbcs32 => 0x7a000000
   | .adds => 0xab000000 | .adcs => 0xba000000 | .subs => 0xeb000000 | .sbcs => 0xfa000000
 
 inductive Arm64Insn where
@@ -439,6 +441,8 @@ inductive Arm64Insn where
   | shiftV (op : VShift) (d n : Arm64VReg) (imm : BitVec 7)
   | bitop (op : BitOp) (w : Arm64Width) (d n : Arm64Reg)
   | vec8 (op : Vec8) (d n : Arm64VReg)
+  /-- Compare against Wm,SXTW or Xm,ASR #63. -/
+  | cmpSigned (sxtw : Bool) (n m : Arm64Reg)
   deriving Repr
 
 /-- BRK immediate that marks a proof obligation. The compiler places it below
@@ -472,6 +476,7 @@ def encodeArm64 : Arm64Insn → UInt32
       (0x11000000 : UInt32) ||| (n.code <<< 5) else (0x2a0003e0 : UInt32) ||| (n.code <<< 16))
   | .movz w d k hw => (0x52800000 : UInt32) ||| wide w d k hw
   | .movk w d k hw => (0x72800000 : UInt32) ||| wide w d k hw
+  | .cmpSigned sxtw n m => (if sxtw then (0xeb20c000 : UInt32) else 0xeb80fc00) ||| r3 .xzr n m
   | .cmp w n m => w.sf ||| (0x6b000000 : UInt32) ||| r3 .xzr n m
   | .cmpImm w n k => w.sf ||| (0x7100001f : UInt32) ||| (n.code <<< 5) ||| (k.toNat.toUInt32 <<< 10)
   | .tst w n m => w.sf ||| (0x6a000000 : UInt32) ||| r3 .xzr n m
@@ -519,7 +524,7 @@ def Offset.valid : Offset → Bool
 /-- Register 31 has a context-dependent meaning. Reject aliases that would
     give the instruction and the encoded word different semantics. -/
 def Arm64Insn.valid : Arm64Insn → Bool
-  | .alu op w d n m => ![d,n,m].contains .sp && (op != .umulh || w == .w64)
+  | .alu op w d n m => ![d,n,m].contains .sp && (![Alu.umulh,.smulh,.smull,.umull].contains op || w == .w64)
   | .shiftImm op w d n k => [Alu.lsl,.lsr,.asr].contains op && d != .sp && n != .sp && k.toNat < w.bits
   | .crypto2 .. | .crypto3 .. => true
   | .tb _ n _ _ => n != .sp
@@ -529,6 +534,7 @@ def Arm64Insn.valid : Arm64Insn → Bool
   | .tbnz63 m _ | .adrp m _ | .adr m _ | .fromF _ m _ | .fcvtz _ _ _ m _
   | .fp _ _ (.bits m) | .fp _ _ (.int _ _ m) => m != .sp
   | .br n => n != .sp && n != .xzr
+  | .cmpSigned sxtw n m => n != .sp && m != .sp && (!sxtw || n != .xzr)
   | .mvn _ d n | .bitOne _ d n | .bitop _ _ d n | .cmp _ d n | .tst _ d n | .extend _ d n
   | .stp d n => d != .sp && n != .sp
   | .ldp a other => a != .sp && other != .sp && a != other
@@ -547,7 +553,7 @@ def Arm64Insn.valid : Arm64Insn → Bool
 /-- FNV-1a of the Blood types, encoder and validity checks derived from the
     definitions above. ExportArm64Blood.lean recomputes it and refuses to
     build when they change without this value. -/
-def arm64SchemaFingerprint : UInt64 := 9009482106737427743
+def arm64SchemaFingerprint : UInt64 := 18255416587769000436
 
 
 def vecRegs : List Arm64VReg :=
@@ -593,7 +599,7 @@ private def extCandidate (w : UInt32) : Option Arm64Insn := do
     return .crypto2 op (vrAt d) (vrAt n)
   if let some op := Crypto3.all.find? (tag ·.opcode == key) then
     return .crypto3 op (vrAt d) (vrAt n) (vrAt m)
-  if let some op := [Carry.adds,.adcs,.subs,.sbcs].find? (tag ·.opcode == key) then
+  if let some op := [Carry.adds,.adcs,.subs,.sbcs,.adds32,.adcs32,.subs32,.sbcs32].find? (tag ·.opcode == key) then
     return .carry op (xrAt d) (xrAt n) (xrAt m)
   match ← videoTag key with
   | .lanes op arr => return .neon op arr (vrAt d) (vrAt n) (vrAt m)
@@ -705,7 +711,7 @@ private def videoFields (x : UInt32) (v : VideoTag) : Prop :=
   x.toNat >>> 24 ≠ 0xd4 ∧ ¬ (x.toNat >>> 24 = 0x3c ∨ x.toNat >>> 24 = 0x3d) ∧ field 0 x = 0 ∧ field 5 x = 0 ∧
   Crypto2.all.find? (tag ·.opcode == tag x) = none ∧
   Crypto3.all.find? (tag ·.opcode == tag x) = none ∧
-  [Carry.adds,.adcs,.subs,.sbcs].find? (tag ·.opcode == tag x) = none ∧
+  [Carry.adds,.adcs,.subs,.sbcs,.adds32,.adcs32,.subs32,.sbcs32].find? (tag ·.opcode == tag x) = none ∧
   videoTag (tag x) = some v
 
 private instance (x v) : Decidable (videoFields x v) := by unfold videoFields; infer_instance

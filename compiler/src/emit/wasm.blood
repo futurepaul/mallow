@@ -1554,8 +1554,125 @@ priv fn wasm_tail_call(mut ctx: WasmProcCtx, table: str, def: str, index: u32, n
     ctx.body.push(0)
 }
 
+priv fn wasm_half(mut ctx: WasmProcCtx, local: u32, high: bool) {
+    wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, local)
+    wasm_word_const(mut ctx, true, if high { 32 } else { 0xffff_ffff })
+    ctx.body.push(if high { mallow.isa.WASM_I64_SHR_U } else { mallow.isa.WASM_I64_AND })
+}
+
+// Schoolbook high word. Keep t in the result local until the last use.
+// No division, data-dependent control flow or extra memory is needed.
+priv fn wasm_product_high(mut ctx: WasmProcCtx, a: u32, b: u32, d: u32, signed: bool) {
+    wasm_half(mut ctx, a, true)
+    wasm_half(mut ctx, b, false)
+    ctx.body.push(mallow.isa.WASM_I64_MUL)
+    wasm_half(mut ctx, a, false)
+    wasm_half(mut ctx, b, false)
+    ctx.body.push(mallow.isa.WASM_I64_MUL)
+    wasm_word_const(mut ctx, true, 32)
+    ctx.body.push(mallow.isa.WASM_I64_SHR_U)
+    ctx.body.push(mallow.isa.WASM_I64_ADD)
+    wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, d)
+    wasm_half(mut ctx, a, true)
+    wasm_half(mut ctx, b, true)
+    ctx.body.push(mallow.isa.WASM_I64_MUL)
+    wasm_half(mut ctx, d, true)
+    ctx.body.push(mallow.isa.WASM_I64_ADD)
+    wasm_half(mut ctx, a, false)
+    wasm_half(mut ctx, b, true)
+    ctx.body.push(mallow.isa.WASM_I64_MUL)
+    wasm_half(mut ctx, d, false)
+    ctx.body.push(mallow.isa.WASM_I64_ADD)
+    wasm_word_const(mut ctx, true, 32)
+    ctx.body.push(mallow.isa.WASM_I64_SHR_U)
+    ctx.body.push(mallow.isa.WASM_I64_ADD)
+    if signed {
+        for (x, y) in [(a, b), (b, a)] {
+            wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, x)
+            wasm_word_const(mut ctx, true, 63)
+            ctx.body.push(mallow.isa.WASM_I64_SHR_S)
+            wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, y)
+            ctx.body.push(mallow.isa.WASM_I64_AND)
+            ctx.body.push(mallow.isa.WASM_I64_SUB)
+        }
+    }
+}
+
+priv fn wasm_arith_flags(mut ctx: WasmProcCtx, dst: u32, flag: u32, name: str, args: Vec<mallow.ir.ValId>) {
+    let wide = ctx.locals[dst.to_u64()].ty is .I64
+    let signed = wasm_is_signed(ctx.pr, dst)
+    let a = ctx.locals[args[0].idx.to_u64()].idx
+    let b = ctx.locals[args[1].idx.to_u64()].idx
+    let d = ctx.locals[dst.to_u64()].idx
+    let f = ctx.locals[flag.to_u64()].idx
+    let get = mallow.isa.WASM_LOCAL_GET
+    let set = mallow.isa.WASM_LOCAL_SET
+    let sub = name == "sub_ovf" || name == "sub_borrow"
+    let mul = name == "mul_ovf"
+    let alu = if mul { if wide { mallow.isa.WASM_I64_MUL } else { mallow.isa.WASM_I32_MUL } }
+        else if sub { if wide { mallow.isa.WASM_I64_SUB } else { mallow.isa.WASM_I32_SUB } }
+        else { if wide { mallow.isa.WASM_I64_ADD } else { mallow.isa.WASM_I32_ADD } }
+    if mul && wide { wasm_product_high(mut ctx, a, b, d, signed) }
+    wasm_local(mut ctx, get, a)
+    wasm_local(mut ctx, get, b)
+    ctx.body.push(alu)
+    wasm_local(mut ctx, set, d)
+    if mul {
+        if !wide {
+            emit_wasm_get_as(mut ctx, args[0].idx, .I64, signed)
+            emit_wasm_get_as(mut ctx, args[1].idx, .I64, signed)
+            ctx.body.push(mallow.isa.WASM_I64_MUL)
+            emit_wasm_get_as(mut ctx, dst, .I64, signed)
+        } else if signed {
+            wasm_local(mut ctx, get, d)
+            wasm_word_const(mut ctx, true, 63)
+            ctx.body.push(mallow.isa.WASM_I64_SHR_S)
+        } else { wasm_word_const(mut ctx, true, 0) }
+        ctx.body.push(mallow.isa.WASM_I64_NE)
+    } else if signed {
+        let xor_op = if wide { mallow.isa.WASM_I64_XOR } else { mallow.isa.WASM_I32_XOR }
+        wasm_local(mut ctx, get, a)
+        wasm_local(mut ctx, get, d)
+        ctx.body.push(xor_op)
+        wasm_local(mut ctx, get, if sub { a } else { b })
+        wasm_local(mut ctx, get, if sub { b } else { d })
+        ctx.body.push(xor_op)
+        ctx.body.push(if wide { mallow.isa.WASM_I64_AND } else { mallow.isa.WASM_I32_AND })
+        wasm_word_const(mut ctx, wide, 0)
+        ctx.body.push(if wide { mallow.isa.WASM_I64_LT_S } else { mallow.isa.WASM_I32_LT_S })
+    } else {
+        let lt = if wide { mallow.isa.WASM_I64_LT_U } else { mallow.isa.WASM_I32_LT_U }
+        wasm_local(mut ctx, get, if sub { a } else { d })
+        wasm_local(mut ctx, get, if sub { b } else { a })
+        ctx.body.push(lt)
+        if args.len() == 3 {
+            wasm_local(mut ctx, get, ctx.locals[args[2].idx.to_u64()].idx)
+            write_i32_const(mut ctx.body, 0)
+            ctx.body.push(mallow.isa.WASM_I32_NE)
+            wasm_local(mut ctx, set, f)
+            // Leave the first flag on the stack while calculating the second.
+            wasm_local(mut ctx, get, d)
+            wasm_local(mut ctx, get, f)
+            if wide { ctx.body.push(mallow.isa.WASM_I64_EXTEND_I32_U) }
+            if !sub {
+                ctx.body.push(alu)
+                wasm_local(mut ctx, get, d)
+            }
+            ctx.body.push(lt)
+            ctx.body.push(mallow.isa.WASM_I32_OR)
+            wasm_local(mut ctx, get, d)
+            wasm_local(mut ctx, get, f)
+            if wide { ctx.body.push(mallow.isa.WASM_I64_EXTEND_I32_U) }
+            ctx.body.push(alu)
+            wasm_local(mut ctx, set, d)
+        }
+    }
+    wasm_local(mut ctx, set, f)
+}
+
 priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
     match op {
+        .ArithFlags { dst, flag, op: name, args } => wasm_arith_flags(mut ctx, dst.idx, flag.idx, name, args)
         .Const { dst, value, float_text, .. } => {
             let dslot = ctx.locals[dst.idx.to_u64()]
             match dslot.ty {

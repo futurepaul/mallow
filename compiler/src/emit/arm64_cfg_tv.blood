@@ -147,7 +147,7 @@ priv fn cfg_reason(pr: mallow.ir.IrProc) -> (u8, str) {
                     return (CFG_TV_SKIP_TYPE, "FP or SIMD table tailcall arguments")
                 }
             }
-            .Call { .. } | .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .PoolTagCast { .. }
+            .Call { .. } | .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .ArithFlags { .. } | .PoolTagCast { .. }
             | .Cast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. } | .Return { .. } => {}
             .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
             | .LoadPoolField { .. } | .StorePoolField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
@@ -191,6 +191,19 @@ priv fn cfg_global(mut out: Vec<u8>, store: bool, d: u32, name: str, signed: boo
 priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp,
     scope: Option<ArmScope>, mi: u64) fails { ElfEmitError } {
     match op {
+        .ArithFlags { dst, flag, op: name, args } => {
+            out.push(match name {
+                "add_ovf" => CFG_TV_OP_ADD_OVF
+                "sub_ovf" => CFG_TV_OP_SUB_OVF
+                "mul_ovf" => CFG_TV_OP_MUL_OVF
+                "add_carry" => CFG_TV_OP_ADD_CARRY
+                "sub_borrow" => CFG_TV_OP_SUB_BORROW
+                _ => fail ElfEmitError { message: "unknown arithmetic operation '$name'" }
+            })
+            out.push_u32_le(dst.idx * 2)
+            out.push_u32_le(flag.idx * 2)
+            for a in args { out.push_u32_le(a.idx * 2) }
+        }
         .Return { .. } | .TailCallTable { .. } | .CheckAssert { is_static: true, .. } | .SimdPure { .. }
         | .MaskAlu { .. } | .SimdMaskOp { .. } => out.push(CFG_TV_OP_NOP)
         .SimdLoad { base, index, scale, disp, bytes, mask, mnemonic, .. }

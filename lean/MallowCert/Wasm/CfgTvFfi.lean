@@ -284,6 +284,58 @@ private def readOp (ts : Array UInt8) (statics : Statics) : WireDecode (List U) 
   | opUnop =>
     let some ops := unaryOps ts (← WireReader.byte) (← val) (← val) | failure
     return ops
+  | opAddOvf | opSubOvf | opMulOvf | opAddCarry | opSubBorrow =>
+    let d ← val
+    let f ← val
+    let a ← val
+    let b ← val
+    let t := ts[d]!
+    guard ([tyU32,tyU64,tyI32,tyI64].contains t && ts[a]! == t && ts[b]! == t && ts[f]! == tyBool)
+    let w := width t
+    let sub := tag == opSubOvf || tag == opSubBorrow
+    let chain := tag == opAddCarry || tag == opSubBorrow
+    let sx := sign t
+    let x := n+1
+    let y := n+2
+    let k := n+3
+    let l := n+4
+    if tag == opMulOvf then
+      let mul : U := .binop d (.bin w .mul) a b
+      if w == .w32 then
+        return [mul,.cast x (.un (.extend sx)) a,.cast y (.un (.extend sx)) b,
+          .binop x (.bin .w64 .mul) x y,.cast y (.un (.extend sx)) d,.binop f (.cmp .w64 .ne) x y]
+      -- t = ah*bl + high32(al*bl). Neither mixed product plus its incoming
+      -- half word can overflow. Correct the high word for signed operands.
+      let al := n+5
+      let bl := n+6
+      let ah := n+7
+      let bh := n+8
+      let hi : List U := [.const k 32,.const l 0xffffffff,
+        .binop al (.bin w .and) a l,.binop bl (.bin w .and) b l,
+        .binop ah (.bin w .shrU) a k,.binop bh (.bin w .shrU) b k,
+        .binop x (.bin w .mul) ah bl,.binop y (.bin w .mul) al bl,
+        .binop y (.bin w .shrU) y k,.binop x (.bin w .add) x y,
+        .binop y (.bin w .mul) ah bh,.binop d (.bin w .shrU) x k,
+        .binop y (.bin w .add) y d,.binop d (.bin w .mul) al bh,
+        .binop x (.bin w .and) x l,.binop d (.bin w .add) d x,
+        .binop d (.bin w .shrU) d k,.binop y (.bin w .add) y d]
+      if !sx then return hi ++ [mul,.const x 0,.binop f (.cmp w .ne) y x]
+      return hi ++ [.const k 63,.binop x (.bin w .shrS) a k,.binop x (.bin w .and) x b,
+        .binop y (.bin w .sub) y x,.binop x (.bin w .shrS) b k,.binop x (.bin w .and) x a,
+        .binop y (.bin w .sub) y x,mul,.binop x (.bin w .shrS) d k,.binop f (.cmp w .ne) y x]
+    let op := Op.bin w (if sub then .sub else .add)
+    let first : U := .binop d op a b
+    if sx then
+      guard (!chain)
+      return [first,.binop x (.bin w .xor) a d,.binop y (.bin w .xor) (if sub then a else b) (if sub then b else d),
+        .binop x (.bin w .and) x y,.const k 0,.binop f (.cmp w .ltS) x k]
+    let cf : U := if sub then .binop f (.cmp w .ltU) a b else .binop f (.cmp w .ltU) d a
+    if !chain then return [first,cf]
+    let i ← val
+    guard (ts[i]! == tyBool)
+    return [first,cf,.const k 0,.binop x (.cmp .w32 .ne) i k] ++ coerce .w32 w false x x ++
+      [.binop y op d x,if sub then .binop k (.cmp w .ltU) d x else .binop k (.cmp w .ltU) y d,
+       .binop f (.bin .w32 .or) f k,.copy d y]
   | opBinop =>
     let some ops := binary ts (← WireReader.byte) (← val) (← val) (← val) | failure
     return ops

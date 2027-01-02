@@ -282,6 +282,7 @@ theorem writeFresh_sound {maxRid globals s abs env dst newVal iv tn cap keepFlag
         exact hs.saved r hr }
 
 def Cond.neg : Cond → Cond
+  | .overflow => .noOverflow | .noOverflow => .overflow
   | .sign => .notSign | .notSign => .sign
   | .eq  => .ne  | .ne  => .eq
   | .ltU => .geU | .geU => .ltU

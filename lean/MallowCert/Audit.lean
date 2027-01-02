@@ -1,6 +1,7 @@
 /- Fail the build for any unchecked dependency of a project theorem, including
    private declarations and generated helper theorems. -/
 import Lean
+import MallowCert.ArithFlagsBridge
 import MallowCert.Module
 import MallowCert.Spatial
 import MallowCert.Policy
@@ -248,6 +249,14 @@ run_cmd do
   let x9 : Mach.VecOperand := ⟨.v9, .w128⟩
   let x10 : Mach.VecOperand := ⟨.v10, .w128⟩
   let golden : List (MachInsn × Array UInt8) := [
+    (.setcc .rax .overflow, #[0x0f,0x90,0xc0,0x0f,0xb6,0xc0]),
+    (.setcc .r9 .ltU, #[0x41,0x0f,0x92,0xc1,0x45,0x0f,0xb6,0xc9]),
+    (.setcc .rsi .noOverflow, #[0x40,0x0f,0x91,0xc6,0x40,0x0f,0xb6,0xf6]),
+    (.setcc .rbx .geU, #[0x0f,0x93,0xc3,0x0f,0xb6,0xdb]),
+    (.adcReg false .w32 .rdi .rsi, #[0x11,0xf7]),
+    (.adcReg false .w64 .r8 .r10, #[0x4d,0x11,0xd0]),
+    (.adcReg true .w32 .r8 .r10, #[0x45,0x19,0xd0]),
+    (.adcReg true .w64 .rdi .rsi, #[0x48,0x19,0xf7]),
     (.vecPure (.rrr .vaesenc x9 x10 x11), #[0xc4, 0x42, 0x29, 0xdc, 0xcb]),
     (.vecPure (.rrr .vaesenclast x1 x10 x11), #[0xc4, 0xc2, 0x29, 0xdd, 0xcb]),
     (.vecPure (.rri .vaeskeygenassist x9 x11 0x36), #[0xc4, 0x43, 0x79, 0xdf, 0xcb, 0x36]),

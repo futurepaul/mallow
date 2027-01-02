@@ -6,6 +6,7 @@
 -/
 
 import MallowCert.Core.Ieee754
+import MallowCert.Core.ArithFlags
 
 namespace MallowCert
 
@@ -141,18 +142,31 @@ def evalAlu (op : AluOp) (w : Width) (oldDst rhs : BitVec 64) : BitVec 64 :=
         | .w64 => a.sshiftRight sh
   writeBits w oldDst res
 
+/-- Hardware flags at the operand width, before architectural zero extension. -/
+def arithResult (sub : Bool) (w : Width) (lhs rhs : BitVec 64) (cin : Bool) : BitVec 64 × Flags :=
+  let a := lhs.truncate w.bits
+  let b := (readBits w rhs).truncate w.bits
+  let (r,cf) := if sub then Core.ArithFlags.subBorrowU a b cin else Core.ArithFlags.addCarryU a b cin
+  let ov := (a.msb == (b.msb ^^ sub)) && (r.msb != a.msb)
+  (r.zeroExtend 64, {zf := r == 0, sf := r.msb, cf, of := ov})
+
+def productFlags (signed : Bool) (w : Width) (lhs rhs : BitVec 64) : Flags :=
+  let a := lhs.truncate w.bits
+  let b := (readBits w rhs).truncate w.bits
+  let ov := if signed then (Core.ArithFlags.mulOvfS a b).2 else (Core.ArithFlags.mulOvfU a b).2
+  {cf := ov, of := ov}
+
 /-- The four modeled flags. For shifts, retain the old flags on a
     masked count of zero. OF is architecturally defined only for count one. -/
 def aluFlags (op : AluOp) (w : Width) (lhs rhs : BitVec 64) (old : Flags) : Flags :=
   let a := readBits w lhs
-  let b := readBits w rhs
   let res := readBits w (evalAlu op w lhs rhs)
   let f := testFlags w res res
   let sign := fun (x : BitVec 64) => x.getLsbD (w.bits - 1)
   let n := rhs.toNat % (if w == .w64 then 64 else 32)
   match op with
-  | .add => { f with cf := res < a, of := sign a == sign b && sign a != sign res }
-  | .sub => cmpFlags w a b
+  | .add => (arithResult false w lhs rhs false).2
+  | .sub => (arithResult true w lhs rhs false).2
   | .and | .or | .xor => f
   | .shl | .shr | .sar =>
     if n == 0 then old else
@@ -162,11 +176,12 @@ def aluFlags (op : AluOp) (w : Width) (lhs rhs : BitVec 64) (old : Flags) : Flag
 
 /-- Branch condition codes. -/
 inductive Cond where
-  | sign | notSign | eq | ne | ltU | geU | gtU | leU | ltS | geS | gtS | leS
+  | sign | notSign | eq | ne | ltU | geU | gtU | leU | ltS | geS | gtS | leS | overflow | noOverflow
   deriving DecidableEq, Repr, BEq
 
 def evalCond (c : Cond) (f : Flags) : Bool :=
   match c with
+  | .overflow => f.of | .noOverflow => !f.of
   | .sign => f.sf | .notSign => !f.sf
   | .eq  => f.zf
   | .ne  => !f.zf
@@ -504,6 +519,8 @@ inductive Insn where
   | neg (w : Width) (dst : Reg)
   | incDec    (isInc : Bool) (w : Width) (dst : Reg)
   | cmpMem (lhs : Reg) (mem : MemOp) (reverse : Bool)
+  | adcReg (sub : Bool) (w : Width) (dst src : Reg)
+  /-- SETcc followed by MOVZX of the same byte, one framed instruction. -/
   | setcc (dst : Reg) (cond : Cond)
   | unary64 (dst : Reg) (rotate : Option Nat)
   | rotateCL (right : Bool) (w : Width) (dst : Reg)
@@ -562,7 +579,7 @@ def Insn.stackSafe : Insn → Bool
   | .arrStore m src _ => src != some .rsp && m.index != some .rsp
   | .lea _ _ m => m.base != some .rsp && m.index != some .rsp
   | .movReg _ _ r | .movzxReg _ _ _ r | .movsxReg _ _ _ r | .cmovReg _ _ _ r
-  | .storeReg _ _ r | .aluReg _ _ _ r | .imulReg _ _ r | .imulImm _ _ r _
+  | .adcReg _ _ _ r | .storeReg _ _ r | .aluReg _ _ _ r | .imulReg _ _ r | .imulImm _ _ r _
   | .mul _ r | .divU _ r | .divS _ r | .stackStore r _ _ | .gprToVec r | .cmpImm _ r _ | .cmpMem r _ _
   | .count _ _ (.reg _ r) | .crc32 _ (.reg _ r) => r != .rsp
   | .kmovFromGpr _ _ r => r != .rsp
@@ -922,24 +939,29 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
             let v' := evalAlu op w (s.regs.get dst) (BitVec.ofInt 64 imm)
             let f := aluFlags op w (s.regs.get dst) (BitVec.ofInt 64 imm) s.flags
             .next { s with pc := s.pc + 1, regs := s.regs.set dst v', flags := f }
+      | .adcReg sub w dst src =>
+          if dst == .rsp then .fault else
+          let z := arithResult sub w (s.regs.get dst) (s.regs.get src) s.flags.cf
+          .next { s with pc := s.pc + 1, regs := s.regs.set dst z.1, flags := z.2 }
       | .imulReg w dst src =>
           if dst == .rsp then .fault
           else
             let prod := readBits w (s.regs.get dst) * readBits w (s.regs.get src)
-            .next { s with pc := s.pc + 1, regs := s.regs.write dst w prod, flags := {} }
+            .next { s with pc := s.pc + 1, regs := s.regs.write dst w prod,
+                           flags := productFlags true w (s.regs.get dst) (s.regs.get src) }
       | .imulImm w dst src imm =>
           if dst == .rsp then .fault
           else
             let prod := readBits w (s.regs.get src) * readBits w (BitVec.ofInt 64 imm)
-            .next { s with pc := s.pc + 1, regs := s.regs.write dst w prod, flags := {} }
+            .next { s with pc := s.pc + 1, regs := s.regs.write dst w prod,
+                           flags := productFlags true w (s.regs.get src) (BitVec.ofInt 64 imm) }
       | .mul w src =>
           let prod := (readBits w (s.regs.get .rax)).toNat * (readBits w (s.regs.get src)).toNat
           let hi := BitVec.ofNat 64 (prod >>> w.bits)
           let lo := BitVec.ofNat 64 prod
-          let carry := hi != 0
           let regs := if w == .w8 then s.regs.write .rax .w16 lo else
             (s.regs.write .rax w lo).write .rdx w hi
-          .next { s with pc := s.pc + 1, regs, flags := { cf := carry, of := carry } }
+          .next { s with pc := s.pc + 1, regs, flags := productFlags false w (s.regs.get .rax) (s.regs.get src) }
       | .xchg w l r =>
           let regs := (s.regs.write l w (s.regs.get r)).write r w (s.regs.get l)
           .next { s with pc := s.pc + 1, regs }
@@ -966,7 +988,7 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
             .next { s with pc := s.pc + 1, flags }
       | .setcc dst cond =>
           if dst == .rsp then .fault else
-          let result := writeBits .w8 (s.regs.get dst) (if evalCond cond s.flags then 1#64 else 0#64)
+          let result := if evalCond cond s.flags then 1#64 else 0#64
           .next { s with pc := s.pc + 1, regs := s.regs.set dst result }
       | .rotateCL right w dst =>
           if dst == .rsp then .fault else

@@ -752,11 +752,60 @@ priv fn leave_scope(mut lo: ProcLowerer, scope: u64) {
     }
 }
 
+// The parser pairs two ordinary leases to preserve inline hygiene. Evaluate
+// every operand before either binding enters scope, including shadowed names.
+priv fn lower_arith_pair(mut lo: ProcLowerer, first: mallow.syntax.StmtId, second: mallow.syntax.StmtId) -> bool {
+    let .Lease { name: left, init: .Some(e), .. } = lo.module.stmts[first.idx.to_u64()].kind else { return false }
+    let .Call { callee, args } = lo.module.exprs[e.idx.to_u64()].kind else { return false }
+    let op = match callee {
+        ".arith.add_ovf" => "add_ovf"
+        ".arith.sub_ovf" => "sub_ovf"
+        ".arith.mul_ovf" => "mul_ovf"
+        ".arith.add_carry" => "add_carry"
+        ".arith.sub_borrow" => "sub_borrow"
+        _ => return false
+    }
+    let .Lease { name: right, init: .Some(f), .. } = lo.module.stmts[second.idx.to_u64()].kind else { return false }
+    if !(lo.module.exprs[f.idx.to_u64()].kind is .Call { callee: ".arith_flag", .. }) { return false }
+    let sp = lo.module.stmts[first.idx.to_u64()].span
+    let values: Vec<ValId> = []
+    for arg in args {
+        check_distinct("", expr_tag(lo, arg), sp, mut lo.diags)
+        values.push(lower_expr(mut lo, arg))
+    }
+    let ty = val_type(lo, values[0])
+    let other = val_type(lo, values[1])
+    if ty != other {
+        if fits_context(lo, args[1], ty) { values[1] = convert(mut lo, values[1], ty) }
+        else if fits_context(lo, args[0], other) { values[0] = convert(mut lo, values[0], other); ty = other }
+    }
+    if !(lo.target is .X86_64 | .Arm64 | .Wasm32) || lo.proc_kind is .Gpu {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$op requires x86_64, arm64 or wasm32"))
+    }
+    if !(ty is .Prim(.U32 | .I32 | .U64 | .I64)) || ty != val_type(lo, values[1])
+        || values.len() == 3 && (!(ty is .Prim(.U32 | .U64)) || !(val_type(lo, values[2]) is .Prim(.Bool))) {
+        let expected = if args.len() == 3 { "matching u32 or u64 operands and a bool input" }
+            else { "matching i32, i64, u32 or u64 operands" }
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$op expects $expected"))
+        return true
+    }
+    lo.cur_span = sp
+    let dst = alloc_val(mut lo, left, ty, false, false, !left.starts_with("__inl_"), .Some(sp))
+    let flag = alloc_val(mut lo, right, .Prim(.Bool), false, false, !right.starts_with("__inl_"), .Some(sp))
+    emit_op(mut lo, .ArithFlags { dst, flag, op, args: values })
+    declare_binding(mut lo, left)
+    lo.locals.insert(left.clone(), dst)
+    declare_binding(mut lo, right)
+    lo.locals.insert(right.clone(), flag)
+    true
+}
+
 priv fn lower_stmts(mut lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>) {
     let scope = lo.shadows.len()
     let i: u64 = 0
     while i < stmts.len() && !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
-        if i + 1 < stmts.len() && (lower_guard_call(mut lo, stmts[i], stmts[i + 1]) || lower_tail_call(mut lo, stmts[i], stmts[i + 1])) {
+        if i + 1 < stmts.len() && (lower_arith_pair(mut lo, stmts[i], stmts[i + 1])
+            || lower_guard_call(mut lo, stmts[i], stmts[i + 1]) || lower_tail_call(mut lo, stmts[i], stmts[i + 1])) {
             i += 2
             continue
         }

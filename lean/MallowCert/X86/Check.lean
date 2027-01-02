@@ -133,7 +133,11 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
         | .cmpMem _ memOp _ =>
             if !checkMemAccess cert.maxRid cert.globals abs memOp false then false
             else checkNext (pc + 1) { abs with flags := .none } fallRen
-        | .setcc .. => false
+        | .setcc d _ =>
+            d != .rsp && checkNext (pc+1) (abs.writeFresh d (.range 0 1) .unknown .scalar true) fallRen
+        | .adcReg _ _ d r =>
+            d != .rsp && checkNext (pc+1) (abs.writeFresh d .full .unknown
+              ((abs.regCaps d).derived (abs.regCaps r)) false) fallRen
         | .rotateCL _ w dst =>
             if dst == .rsp then false
             else checkNext (pc+1) (abs.writeFresh dst (aluRegIv w)
@@ -507,7 +511,9 @@ private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) 
   | .ioReclaim r => do
       let rid ← owned r
       keep { abs with liveRegs := rid :: abs.liveRegs, pending := abs.pending.filter (· != rid) }
-  | .setcc .. | .jmp _ | .jmpTable .. | .tailCallTable .. | .trap | .ret | .unsafeOp => none
+  | .setcc d _ => write d (abs.writeFresh d (.range 0 1) .unknown .scalar true)
+  | .adcReg _ _ d r => write d (abs.writeFresh d .full .unknown ((abs.regCaps d).derived (abs.regCaps r)) false)
+  | .jmp _ | .jmpTable .. | .tailCallTable .. | .trap | .ret | .unsafeOp => none
 
 /-- Advance one instruction while retaining the register cache. -/
 def Expanded.fallStep (prev : Expanded) (globals : List GlobalSpec) (ins : Insn) : Option Expanded :=
@@ -576,7 +582,7 @@ def Insn.stepFamily : Insn → StepFamily
   | .storeReg .. | .storeImm .. | .lea .. | .stackStore .. | .stackLoad ..
   | .callerStackLoad .. | .arrLoad .. | .arrStore .. | .stackZero .. | .adjRsp .. => .data
   | .aluReg .. | .aluImm .. | .imulReg .. | .imulImm .. | .incDec ..
-  | .cmpMem .. | .setcc .. | .rotateCL .. | .mul .. | .xchg ..
+  | .cmpMem .. | .adcReg .. | .setcc .. | .rotateCL .. | .mul .. | .xchg ..
   | .neg .. | .unary64 .. | .cmpReg .. | .cmpImm .. | .testReg ..
   | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc .. | .jmpTable ..
   | .bswap .. | .count .. | .crc32 .. | .aluMem .. | .shrx ..
@@ -626,7 +632,7 @@ def fuelRegular : Insn → Bool
   | .imulImm _ d _ _ | .neg _ d | .incDec _ _ d | .unary64 d _ | .rotateCL _ _ d
   | .stackLoad d .. | .callerStackLoad _ d _ | .arrLoad _ d _ | .bswap _ d
   | .count _ d _ | .crc32 d _ | .aluMem _ d _ | .vecToGpr d _ _ | .kmovToGpr _ d _
-  | .bzhi _ d .. | .shrx _ d .. | .shlx _ d .. | .sarx _ d .. => decide (.rbp ≠ d)
+  | .adcReg _ _ d _ | .setcc d _ | .bzhi _ d .. | .shrx _ d .. | .shlx _ d .. | .sarx _ d .. => decide (.rbp ≠ d)
   | .xchg _ l r => decide (.rbp ≠ l ∧ .rbp ≠ r)
   | .jmpTable _ scratch base _ _ => decide (.rbp ≠ scratch ∧ .rbp ≠ base)
   | .nop | .storeReg .. | .storeImm .. | .mul .. | .cmpMem .. | .cmpReg .. | .cmpImm ..
@@ -634,7 +640,7 @@ def fuelRegular : Insn → Bool
   | .arrStore .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest ..
   | .gprToVec .. | .kmovFromGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .adjRsp .. | .ret => true
   | .callSafe .. | .tailCallTable .. | .trap | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .assertFact ..
-  | .stackZero .. | .setcc .. => false
+  | .stackZero .. => false
 
 def fuelSucc (pc : Nat) : Insn → List Nat
   | .jmp t => [t]

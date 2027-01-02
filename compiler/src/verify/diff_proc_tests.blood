@@ -1,0 +1,145 @@
+namespace mallow
+
+// Run in a fresh working directory to test automatic discovery and make
+// accidental corpus writes visible.
+priv fn native_diff(dir: str, fast: str, slow: str, extra: Vec<str>, expected: u8) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("$dir/mallow")
+    cmd.cwd = dir.clone()
+    cmd.args = ["diff", "procs.mlw", "--proc", fast.clone(), "--ref", slow.clone(), "--trials", "8"]
+    for a in extra { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => output
+        e => fail e
+    }
+    if out.status != (.Code { code: expected }) {
+        std.sys.Stdio.eprintln("diff $fast $slow $extra: ${out.status}\n${out.stdout}\n${out.stderr}")
+        assert false
+    }
+    out
+}
+
+@timeout(ms: 600000)
+test "CLI native diff compares deep copies and shrinks, saves and replays a missing guard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_diff_cases_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/procs.mlw", """
+            target x86_64;
+            proc slow(dst:mut slice<u64>, x:u64)->u64 requires dst.len > 0 {
+                if x < 17 { dst[0] = dst[0] + x; }
+                return 1;
+            }
+            proc good(buf:mut slice<u64>, n:u64)->u64 requires buf.len > 0 {
+                if n <= 16 { buf[0] = n + buf[0]; }
+                return 1;
+            }
+            proc buggy(buf:mut slice<u64>, n:u64)->u64 requires buf.len > 0 {
+                buf[0] = n + buf[0];
+                return 1;
+            }
+            proc read(src:slice<u64>, n:u64)->u64 { return n; }
+            """)?
+        assert native_diff(dir, "good", "slow", [], 0)?.stdout.contains("8 of 8 agree")
+        assert native_diff(dir, "good", "read", [], 1)?.stderr.contains("ABI mismatch")
+        let bug = native_diff(dir, "buggy", "slow", ["--seed", "42"], 1)?
+        assert bug.stdout.contains("shrunk counterexample") && bug.stdout.contains("buf = #[0] (1 element)\n  n = 17")
+        assert bug.stdout.contains("hint: re-run with --save-cases [dir]") && !std.sys.Fs.exists("$dir/cases")?
+        for _ in 0..2 {
+            let saved = native_diff(dir, "buggy", "slow", ["--save-cases", "saved"], 1)?
+            assert saved.stdout.contains("saved: saved/") && !saved.stdout.contains("hint:")
+        }
+        let files = std.sys.Fs.list("$dir/saved")?
+        assert files.len() == 1 && files[0].name.len() == 21 && files[0].name.ends_with(".case")
+        let body = std.sys.Fs.read_text("$dir/saved/${files[0].name}")?
+        assert body == "# proc=buggy ref=slow\n0000000000000000\n1100000000000000\n"
+        let replay = native_diff(dir, "buggy", "slow", ["--cases", "saved", "--trials", "0"], 1)?
+        assert replay.stdout.contains("saved/${files[0].name}") && replay.stdout.contains("n = 17")
+        let auto = native_diff(dir, "buggy", "slow", ["--save-cases"], 1)?
+        assert auto.stdout.contains("cases/buggy/")
+        assert native_diff(dir, "buggy", "slow", [], 1)?.stdout.contains("shrunk counterexample (cases/buggy/")
+        std.sys.write_text("$dir/saved/a.case", "-\n0000000000000000\n")?
+        let traps = native_diff(dir, "buggy", "slow", ["--cases", "saved"], 1)?
+        assert traps.stdout.contains("both procedures trapped") && traps.stdout.contains("n = 17")
+        std.sys.write_text("$dir/saved/a.case", "-\nff\n")?
+        assert native_diff(dir, "buggy", "slow", ["--cases", "saved"], 1)?.stderr.contains("invalid hex or size")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI native diff checks on_bail purity, both paths, overrides and non-bail errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_diff_bail_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/procs.mlw", """
+            target x86_64;
+            proc slow(dst:mut slice<u64>, x:u64)->u64 requires dst.len > 0 {
+                if x < 17 { dst[0] = dst[0] + x; }
+                return 1;
+            }
+            proc attempt(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
+                if n >= 17 { return 0; }
+                buf[0] = n + buf[0];
+                return 1;
+            }
+            proc missed(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
+                if n == 0 { return 0; }
+                buf[0] = n + buf[0];
+                return 1;
+            }
+            proc dead(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged { return 0; }
+            proc never(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
+                if n < 17 { buf[0] = n + buf[0]; }
+                return 1;
+            }
+            """)?
+        let ok = native_diff(dir, "attempt", "slow", [], 0)?
+        assert ok.stdout.contains("8 of 8 agree") && ok.stdout.contains("bails=") && ok.stdout.contains("fast_hits=")
+        let dead = native_diff(dir, "dead", "slow", [], 1)?
+        assert dead.stderr.contains("fast path (ret != 0) was never exercised — dead fast path") && dead.stderr.contains("fast_hits=0")
+        let never = native_diff(dir, "never", "slow", [], 1)?
+        assert never.stderr.contains("bail path (ret == 0) was never exercised") && never.stderr.contains("bails=0")
+        let hit = native_diff(dir, "missed", "slow", [], 1)?
+        assert hit.stdout.contains("n = 17") && hit.stdout.contains("mismatch: buf byte 0")
+        for name in ["attempt", "slow"] {
+            let dirty = native_diff(dir, name, "slow", ["--on-bail", "1"], 1)?
+            assert dirty.stdout.contains("mutated on bail:") && dirty.stdout.contains(" = 1\n")
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI native diff isolates same-named cross-file exports and compares all mutable storage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_diff_abi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        let src = """
+            target x86_64;
+            enum Kind : u8 { A = 3, B = 7 }
+            layout P { kind: Kind, x: u64 }
+            proc change(p:mut ptr<P>, rows:mut pool<P>, k:Kind) requires rows.len > 0 {
+                p.kind = k;
+                rows[0].x = p.x + 1;
+            }
+            proc echo(x:u64)->u64 { return x; }
+            proc zero(x:u64)->u64 { return 0; }
+            """
+        std.sys.write_text("$dir/procs.mlw", src)?
+        let args: Vec<str> = ["--ref-file", "other.mlw"]
+        std.sys.write_text("$dir/other.mlw", src.replace("p.x + 1", "1 + p.x"))?
+        assert native_diff(dir, "change", "change", args, 0)?.stdout.contains("8 of 8 agree")
+        std.sys.write_text("$dir/other.mlw", src.replace("p.x + 1", "p.x"))?
+        let bug = native_diff(dir, "change", "change", args, 1)?
+        assert bug.stdout.contains("rows byte 8") && bug.stdout.contains("kind := 3")
+        std.sys.write_text("$dir/other.mlw", src.replace("kind: Kind, x: u64", "x: u64, kind: Kind"))?
+        assert native_diff(dir, "change", "change", args, 1)?.stderr.contains("ABI mismatch")
+        assert native_diff(dir, "echo", "zero", [], 1)?.stdout.contains("return mismatch: fast=1 ref=0")
+    }
+}

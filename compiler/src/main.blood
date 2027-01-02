@@ -101,6 +101,8 @@ priv fn usage_text() -> str {
           mallow verify [--hermetic] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--assumptions] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
           mallow export-lean [--target x86_64|arm64|wasm32|ptx] [--emit elf|macho|wasm|ptx] <file.mlw> [--only <name>] -o <Impl.lean>
           mallow import-wasm <file.wasm> [--export <name>...] [-m <ModuleName>] -o <RefWasm.lean>
+          mallow diff <file.mlw> --proc <fast> --ref <slow> [--ref-file <other.mlw>] [--on-bail <val>]
+                      [--trials N] [--seed S] [--cases <dir>] [--save-cases [<dir>]]
           mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def> [--lean-file <Spec.lean>] [--lean-dir <dir>] [--import <Module>] [--trials N] [--seed S] [--emit-types <Types.lean>]
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
           mallow probe-mach
@@ -164,6 +166,11 @@ priv fn usage_text() -> str {
         is untrusted: the policy still comes from the source, and Lean checks both files. This
         proves the object, not the source's own laws and range checks; run check for those.
 
+        diff compares two certified x86_64 procedures on Linux, including every byte of mut
+        arguments. on_bail(w) unchanged or --on-bail w checks that a bail preserves inputs.
+        Both paths must run. Replay .case files from --cases (default cases/<fast>) before
+        generated inputs. Use --trials 0 for replay only. Only --save-cases saves failures.
+
         diff-lean runs a procedure and a Lean definition on the same inputs, and shrinks the first
         input on which they differ. It takes any safe x86_64 procedure that a Lean type can call:
         loops, slices, SIMD, calls and structs. Agreement is evidence from samples, not a proof.
@@ -212,7 +219,7 @@ priv fn usage_text() -> str {
         It repeats verification and the Lean calls to measure them, and leaves that out of the total.
 
         check evaluates law declarations at compile time. False or nonconstant laws fail with E0205.
-        Use trusted sources for diff-check and diff-lean. Differential tests run compiled code.
+        Use trusted sources for diff, diff-check and diff-lean. Differential tests run compiled code.
 
         """
 }
@@ -2301,6 +2308,7 @@ pub fn main() -> u8 {
         }
         if sub == "export-lean" { return cmd_export_lean(args) }
         if sub == "import-wasm" { return mallow.verify.run_import_wasm(args) }
+        if sub == "diff" { return mallow.verify.run_diff_proc(args) }
         if sub == "diff-lean" { return mallow.verify.run_diff_lean(args) }
         if sub == "probe-mach" {
             if args.len() != 1 { return 2 }

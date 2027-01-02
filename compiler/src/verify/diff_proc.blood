@@ -1,0 +1,409 @@
+namespace mallow.verify
+
+priv struct ProcDiffOptions {
+    path: str
+    fast: str = ""
+    slow: str = ""
+    other: str = ""
+    bail: str = ""
+    trials: u64 = 200
+    seed: u64 = 1
+    cases: str = ""
+    save: Option<str> = .None
+}
+
+priv fn proc_diff_options(args: Vec<str>) -> Option<ProcDiffOptions> {
+    if args.len() < 2 || args[1].starts_with("-") { return .None }
+    let o = ProcDiffOptions { path: args[1].clone(), other: args[1].clone() }
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--save-cases" && (i == args.len() || args[i].starts_with("-")) {
+            o.save = .Some("")
+            continue
+        }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
+        let v = args[i]
+        match flag {
+            "--proc" => { o.fast = v.clone() }
+            "--ref" => { o.slow = v.clone() }
+            "--ref-file" => { o.other = v.clone() }
+            "--on-bail" => { o.bail = v.clone() }
+            "--cases" => { o.cases = v.clone() }
+            "--save-cases" => { o.save = .Some(v.clone()) }
+            "--seed" | "--trials" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                let .Some(n) = parsed else { return .None }
+                if flag == "--seed" { o.seed = n } else if n > 1_000_000 { return .None } else { o.trials = n }
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    if o.fast.is_empty() || o.slow.is_empty() { return .None }
+    .Some(o)
+}
+
+priv fn proc_bail(sig: mallow.ir.FrozenProcSig, value: str) -> Result<Option<u64>, str> {
+    if value.is_empty() {
+        if sig.effect is .OnBail(w) { return .Ok(.Some(w)) }
+        return .Ok(.None)
+    }
+    let .Some(t) = sig.ret_ty.lang_ty() else { return .Err("--on-bail requires an integer or bool return") }
+    if mallow.ir.lang_is_float(t) { return .Err("--on-bail requires an integer or bool return") }
+    if t is .Bool && (value == "true" || value == "false") { return .Ok(.Some(mallow.ir.lang_truth_word(value == "true"))) }
+    let neg = value.starts_with("-")
+    let digits = if neg { value[1..].clone() } else { value.clone() }
+    if mallow.syntax.parse_int_lit(digits) is .Some(w) && mallow.ir.lang_literal_fits(w, t, neg) && (!(t is .Bool) || w <= 1) {
+        return .Ok(.Some(if neg { w.wrapping_neg() & mallow.ir.lang_scalar_mask(mallow.ir.lang_storage_bits(t)) } else { w }))
+    }
+    .Err("--on-bail '$value' does not fit ${sig.ret_ty.display()}")
+}
+
+// Equal type names in different modules need not imply the same memory layout.
+priv fn same_diff_storage(a: DiffArg, b: DiffArg) -> bool {
+    if a.size != b.size || a.leaves.len() != b.leaves.len() { return false }
+    for i in 0..a.leaves.len() {
+        let x = a.leaves[i]
+        let y = b.leaves[i]
+        if x.at != y.at || x.prim != y.prim || x.domain != y.domain { return false }
+    }
+    true
+}
+
+// Reference predicates use its local parameter names. Repair and shrink by
+// position so a renamed parameter still participates in both contracts.
+priv fn proc_atom(atom: mallow.ir.PredAtom, from_plan: DiffPlan, into: DiffPlan) -> mallow.ir.PredAtom {
+    match atom {
+        .Param(name) | .ParamLen(name) => {
+            let .Some(i) = from_plan.args.find_index({ a => a.name == name }) else { return atom.clone() }
+            if atom is .Param(_) { .Param(into.args[i].name.clone()) } else { .ParamLen(into.args[i].name.clone()) }
+        }
+        _ => atom.clone()
+    }
+}
+
+priv fn proc_cc(move args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("cc")
+    cmd.args = args
+    cmd.timeout_ns = 60_000_000_000
+    diff_tool(cmd)
+}
+
+priv fn proc_library(target: LeanTarget, base: str) -> Result<(), str> needs { MwCert, std.sys.Fs, std.sys.Process } {
+    if diff_cpu(target.modules[0].ir.index.target_features) is .Err(e) { return .Err(e) }
+    let inputs = match artifact_inputs(target.modules, 0, false) {
+        .Ok(a) => a
+        .Err(e) => return .Err("could not construct the ELF64 object: $e")
+    }
+    if check_artifact(inputs, inputs.object) is .Err(e) { return .Err("Lean does not accept the object: $e") }
+    if (try std.sys.Fs.write("$base.o", inputs.object)).is_err() { return .Err("cannot write '$base.o'") }
+    proc_cc(["-shared", "-nostdlib", "-Wl,-Bsymbolic", "-o", "$base.so", "$base.o"])
+}
+
+// One persistent process, two local symbol tables (even for identical names).
+// The original bytes stay separate from both calls, including layout padding.
+priv fn proc_runner(plan: DiffPlan, slow: str, bail: Option<u64>) -> str {
+    let (types, args, _) = diff_c_args(plan)
+    let n = plan.args.len()
+    let ret = "void"
+    let call = "f($args);"
+    if plan.ret is .Some(p) {
+        ret = diff_c_type(p)
+        call = "$ret r = f($args); memcpy(result, &r, sizeof r);"
+    }
+    let check = if bail is .Some(w) { "a == UINT64_C($w)" } else { "0" }
+    let checks = ""
+    for i in 0..n {
+        if plan.args[i].is_mut {
+            checks.push("  if (different(\"${plan.args[i].name}\", fast[$i], bailed ? orig[$i] : slow[$i], len[$i], bailed)) return;\n")
+        }
+    }
+    """
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <inttypes.h>
+        #include <setjmp.h>
+        #include <signal.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        typedef $ret (*proc)($types);
+        static uint8_t *orig[${n + 1}], *fast[${n + 1}], *slow[${n + 1}];
+        static uint64_t len[${n + 1}];
+        static sigjmp_buf recover;
+        static void trap(int sig) { siglongjmp(recover, sig); }
+        static int invoke(proc f, uint8_t **buf, uint64_t *result) {
+          if (sigsetjmp(recover, 1)) return 1;
+          $call
+          return 0;
+        }
+        static int different(const char *name, uint8_t *x, uint8_t *y, size_t size, int bail) {
+          if (!memcmp(x, y, size)) return 0;
+          size_t i = 0;
+          while (x[i] == y[i]) ++i;
+          printf("%s %s byte %zu: fast=0x%02x %s=0x%02x\\n",
+                 bail ? "mutated on bail:" : "mismatch:", name, i, x[i], bail ? "input" : "ref", y[i]);
+          return 1;
+        }
+        static void compare(proc f, proc g) {
+          uint64_t a = 0, b = 0;
+          int ft = invoke(f, fast, &a), rt = invoke(g, slow, &b);
+          if (ft) { puts(rt ? "both procedures trapped" : "fast procedure trapped"); return; }
+          int bailed = $check;
+          if (!bailed && rt) { puts("reference procedure trapped"); return; }
+          if (!bailed && a != b) {
+            printf("return mismatch: fast=%" PRIu64 " ref=%" PRIu64 "\\n", a, b);
+            return;
+          }
+        $checks  puts(bailed ? "bail" : "hit");
+        }
+        static proc load(const char *path, const char *name) {
+          void *so = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+          proc f = so ? dlsym(so, name) : NULL;
+          if (!f) { puts(dlerror()); exit(1); }
+          return f;
+        }
+        static int digit(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
+        int main(int argc, char **argv) {
+          if (argc != 3) return 1;
+          proc f = load(argv[1], "${plan.name}"), g = load(argv[2], "$slow");
+          signal(SIGILL, trap);
+          signal(SIGTRAP, trap);
+          signal(SIGFPE, trap);
+          for (int i = 0; i < $n; ++i) {
+            orig[i] = malloc($DIFF_MAX_BYTES);
+            fast[i] = malloc($DIFF_MAX_BYTES);
+            slow[i] = malloc($DIFF_MAX_BYTES);
+            if (!orig[i] || !fast[i] || !slow[i]) return 1;
+          }
+          char *line = NULL;
+          size_t cap = 0;
+          puts("ready");
+          fflush(stdout);
+          while (getline(&line, &cap, stdin) > 0) {
+            char *c = line;
+            for (int i = 0; i < $n; ++i, ++c) {
+              len[i] = 0;
+              if (*c == '-') ++c;
+              while (*c > ' ') {
+                if (len[i] == $DIFF_MAX_BYTES || c[1] <= ' ') return 1;
+                orig[i][len[i]++] = digit(c[0]) * 16 + digit(c[1]);
+                c += 2;
+              }
+              memcpy(fast[i], orig[i], len[i]);
+              memcpy(slow[i], orig[i], len[i]);
+            }
+            compare(f, g);
+            fflush(stdout);
+          }
+          return 0;
+        }
+
+        """
+}
+
+// One argument per line in ABI order. "-" is an empty slice or pool.
+priv fn proc_case(path: str, plan: DiffPlan) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if !(stat is .Some(s) && s.kind is .File && s.len <= 4096 + plan.args.len() * (2 * DIFF_MAX_BYTES + 2)) {
+        return .Err("expected a regular .case file within the input size limit")
+    }
+    let body: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = body else { return .Err("cannot read case") }
+    let trial: Vec<Vec<u8>> = []
+    for line in text.split("\n") {
+        let word = line.trim()
+        if word.is_empty() || word.starts_with("#") { continue }
+        if trial.len() >= plan.args.len() { return .Err("too many arguments") }
+        let a = plan.args[trial.len()]
+        let bytes = diff_unhex(word)
+        if bytes.is_empty() && word != "-" || bytes.len() > DIFF_MAX_BYTES || bytes.len() % a.size != 0 || !a.many && bytes.len() != a.size {
+            return .Err("invalid hex or size for '${a.name}' (${a.ty})")
+        }
+        for leaf in a.leaves {
+            if leaf.domain.is_empty() { continue }
+            for i in 0..(bytes.len() / a.size) {
+                if !leaf.domain.contains(diff_get(bytes, i * a.size + leaf.at, leaf.prim)) { return .Err("invalid value for '${a.name}'") }
+            }
+        }
+        trial.push(bytes)
+    }
+    if trial.len() != plan.args.len() { return .Err("expected ${plan.args.len()} arguments, got ${trial.len()}") }
+    .Ok(trial)
+}
+
+priv fn proc_save(o: ProcDiffOptions, trial: Vec<Vec<u8>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(dir) = o.save else {
+        say("hint: re-run with --save-cases [dir] to save this shrunk counterexample")
+        return .Ok(())
+    }
+    let root = if dir.is_empty() { "cases/${o.fast}" } else { dir.clone() }
+    let body = "# proc=${o.fast} ref=${o.slow}\n${diff_request(trial).replace(" ", "\n")}"
+    let hash = mallow.runtime.sha256_hex(std.bytes.of_str(body))
+    let path = std.path.join(root, "${hash[..16]}.case")
+    if (try std.sys.Fs.make_dir_all(root)).is_err() { return .Err("cannot create '$root'") }
+    if std.sys.Fs.exists(path) ?? false {
+        let current: Option<str> = try std.sys.Fs.read_text(path)
+        if current != .Some(body.clone()) { return .Err("refusing to overwrite '$path'") }
+    } else if (try std.sys.write_text(path, body)).is_err() { return .Err("cannot save '$path'") }
+    say("saved: $path")
+    .Ok(())
+}
+
+@derive(Copy)
+priv struct ProcCounts {
+    bails: u64 = 0
+    hits: u64 = 0
+    diffs: u64 = 0
+}
+
+priv fn proc_compare(
+    o: ProcDiffOptions, idx: mallow.ir.ModuleIndex, plan: DiffPlan, move trial: Vec<Vec<u8>>,
+    mut runner: std.sys.IoChild, mut counts: ProcCounts, origin: str
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let stopped = "native runner stopped or timed out"
+    let .Some(reply) = diff_ask(mut runner, diff_request(trial), 3_000_000_000) else { return .Err(stopped) }
+    if reply == "hit" { counts.hits += 1; return .Ok(()) }
+    if reply == "bail" { counts.bails += 1; return .Ok(()) }
+    counts.diffs += 1
+    let found = DiffFound { trial, native: reply, lean: "" }
+    let broken = false
+    diff_shrink(plan, DiffForm {}, mut found) { mut best, move next =>
+        if best.steps >= 4000 || !diff_met(plan, next) { return false }
+        best.steps += 1
+        let .Some(result) = diff_ask(mut runner, diff_request(next), 3_000_000_000) else {
+            best.steps = 4000
+            broken = true
+            return false
+        }
+        if result == "hit" || result == "bail" { return false }
+        best.trial = next
+        best.native = result
+        true
+    }
+    if broken { return .Err(stopped) }
+    say("shrunk counterexample ($origin):\n${diff_show_trial(idx, plan, DiffForm {}, found.trial)}${found.native}")
+    proc_save(o, found.trial)
+}
+
+priv fn proc_session(
+    o: ProcDiffOptions, idx: mallow.ir.ModuleIndex, plan: DiffPlan, bail: Option<u64>, mut runner: std.sys.IoChild
+) -> Result<u8, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let counts = ProcCounts {}
+    let root = if o.cases.is_empty() { "cases/${o.fast}" } else { o.cases.clone() }
+    let paths: Vec<str> = []
+    if !o.cases.is_empty() || (std.sys.Fs.exists(root) ?? false) {
+        let entries = std.sys.Fs.list(root) catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot list '$root': $kind")
+        }
+        for e in entries { if e.name.ends_with(".case") { paths.push(std.path.join(root, e.name)) } }
+        paths.sort()
+    }
+    for path in paths {
+        let trial = match proc_case(path, plan) {
+            .Ok(t) => t
+            .Err(e) => return .Err("$path: $e")
+        }
+        if proc_compare(o, idx, plan, move trial, mut runner, mut counts, path) is .Err(e) { return .Err(e) }
+    }
+    if counts.diffs > 0 { return .Ok(1) }
+    let g = DiffGen { state: o.seed }
+    let round = 0u64
+    while counts.hits + counts.bails < paths.len() + o.trials && round < o.trials * 4 + 64 {
+        let trial = diff_trial(mut g, plan, DiffForm {}, round)
+        round += 1
+        let spread = mallow.fuzz.splitmix64(mut g.state)
+        if !diff_repair(plan, mut trial, "", if round % 2 == 0 { spread | 1 } else { 0 }) { continue }
+        if proc_compare(o, idx, plan, move trial, mut runner, mut counts, "seed ${o.seed}, round $round") is .Err(e) { return .Err(e) }
+        if counts.diffs > 0 { return .Ok(1) }
+    }
+    let total = counts.hits + counts.bails
+    let stats = ""
+    if bail is .Some(w) {
+        stats = ", bails=${counts.bails}, fast_hits=${counts.hits}"
+        if counts.bails == 0 { return .Err("bail path (ret == $w) was never exercised$stats") }
+        if counts.hits == 0 { return .Err("fast path (ret != $w) was never exercised — dead fast path$stats") }
+    }
+    if total == 0 { return .Err(if o.trials == 0 { "no cases to replay in '$root'" } else { "no input satisfied both procedures' preconditions" }) }
+    say("ok: $total of $total agree (${o.fast} vs ${o.slow}, ${paths.len()} replayed$stats)")
+    .Ok(0)
+}
+
+priv fn proc_diff(o: ProcDiffOptions) -> Result<u8, str> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let fast = match load_lean_target(o.path, o.fast) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let slow = match load_lean_target(o.other, o.slow) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let left = fast.modules[0].ir
+    let right = slow.modules[0].ir
+    let .Some(fi) = left.index.proc_by_name.get_cloned(o.fast) else { return .Err("no procedure '${o.fast}'") }
+    let .Some(si) = right.index.proc_by_name.get_cloned(o.slow) else { return .Err("no procedure '${o.slow}'") }
+    let sig = left.index.procs[fi]
+    let mismatch = "ABI mismatch between '${o.fast}' and '${o.slow}'"
+    if !mallow.ir.sigs_abi_identical(sig, right.index.procs[si]) {
+        return .Err("$mismatch: parameter types, modifiers, order and return type must match")
+    }
+    if sig.params.any({ p => p.is_guarded_u32 }) { return .Err("guarded_u32 needs a reserved arena") }
+    let bail = match proc_bail(sig, o.bail) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let plan = match diff_plan(left, o.fast) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let other = match diff_plan(right, o.slow) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    for i in 0..plan.args.len() {
+        if !same_diff_storage(plan.args[i], other.args[i]) { return .Err("$mismatch: different storage for '${plan.args[i].name}'") }
+    }
+    for q in other.pre {
+        let pred = mallow.ir.IrPred { lhs: proc_atom(q.lhs, other, plan), op: q.op, rhs: proc_atom(q.rhs, other, plan), text: q.text.clone() }
+        if !plan.pre.contains(pred) { plan.pre.push(pred) }
+    }
+    for mark in other.marks { if !plan.marks.contains(mark) { plan.marks.push(mark) } }
+    let tmp = std.r#test.TempDir.with_prefix("mallow_diff_") catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot create a temporary directory: $kind")
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    if proc_library(fast, "$dir/fast") is .Err(e) { return .Err("${o.fast}: $e") }
+    if proc_library(slow, "$dir/slow") is .Err(e) { return .Err("${o.slow}: $e") }
+    if (try std.sys.write_text("$dir/runner.c", proc_runner(plan, o.slow, bail))).is_err() { return .Err("cannot write runner") }
+    if proc_cc(["-O2", "-o", "$dir/runner", "$dir/runner.c", "-ldl"]) is .Err(e) { return .Err("cannot build runner:\n$e") }
+    let cmd = std.sys.command("$dir/runner")
+    cmd.args = ["$dir/fast.so", "$dir/slow.so"]
+    let runner = match diff_spawn(cmd, "$dir/runner.log") {
+        .Ok(child) => move child
+        .Err(e) => return .Err(e)
+    }
+    defer std.sys.IoChild.abort(move runner)
+    let held = std.bytes.Bytes.new()
+    let ready = diff_line(mut runner, mut held, 5_000_000_000)
+    if ready != .Some("ready") { return .Err("cannot load native procedures: ${ready ?? "runner stopped"}") }
+    proc_session(o, left.index, plan, bail, mut runner)
+}
+
+pub fn run_diff_proc(args: Vec<str>) -> u8 needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(o) = proc_diff_options(args) else {
+        std.sys.Stdio.eprintln("""
+            usage: mallow diff <file.mlw> --proc <fast> --ref <slow>
+                       [--ref-file <other.mlw>] [--on-bail <val>]
+                       [--trials N] [--seed S]
+                       [--cases <dir>] [--save-cases [<dir>]]
+            """)
+        return 2
+    }
+    match proc_diff(o) {
+        .Ok(code) => code
+        .Err(e) => { std.sys.Stdio.eprintln("error: diff: $e"); 1 }
+    }
+}

@@ -589,10 +589,7 @@ priv fn diff_c_type(p: mallow.syntax.PrimType) -> str {
     }
 }
 
-// The object is loaded on its own, so its exports cannot replace anything that
-// the runner itself uses. Each trial has a process of its own, because a
-// violated `requires` ends it.
-priv fn diff_runner(plan: DiffPlan) -> str {
+priv fn diff_c_args(plan: DiffPlan) -> (str, str, str) {
     let types: Vec<str> = []
     let args: Vec<str> = []
     let shows = ""
@@ -612,9 +609,17 @@ priv fn diff_runner(plan: DiffPlan) -> str {
         }
         if a.is_mut { shows.push("      show(buf[$i], len[$i]);\n") }
     }
+    (if types.is_empty() { "void" } else { std.text.join(types, ", ") }, std.text.join(args, ", "), shows)
+}
+
+// The object is loaded on its own, so its exports cannot replace anything that
+// the runner itself uses. Each trial has a process of its own, because a
+// violated `requires` ends it.
+priv fn diff_runner(plan: DiffPlan) -> str {
+    let (types, args, shows) = diff_c_args(plan)
     let n = plan.args.len()
     let ret = "void"
-    let call = "f(${std.text.join(args, ", ")});"
+    let call = "f($args);"
     let back = ""
     if plan.ret is .Some(p) {
         ret = diff_c_type(p)
@@ -645,7 +650,7 @@ priv fn diff_runner(plan: DiffPlan) -> str {
         int main(int argc, char **argv) {
           void *so = argc == 2 ? dlopen(argv[1], RTLD_NOW | RTLD_LOCAL) : 0;
           if (!so) { fprintf(stderr, "%s\\n", dlerror()); return 1; }
-          $ret (*f)(${if types.is_empty() { "void" } else { std.text.join(types, ", ") }}) = dlsym(so, "${plan.name}");
+          $ret (*f)($types) = dlsym(so, "${plan.name}");
           if (!f) { fprintf(stderr, "%s\\n", dlerror()); return 1; }
           for (int i = 0; i <= $n; ++i) {
             buf[i] = mmap(0, $DIFF_MAX_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -1004,9 +1009,7 @@ priv fn diff_native(plan: DiffPlan, form: DiffForm, trial: Vec<Vec<u8>>, reply: 
     std.text.join(out, " ")
 }
 
-priv fn diff_run(
-    plan: DiffPlan, form: DiffForm, trial: Vec<Vec<u8>>, mut native: std.sys.IoChild, mut lean: std.sys.IoChild
-) -> DiffStep {
+priv fn diff_request(trial: Vec<Vec<u8>>) -> str {
     let line = std.bytes.Bytes.new()
     for i in 0..trial.len() {
         if i > 0 { line.push_byte(' ') }
@@ -1014,7 +1017,13 @@ priv fn diff_run(
         for b in trial[i] { line.push_hex(b.to_u64(), 2, .Lower) }
     }
     line.push_byte('\n')
-    let request = line.into_str_lossy()
+    line.into_str_lossy()
+}
+
+priv fn diff_run(
+    plan: DiffPlan, form: DiffForm, trial: Vec<Vec<u8>>, mut native: std.sys.IoChild, mut lean: std.sys.IoChild
+) -> DiffStep {
+    let request = diff_request(trial)
     let .Some(reply) = diff_ask(mut native, request, 20_000_000_000) else { return .Broken("the native runner stopped") }
     if reply == "slow" { return .Skip { slow: true, lean: false } }
     if reply == "trap" && !form.partial && plan.pre.any({ q => diff_holds(plan, trial, q).is_none() }) { return .Skip { slow: false, lean: false } }
@@ -1093,8 +1102,8 @@ priv fn diff_keep(
 }
 
 priv fn diff_shrink(
-    plan: DiffPlan, form: DiffForm, mut best: DiffFound, mut native: std.sys.IoChild, mut lean: std.sys.IoChild, how: DiffLaunch
-) needs { std.sys.Fs, std.sys.Process } {
+    plan: DiffPlan, form: DiffForm, mut best: DiffFound, keep: (mut DiffFound, move Vec<Vec<u8>>) -> bool
+) {
     let changed = true
     while changed && best.steps < 4000 {
         changed = false
@@ -1111,7 +1120,7 @@ priv fn diff_shrink(
                     next[i] = best.trial[i].slice(0, at * a.size)
                     next[i].append_copy(best.trial[i].slice(end, best.trial[i].len()))
                     if !form.partial { let _ = diff_repair(plan, mut next, a.name, 0) }
-                    if next[i].len() < best.trial[i].len() && diff_keep(plan, form, mut best, move next, mut native, mut lean, how) { changed = true }
+                    if next[i].len() < best.trial[i].len() && keep(mut best, move next) { changed = true }
                     else { at += run }
                 }
                 run /= 2
@@ -1128,7 +1137,7 @@ priv fn diff_shrink(
                         let zero = if leaf.domain.is_empty() { 0 } else { leaf.domain[0] }
                         diff_put(mut next[i], k / width * a.size + leaf.at, leaf.prim, zero)
                     }
-                    if next[i] != best.trial[i] && diff_keep(plan, form, mut best, move next, mut native, mut lean, how) { changed = true }
+                    if next[i] != best.trial[i] && keep(mut best, move next) { changed = true }
                 }
                 run /= 2
             }
@@ -1143,7 +1152,7 @@ priv fn diff_shrink(
                 if below {
                     let next = best.trial.clone()
                     diff_put(mut next[i], at, leaf.prim, size)
-                    if diff_keep(plan, form, mut best, move next, mut native, mut lean, how) { changed = true; below = false }
+                    if keep(mut best, move next) { changed = true; below = false }
                 }
                 // Small numbers first, then ever smaller steps down. The step
                 // and the one after it differ in parity.
@@ -1156,7 +1165,7 @@ priv fn diff_shrink(
                         if kept || lower >= size { continue }
                         let next = best.trial.clone()
                         diff_put(mut next[i], at, leaf.prim, if below { lower.wrapping_neg() } else { lower })
-                        if diff_keep(plan, form, mut best, move next, mut native, mut lean, how) {
+                        if keep(mut best, move next) {
                             changed = true
                             kept = true
                             size = lower
@@ -1529,7 +1538,9 @@ priv fn diff_session(
                 compared += 1
                 if first.is_some() { continue }
                 let found = DiffFound { trial, native: ours, lean: theirs }
-                diff_shrink(plan, form, mut found, mut native, mut lean, how)
+                diff_shrink(plan, form, mut found) { mut best, move next =>
+                    diff_keep(plan, form, mut best, move next, mut native, mut lean, how)
+                }
                 first = .Some(found)
             }
             .Skip { slow: late, lean: stuck } => {

@@ -655,3 +655,96 @@ test "runtime integer match patterns round-trip through formatter and preserve m
     let bad = parse_source("target x86_64; export proc f(x: u32) { match x { _ | 1 => {} } }")
     assert bad.diags.any({ d => d.code == "E0102" && d.message.contains("wildcard '_'") })
 }
+
+test "expansion budget resets per proc, names offending proc, and caps module total" {
+    // 3 procs x ~40k expanded statements = ~120k total (> 100k per-proc cap, < 1M module cap) -> passes!
+    let multi_ok = """
+        target x86_64;
+        inline proc step(mut x: u64) { x += 1; }
+        export proc p1(a: u64) -> u64 { lease x: u64 = a; comptime for i in range(0, 20000) { step(x); } return x; }
+        export proc p2(a: u64) -> u64 { lease x: u64 = a; comptime for i in range(0, 20000) { step(x); } return x; }
+        export proc p3(a: u64) -> u64 { lease x: u64 = a; comptime for i in range(0, 20000) { step(x); } return x; }
+        """
+    let p_ok = parse_source(multi_ok)
+    assert p_ok.diags.is_empty()
+    let e_ok = expand_module(move p_ok.module, .X86_64)
+    assert e_ok.diags.is_empty()
+
+    // Single proc exceeding 100,000 statements -> E0204 naming the proc and limit.
+    let single_over = """
+        target x86_64;
+        inline proc step(mut x: u64) { x += 1; x ^= 3; }
+        export proc runaway_proc(a: u64) -> u64 {
+          lease x: u64 = a;
+          comptime for i in range(0, 40000) { step(x); }
+          return x;
+        }
+        """
+    let p_single = parse_source(single_over)
+    assert p_single.diags.is_empty()
+    let e_single = expand_module(move p_single.module, .X86_64)
+    assert e_single.diags.len() == 1
+    assert e_single.diags[0].code == "E0204"
+    assert e_single.diags[0].message.contains("expansion size limit exceeded")
+    assert e_single.diags[0].message.contains("runaway_proc")
+    assert e_single.diags[0].message.contains("100000")
+
+    // Module exceeding 1,000,000 total statements across clean procs (< 100k each) -> module E0204.
+    let mod_over: str = "target x86_64;\ninline proc step(mut x: u64) { x += 1; x ^= 3; }\n"
+    for k in 0..14u64 {
+        mod_over.push("export proc m$k(a: u64) -> u64 { lease x: u64 = a; comptime for i in range(0, 26000) { step(x); } return x; }\n")
+    }
+    let p_mod = parse_source(mod_over)
+    assert p_mod.diags.is_empty()
+    let e_mod = expand_module(move p_mod.module, .X86_64)
+    assert e_mod.diags.len() == 1
+    assert e_mod.diags[0].code == "E0204"
+    assert e_mod.diags[0].message.contains("module expansion size limit exceeded")
+    assert e_mod.diags[0].message.contains("1000000")
+}
+
+test "format_diag keeps short lines intact and truncates long lines with exact caret alignment" {
+    // 1. Short line (exact 200-char boundary): byte-identical, no ellipsis.
+    let short200 = "x".repeat(200)
+    let d_short = mallow.diag.Diag.at("E0102", mallow.diag.Span.new(0, 0, 1, 150), "bad token")
+    let out_short = mallow.diag.format_diag(d_short, "short.mlw", short200)
+    assert out_short.contains(" 1 | $short200\n")
+    assert !out_short.contains("...")
+
+    // 2. Long line (10,000 chars) with distinct sentinel characters at start, middle, and end.
+    let pre = "a".repeat(4999)
+    let mid = "b".repeat(4994)
+    let long_line = "${pre}@${mid}!zzzzz" // '@' at 1-based col 5000, '!' at col 9995, total 10000 bytes
+    assert long_line.len() == 10000
+
+    // Middle column: leading & trailing '...', bounded length, caret directly under '@'.
+    let out_mid = mallow.diag.format_diag(mallow.diag.Diag.at("E0204", mallow.diag.Span.new(0, 0, 1, 5000), "middle err"), "gen.mlw", long_line)
+    assert out_mid.len() < 400
+    let mid_lines = out_mid.lines()
+    let code_l = mid_lines[3]
+    let caret_l = mid_lines[4]
+    assert code_l.contains("...") && code_l.ends_with("...")
+    let at_pos: Option<u64> = try code_l.find("@")
+    let caret_pos: Option<u64> = try caret_l.find("^")
+    assert at_pos.is_some() && at_pos == caret_pos
+
+    // Start column: no leading '...', has trailing '...', caret under col 1.
+    let out_start = mallow.diag.format_diag(mallow.diag.Diag.at("E0204", mallow.diag.Span.new(0, 0, 1, 1), "start err"), "gen.mlw", long_line)
+    let start_lines = out_start.lines()
+    assert !start_lines[3].contains("| ...") && start_lines[3].ends_with("...")
+    let pipe_s: Option<u64> = try start_lines[3].find("| ")
+    let caret_s: Option<u64> = try start_lines[4].find("^")
+    assert pipe_s is .Some(ps) && caret_s == .Some(ps + 2)
+
+    // Near-end column: leading '...', no trailing '...', caret directly under '!'.
+    let out_end = mallow.diag.format_diag(mallow.diag.Diag.at("E0204", mallow.diag.Span.new(0, 0, 1, 9995), "end err"), "gen.mlw", long_line)
+    let end_lines = out_end.lines()
+    assert end_lines[3].contains("| ...") && !end_lines[3].ends_with("...")
+    let bang_pos: Option<u64> = try end_lines[3].find("!")
+    let caret_e: Option<u64> = try end_lines[4].find("^")
+    assert bang_pos.is_some() && bang_pos == caret_e
+
+    // Out-of-bounds column on long line stays bounded.
+    let out_oob = mallow.diag.format_diag(mallow.diag.Diag.at("E0204", mallow.diag.Span.new(0, 0, 1, 999999), "oob"), "gen.mlw", long_line)
+    assert out_oob.len() < 400
+}

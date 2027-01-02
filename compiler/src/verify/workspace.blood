@@ -29,11 +29,13 @@ pub struct WorkspaceModuleResult {
     pub has_x86_target: bool
     pub has_gpu_target: bool
     pub has_unsafe: bool
+    pub is_root: bool = true
 }
 
 /// Full multi-file workspace verification report.
 pub struct WorkspaceReport {
     pub modules: Vec<WorkspaceModuleResult>
+    pub source_files: Vec<WorkspaceSource> = []
     pub total_procs: u32
     pub total_checks: u32
     pub elided_checks: u32
@@ -66,6 +68,11 @@ priv fn check_workspace_parsed(
     let by_path: Map<str, str> = Map.new()
     for s in sources {
         by_path.insert(norm_ws_path(s.path), s.src.clone())
+    }
+    // Preserves the exact 1-based `source_id` ordering used by `source_id(by_path, ...)`.
+    let source_files: Vec<WorkspaceSource> = []
+    for name in by_path.keys_view() {
+        source_files.push(WorkspaceSource { path: name.clone(), src: by_path.get_cloned(name) ?? "" })
     }
 
     let modules: Vec<WorkspaceModuleResult> = []
@@ -151,6 +158,7 @@ priv fn check_workspace_parsed(
 
     WorkspaceReport {
         modules
+        source_files
         total_procs
         total_checks
         elided_checks
@@ -287,6 +295,11 @@ pub fn check_workspace_paths(
     }
 
     let report = check_workspace_parsed(loaded, opts.target_override, mut roots)
+    let root_paths: Set<str> = Set.new()
+    for fp in file_paths { let _ = root_paths.insert(norm_ws_path(fp)) }
+    for m in mut report.modules {
+        m.is_root = root_paths.contains(norm_ws_path(m.path))
+    }
     if !report.diags.is_empty() { return report }
     if opts.deny_unsafe {
         for m in report.modules {

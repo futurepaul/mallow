@@ -431,7 +431,266 @@ test "lowering checker: mallow fmt round-trips pin lease, no_spill, no_bounds_ch
         let line = format_lowering_proc_line(rep.procs[0])
         assert line.contains("lowering: vm_fast (${arch.name()}): stack=")
         assert line.contains("spills=0, loop_spills=0, bounds_elided=1/1, jump_tables=1(span=4), vzeroupper=0")
+        let with_file = format_lowering_proc_line(rep.procs[0], "vm.mlw")
+        assert with_file.contains("lowering: vm.mlw: vm_fast (${arch.name()}): stack=")
     }
+}
+
+priv fn passthrough_loop_src(target_decl: str, extra: u64) -> str {
+    let decls: str = ""
+    let body: str = ""
+    let sum_expr: str = "pc + pass_a + pass_b"
+    for k in 0..extra {
+        decls.push("  lease v$k: u64 = seed + ${k + 1};\n")
+        body.push("    v$k = v$k ^ (b + ${k * 7 + 3});\n")
+        sum_expr.push(" + v$k")
+    }
+    """
+    target $target_decl;
+    export proc pass_loop(buf: slice<u8>, seed: u64) -> u64 {
+      lease pass_a: u64 = seed * 3 + 17;
+      lease pass_b: u64 = seed ^ 0x55aa;
+      lease pc: u64 = 0;
+    $decls  while pc < buf.len {
+        lease b: u64 = u64(buf[pc]);
+    $body    pc += 1;
+      }
+      return $sum_expr;
+    }
+    """
+}
+
+test "lowering checker: passthrough variables untouched inside loops do not trigger W0801" {
+    // `pass_a` and `pass_b` are defined before the loop and only returned after it;
+    // spilling them across the high-pressure loop is optimal and must NOT warn W0801,
+    // while active loop-carried variables still warn W0801.
+    for (decl, arch, extra) in [("x86_64", mallow.syntax.TargetArch.X86_64, 13u64), ("arm64", .Arm64, 26u64)] {
+        let rep = lc_check_src(passthrough_loop_src(decl, extra), arch)
+        assert rep.errors.is_empty()
+        // Both passthrough vars spill under pressure, yet neither is flagged as a loop spill or W0801.
+        assert rep.procs[0].spilled.any({ s => s.name == "pass_a" && !s.is_loop_var })
+        assert rep.procs[0].spilled.any({ s => s.name == "pass_b" && !s.is_loop_var })
+        assert !rep.warnings.any({ w => w.code == "W0801" && (w.message.contains("'pass_a'") || w.message.contains("'pass_b'")) })
+        // Active loop variables still emit W0801.
+        assert rep.warnings.any({ w => w.code == "W0801" })
+        assert rep.procs[0].loop_spill_count > 0
+    }
+}
+
+test "lowering checker: distinguishes across in-loop call vs across pre/post-loop call" {
+    let src = """
+        target x86_64;
+        proc helper(x: u64) -> u64 { return x * 3 + 1; }
+        export proc pre_loop_call(s: slice<u8>, a: u64) -> u64 {
+          lease k0: u64 = a + 1;
+          lease k1: u64 = a + 2;
+          lease k2: u64 = a + 3;
+          lease k3: u64 = a + 4;
+          lease k4: u64 = a + 5;
+          lease k5: u64 = a + 6;
+          lease k6: u64 = a + 7;
+          lease k7: u64 = a + 8;
+          lease pre: u64 = helper(a);
+          lease acc: u64 = pre;
+          for i in 0..s.len {
+            lease b: u64 = u64(s[i]);
+            acc = acc + b + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7;
+          }
+          return acc;
+        }
+        export proc in_loop_call(s: slice<u8>, a: u64) -> u64 {
+          lease k0: u64 = a + 1;
+          lease k1: u64 = a + 2;
+          lease k2: u64 = a + 3;
+          lease k3: u64 = a + 4;
+          lease k4: u64 = a + 5;
+          lease k5: u64 = a + 6;
+          lease k6: u64 = a + 7;
+          lease k7: u64 = a + 8;
+          lease acc: u64 = 0;
+          for i in 0..s.len {
+            lease b: u64 = helper(u64(s[i]));
+            acc = acc + b + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7;
+          }
+          return acc;
+        }
+        export proc pin_pre_loop(s: slice<u8>, a: u64) -> u64 {
+          pin lease p0: u64 = a + 1;
+          pin lease p1: u64 = a + 2;
+          pin lease p2: u64 = a + 3;
+          pin lease p3: u64 = a + 4;
+          pin lease p4: u64 = a + 5;
+          pin lease p5: u64 = a + 6;
+          pin lease p6: u64 = a + 7;
+          lease acc: u64 = helper(a);
+          for i in 0..s.len {
+            acc = acc + u64(s[i]) + p0 + p1 + p2 + p3 + p4 + p5 + p6;
+          }
+          return acc;
+        }
+        export proc pin_in_loop(s: slice<u8>, a: u64) -> u64 {
+          pin lease p0: u64 = a + 1;
+          pin lease p1: u64 = a + 2;
+          pin lease p2: u64 = a + 3;
+          pin lease p3: u64 = a + 4;
+          pin lease p4: u64 = a + 5;
+          pin lease p5: u64 = a + 6;
+          pin lease p6: u64 = a + 7;
+          lease acc: u64 = 0;
+          for i in 0..s.len {
+            acc = acc + helper(u64(s[i])) + p0 + p1 + p2 + p3 + p4 + p5 + p6;
+          }
+          return acc;
+        }
+        """
+    let r = lc_check_src(src, .X86_64)
+    let pre_w = r.warnings.filter { w => w.code == "W0801" && w.message.contains("'pre_loop_call'") }
+    let in_w = r.warnings.filter { w => w.code == "W0801" && w.message.contains("'in_loop_call'") }
+    assert !pre_w.is_empty() && pre_w.all({ w => w.message.contains("across pre/post-loop call") && !w.message.contains("in-loop call") })
+    assert !in_w.is_empty() && in_w.all({ w => w.message.contains("across in-loop call") && !w.message.contains("pre/post-loop") })
+
+    let pre_e = r.errors.filter { e => e.code == "E0801" && e.message.contains("'pin_pre_loop'") }
+    let in_e = r.errors.filter { e => e.code == "E0801" && e.message.contains("'pin_in_loop'") }
+    assert !pre_e.is_empty() && pre_e.all({ e => e.message.contains("live across pre/post-loop call with 6 callee-saved GPRs") })
+    assert !in_e.is_empty() && in_e.all({ e => e.message.contains("live across in-loop call with 6 callee-saved GPRs") })
+}
+
+priv fn mk_spill_info(name: str, line: u32, is_fp: bool, is_loop: bool, depth: u32, pinned: bool) -> SpilledVarInfo {
+    SpilledVarInfo {
+        name: name.clone()
+        span: mallow.diag.Span.new(0, 0, line, 3)
+        is_pinned: pinned
+        is_loop_var: is_loop
+        is_user_var: true
+        is_fp
+        across_call: false
+        across_in_loop_call: false
+        loop_depth: depth
+        live_regs: 14
+        avail_regs: 12
+        callee_saved_cap: 6
+    }
+}
+
+test "lowering checker: dedup_spilled_vars merges shadowed names per (name, is_fp) keeping hottest/earliest loop span" {
+    let raw: Vec<SpilledVarInfo> = [
+        mk_spill_info("ones", 10, false, false, 0, false),
+        mk_spill_info("ones", 50, false, true, 1, false),
+        mk_spill_info("ones", 35, false, true, 2, false),
+        mk_spill_info("ones", 20, false, true, 1, false),
+        mk_spill_info("ones", 15, true, true, 1, false),
+        mk_spill_info("tie", 40, false, true, 1, false),
+        mk_spill_info("tie", 25, false, true, 1, false),
+        mk_spill_info("tie", 12, false, false, 0, false),
+    ]
+    let deduped = dedup_spilled_vars(raw)
+    assert deduped.len() == 3
+    // GP `ones` merges all 4 shadowed entries and picks depth-2 hottest loop span at line 35.
+    assert deduped[0].name == "ones" && !deduped[0].is_fp && deduped[0].span.line == 35 && deduped[0].is_loop_var
+    // FP `ones` stays distinct from GP `ones`.
+    assert deduped[1].name == "ones" && deduped[1].is_fp && deduped[1].span.line == 15
+    // Equal loop depth ties pick the earliest loop span (line 25, NOT non-loop line 12 or later line 40).
+    assert deduped[2].name == "tie" && deduped[2].span.line == 25 && deduped[2].is_loop_var
+
+    // End-to-end: a proc with shadowed `lease ones` forced to spill in two separate loops emits EXACTLY ONE `ones` W0801!
+    let shadowed_src = """
+        target x86_64;
+        proc sink(x: u64) -> u64 { return x * 3 + 1; }
+        export proc dup_ones(buf: slice<u8>, seed: u64) -> u64 {
+          lease acc: u64 = 0;
+          if seed > 0 {
+            pin lease a0: u64 = seed + 1; pin lease a1: u64 = seed + 2; pin lease a2: u64 = seed + 3;
+            pin lease a3: u64 = seed + 4; pin lease a4: u64 = seed + 5; pin lease a5: u64 = seed + 6;
+            lease ones: u64 = seed + 7;
+            for i in 0..buf.len {
+              acc = acc + sink(u64(buf[i])) + a0 + a1 + a2 + a3 + a4 + a5 + ones;
+            }
+          }
+          if seed > 1 {
+            pin lease b0: u64 = seed + 11; pin lease b1: u64 = seed + 12; pin lease b2: u64 = seed + 13;
+            pin lease b3: u64 = seed + 14; pin lease b4: u64 = seed + 15; pin lease b5: u64 = seed + 16;
+            lease ones: u64 = seed + 17;
+            for j in 0..buf.len {
+              acc = acc + sink(u64(buf[j])) + b0 + b1 + b2 + b3 + b4 + b5 + ones;
+            }
+          }
+          return acc;
+        }
+        """
+    let r_sh = lc_check_src(shadowed_src, .X86_64)
+    assert r_sh.errors.is_empty()
+    let ones_warns = r_sh.warnings.filter { w => w.code == "W0801" && w.message.contains("'ones'") }
+    assert ones_warns.len() == 1
+    let ones_spills = r_sh.procs[1].spilled.filter { s => s.name == "ones" }
+    assert ones_spills.len() == 1
+}
+
+test "lowering checker: cross-file inline proc spans resolve to defining file for W0804 and W0801" {
+    // Reproduces `pserver.mlw::smooth_four` inlining `VecEnd()` (`vzeroupper;`) from `simd.mlw`.
+    let pad_lines = "\n".repeat(30)
+    let simd_src = "target x86_64(+avx2);${pad_lines}inline proc VecEnd() {\n  match target {\n    x86_64 => {\n      vzeroupper;\n    }\n    arm64 => {}\n  }\n}\n"
+    let pserver_src = """
+        target x86_64(+avx2);
+        import "simd.mlw";
+        export proc smooth_four(a: slice<u8>, b: slice<u8>) -> u32 {
+          if a.len < 32 || b.len < 32 { return 0; }
+          lease va: v256;
+          lease vb: v256;
+          vmovdqu va, [a.ptr + 0];
+          vmovdqu vb, [b.ptr + 0];
+          vpcmpeqb va, va, vb;
+          lease m: u32 = 0;
+          vpmovmskb m, va;
+          VecEnd();
+          return m;
+        }
+        """
+    let ws = mallow.verify.check_workspace_sources([
+        mallow.verify.WorkspaceSource { path: "gfx/pserver.mlw", src: pserver_src },
+        mallow.verify.WorkspaceSource { path: "gfx/simd.mlw", src: simd_src },
+    ], .Some(.X86_64))
+    assert ws.diags.is_empty()
+    let m0 = ws.modules[0]
+    let rep = check_module_lowering(m0.ir, m0.verify_report)
+    assert rep.warnings.len() == 1 && rep.warnings[0].code == "W0804"
+    let lines: Vec<str> = []
+    let matched: Set<str> = Set.new()
+    let _ = render_lowering_report(rep, LoweringCheckConfig {}, m0.path, m0.src, mut lines, mut matched, ws.source_files, true)
+    let text = std.text.join(lines, "\n")
+    // Line 34 of gfx/simd.mlw is `vzeroupper;` — must point to simd.mlw:34, NEVER pserver.mlw:34!
+    assert text.contains("--> gfx/simd.mlw:34:")
+    assert !text.contains("--> gfx/pserver.mlw:34:")
+
+    // Under `--strict-lowering`, source snippet also comes from gfx/simd.mlw (`vzeroupper;`).
+    let strict_lines: Vec<str> = []
+    let matched2: Set<str> = Set.new()
+    let failed = render_lowering_report(rep, LoweringCheckConfig { strict: true }, m0.path, m0.src, mut strict_lines, mut matched2, ws.source_files, true)
+    let strict_text = std.text.join(strict_lines, "\n")
+    assert failed
+    assert strict_text.contains("--> gfx/simd.mlw:34:") && strict_text.contains("vzeroupper;")
+
+    // Cross-file inline proc with a spilling loop variable (`W0801`) also points to the defining file!
+    let helper_src = "target x86_64;\n\n\n\n\ninline proc spill_body(buf: slice<u8>, seed: u64) -> u64 {\n  lease inl_k0: u64 = seed + 1;\n  lease inl_k1: u64 = seed + 2;\n  lease inl_k2: u64 = seed + 3;\n  lease inl_k3: u64 = seed + 4;\n  lease inl_k4: u64 = seed + 5;\n  lease inl_k5: u64 = seed + 6;\n  lease inl_k6: u64 = seed + 7;\n  lease inl_k7: u64 = seed + 8;\n  lease inl_k8: u64 = seed + 9;\n  lease inl_k9: u64 = seed + 10;\n  lease inl_k10: u64 = seed + 11;\n  lease inl_k11: u64 = seed + 12;\n  lease inl_k12: u64 = seed + 13;\n  lease pc: u64 = 0;\n  while pc < buf.len {\n    lease b: u64 = u64(buf[pc]);\n    inl_k0 = inl_k0 ^ (b + 1);\n    inl_k1 = inl_k1 ^ (b + 2);\n    inl_k2 = inl_k2 ^ (b + 3);\n    inl_k3 = inl_k3 ^ (b + 4);\n    inl_k4 = inl_k4 ^ (b + 5);\n    inl_k5 = inl_k5 ^ (b + 6);\n    inl_k6 = inl_k6 ^ (b + 7);\n    inl_k7 = inl_k7 ^ (b + 8);\n    inl_k8 = inl_k8 ^ (b + 9);\n    inl_k9 = inl_k9 ^ (b + 10);\n    inl_k10 = inl_k10 ^ (b + 11);\n    inl_k11 = inl_k11 ^ (b + 12);\n    inl_k12 = inl_k12 ^ (b + 13);\n    pc += 1;\n  }\n  return pc + inl_k0 + inl_k1 + inl_k2 + inl_k3 + inl_k4 + inl_k5 + inl_k6 + inl_k7 + inl_k8 + inl_k9 + inl_k10 + inl_k11 + inl_k12;\n}\n"
+    let caller_src = "target x86_64;\nimport \"helper.mlw\";\nexport proc call_spill(buf: slice<u8>, seed: u64) -> u64 {\n  return spill_body(buf, seed);\n}\n"
+    let ws2 = mallow.verify.check_workspace_sources([
+        mallow.verify.WorkspaceSource { path: "app/caller.mlw", src: caller_src },
+        mallow.verify.WorkspaceSource { path: "app/helper.mlw", src: helper_src },
+    ], .Some(.X86_64))
+    assert ws2.diags.is_empty()
+    let rep2 = check_module_lowering(ws2.modules[0].ir, ws2.modules[0].verify_report)
+    assert rep2.warnings.any({ w => w.code == "W0801" })
+    let w_lines: Vec<str> = []
+    let w_matched: Set<str> = Set.new()
+    let _ = render_lowering_report(rep2, LoweringCheckConfig {}, ws2.modules[0].path, ws2.modules[0].src, mut w_lines, mut w_matched, ws2.source_files, true)
+    let saw_helper_var = false
+    for wl in w_lines {
+        if wl.contains("'inl_k") {
+            saw_helper_var = true
+            assert wl.contains("--> app/helper.mlw:")
+            assert !wl.contains("--> app/caller.mlw:")
+        }
+    }
+    assert saw_helper_var
 }
 
 priv fn lc_run_cli(bin: str, args: Vec<str>, expected: u8) -> std.sys.Output
@@ -539,18 +798,18 @@ test "lowering checker CLI: mallow check and mallow build enforce contracts, fla
             }
             """)?
         let rep_all = lc_run_cli(bin, ["check", "--lowering-report", fast_file.clone()], 0)?
-        assert rep_all.stderr.contains("lowering: helper (x86_64):")
-        assert rep_all.stderr.contains("lowering: js_leaf (x86_64): stack=0B, spills=0, loop_spills=0, bounds_elided=1/1, jump_tables=1(span=4), vzeroupper=0")
+        assert rep_all.stderr.contains("lowering: $fast_file: helper (x86_64):")
+        assert rep_all.stderr.contains("lowering: $fast_file: js_leaf (x86_64): stack=0B, spills=0, loop_spills=0, bounds_elided=1/1, jump_tables=1(span=4), vzeroupper=0")
 
         let rep_one = lc_run_cli(bin, ["check", "--report-proc", "js_leaf", fast_file.clone()], 0)?
-        assert !rep_one.stderr.contains("lowering: helper")
-        assert rep_one.stderr.contains("lowering: js_leaf (x86_64):")
+        assert !rep_one.stderr.contains("helper (x86_64):")
+        assert rep_one.stderr.contains("lowering: $fast_file: js_leaf (x86_64):")
 
         // Verify `--report-proc` lists `spilled=[...]` and `unelided=[...]` when non-zero!
         let detail_file = "$dir/detail.mlw"
         std.sys.write_text(detail_file, pressure_loop_src("x86_64", 13, false, false, false))?
-        let rep_spill = lc_run_cli(bin, ["check", "--report-proc", "hot_loop", detail_file], 0)?
-        assert rep_spill.stderr.contains("lowering: hot_loop (x86_64):") && rep_spill.stderr.contains("spilled=[")
+        let rep_spill = lc_run_cli(bin, ["check", "--report-proc", "hot_loop", detail_file.clone()], 0)?
+        assert rep_spill.stderr.contains("lowering: $detail_file: hot_loop (x86_64):") && rep_spill.stderr.contains("spilled=[")
         assert rep_spill.stderr.contains("warning[W0801]:")
 
         let unel_file = "$dir/unel.mlw"
@@ -576,8 +835,8 @@ test "lowering checker CLI: mallow check and mallow build enforce contracts, fla
         assert bld_arm.stderr.contains("error[E0802]:") && !std.sys.Fs.exists(arm_obj)?
 
         let fast_obj = "$dir/fast.o"
-        let bld_fast = lc_run_cli(bin, ["build", "--strict-lowering", "--report-proc", "js_leaf", "--deny-unsafe", "--emit", "elf", "-o", fast_obj.clone(), fast_file], 0)?
-        assert bld_fast.stderr.contains("lowering: js_leaf (x86_64): stack=0B, spills=0, loop_spills=0, bounds_elided=1/1, jump_tables=1(span=4), vzeroupper=0")
+        let bld_fast = lc_run_cli(bin, ["build", "--strict-lowering", "--report-proc", "js_leaf", "--deny-unsafe", "--emit", "elf", "-o", fast_obj.clone(), fast_file.clone()], 0)?
+        assert bld_fast.stderr.contains("lowering: $fast_file: js_leaf (x86_64): stack=0B, spills=0, loop_spills=0, bounds_elided=1/1, jump_tables=1(span=4), vzeroupper=0")
         let bytes = std.sys.Fs.read(fast_obj)?
         run_object(bytes, """
             extern uint64_t js_leaf(const uint64_t *ops, uint64_t len);
@@ -587,5 +846,99 @@ test "lowering checker CLI: mallow check and mallow build enforce contracts, fla
                 return js_leaf(ops, 5) == 149 ? 0 : 1;
             }
             """)?
+
+        // 4. Multi-file `--lowering-root-only`, `<filename>:` disambiguation, and hard errors in deps.
+        let dep_warn = "$dir/dep_warn.mlw"
+        std.sys.write_text(dep_warn, """
+            target x86_64;
+            proc month_of(op: u64) -> u64 {
+              lease r: u64 = 0;
+              match op {
+                0 => { r = 1; }
+                1 => { r = 2; }
+                2 => { r = 3; }
+                9000 => { r = 4; }
+                _ => { r = 5; }
+              }
+              return r;
+            }
+            export proc dep_entry(op: u64) -> u64 { return month_of(op); }
+            """)?
+        let root_mod = "$dir/root_mod.mlw"
+        std.sys.write_text(root_mod, """
+            target x86_64;
+            import "dep_warn.mlw";
+            proc month_of(op: u64) -> u64 {
+              lease r: u64 = 0;
+              match op {
+                0 => { r = 10; }
+                1 => { r = 20; }
+                2 => { r = 30; }
+                7000 => { r = 40; }
+                _ => { r = 50; }
+              }
+              return r;
+            }
+            export proc root_entry(op: u64) -> u64 { return month_of(op) + dep_entry(op); }
+            """)?
+        // Default: both files' `month_of` lines (disambiguated by filename) and both warnings appear.
+        let ws_all = lc_run_cli(bin, ["check", "--lowering-report", root_mod.clone()], 0)?
+        assert ws_all.stderr.contains("lowering: $root_mod: month_of (x86_64):")
+        assert ws_all.stderr.contains("lowering: $dep_warn: month_of (x86_64):")
+        assert ws_all.stderr.contains("--> $root_mod:") && ws_all.stderr.contains("--> $dep_warn:")
+
+        // `--lowering-root-only` on check and build: only root report lines and root warnings appear.
+        let ws_root = lc_run_cli(bin, ["check", "--lowering-report", "--lowering-root-only", root_mod.clone()], 0)?
+        assert ws_root.stderr.contains("lowering: $root_mod: month_of (x86_64):")
+        assert !ws_root.stderr.contains("lowering: $dep_warn:")
+        assert ws_root.stderr.contains("--> $root_mod:") && !ws_root.stderr.contains("--> $dep_warn:")
+
+        let root_obj = "$dir/root_mod.o"
+        let bld_root = lc_run_cli(bin, ["build", "--lowering-report", "--lowering-root-only", "--emit", "elf", "-o", root_obj.clone(), root_mod.clone()], 0)?
+        assert bld_root.stderr.contains("lowering: $root_mod: root_entry (x86_64):")
+        assert !bld_root.stderr.contains("lowering: $dep_warn:")
+        assert !bld_root.stderr.contains("--> $dep_warn:") && std.sys.Fs.exists(root_obj)?
+
+        // Hard error (E0803) inside imported dep STILL fails under `--lowering-root-only` on check and build!
+        let dep_err = "$dir/dep_err.mlw"
+        std.sys.write_text(dep_err, """
+            target x86_64;
+            export proc bad_dep(s: slice<u8>, idx: u64) -> u8 no_bounds_checks {
+              check idx < s.len;
+              return s[idx];
+            }
+            """)?
+        let root_clean = "$dir/root_clean.mlw"
+        std.sys.write_text(root_clean, """
+            target x86_64;
+            import "dep_err.mlw";
+            export proc call_dep(s: slice<u8>, idx: u64) -> u8 { return bad_dep(s, idx); }
+            """)?
+        let chk_dep_err = lc_run_cli(bin, ["check", "--lowering-root-only", root_clean.clone()], 1)?
+        assert chk_dep_err.stderr.contains("error[E0803]:") && chk_dep_err.stderr.contains("--> $dep_err:")
+        let dep_err_obj = "$dir/root_clean.o"
+        let bld_dep_err = lc_run_cli(bin, ["build", "--lowering-root-only", "--emit", "elf", "-o", dep_err_obj.clone(), root_clean], 1)?
+        assert bld_dep_err.stderr.contains("error[E0803]:") && !std.sys.Fs.exists(dep_err_obj)?
+
+        // 5. Cross-file inlined W0804 through CLI points to the defining file (`simd.mlw`), never the caller file!
+        let cli_simd = "$dir/cli_simd.mlw"
+        std.sys.write_text(cli_simd, "target x86_64(+avx2);\n\n\n\n\ninline proc VecEnd() {\n  vzeroupper;\n}\n")?
+        let cli_caller = "$dir/cli_caller.mlw"
+        std.sys.write_text(cli_caller, """
+            target x86_64(+avx2);
+            import "cli_simd.mlw";
+            export proc short_leaf(a: slice<u8>, b: slice<u8>) -> u32 {
+              if a.len < 32 || b.len < 32 { return 0; }
+              lease va: v256; lease vb: v256;
+              vmovdqu va, [a.ptr + 0]; vmovdqu vb, [b.ptr + 0];
+              vpcmpeqb va, va, vb;
+              lease m: u32 = 0; vpmovmskb m, va;
+              VecEnd();
+              return m;
+            }
+            """)?
+        let chk_vz = lc_run_cli(bin, ["check", cli_caller.clone()], 0)?
+        assert chk_vz.stderr.contains("warning[W0804]:") && chk_vz.stderr.contains("--> $cli_simd:7:")
+        assert !chk_vz.stderr.contains("--> $cli_caller:7:")
     }
 }

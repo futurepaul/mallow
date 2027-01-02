@@ -30,6 +30,7 @@ pub struct ExpandResult {
 }
 
 priv const MAX_EXPANDED_STMTS: u32 = 100000
+priv const MAX_MODULE_EXPANDED_STMTS: u32 = 1000000
 // Blocks, `comptime` iterations and inline calls inside one another.
 priv const MAX_NESTING: u32 = 128
 priv const MAX_COMPTIME_ITERS: u32 = 65536
@@ -49,6 +50,10 @@ priv struct Expander {
     diags: Vec<mallow.diag.Diag>
     next_hygiene: u32
     expanded_stmts: u32
+    module_expanded_stmts: u32 = 0
+    current_proc: str = ""
+    proc_limit_reported: bool = false
+    module_limit_reported: bool = false
     // Parameter modes of every procedure, by procedure and parameter index.
     modes: Vec<Vec<ParamMode>> = []
     // Module constants and data that the current procedure shadows with a local.
@@ -122,8 +127,12 @@ pub fn expand_module(move m: Module, target: TargetArch) -> ExpandResult {
         ex.ordered = ex.module.procs.any({ pr => pr.params.any({ p => p.is_volatile }) })
         let proc_count = ex.module.procs.len()
         for i in 0..proc_count {
+            if ex.module_limit_reported { break }
             if !(ex.module.procs[i].kind is .Inline) {
                 let body = ex.module.procs[i].body.clone()
+                ex.expanded_stmts = 0
+                ex.proc_limit_reported = false
+                ex.current_proc = ex.module.procs[i].name.clone()
                 ex.shadowed = Set.new()
                 for p in ex.module.procs[i].params { shadow_const(mut ex, p.name) }
                 shadow_consts(mut ex, body)
@@ -982,24 +991,53 @@ priv fn find_inline_proc(m: Module, name: str) -> Option<u64> {
     .None
 }
 
+priv fn report_expansion_limit(mut ex: Expander, sp: mallow.diag.Span, module_limit: bool) {
+    if module_limit {
+        if !ex.module_limit_reported {
+            ex.module_limit_reported = true
+            ex.diags.push(mallow.diag.Diag.at(
+                "E0204",
+                sp,
+                "module expansion size limit exceeded ($MAX_MODULE_EXPANDED_STMTS statements)"
+            ))
+        }
+    } else if !ex.proc_limit_reported {
+        ex.proc_limit_reported = true
+        let what = if !ex.current_proc.is_empty() {
+            "expansion size limit exceeded in '${ex.current_proc}' ($MAX_EXPANDED_STMTS statements)"
+        } else {
+            "expansion size limit exceeded ($MAX_EXPANDED_STMTS statements)"
+        }
+        ex.diags.push(mallow.diag.Diag.at("E0204", sp, what))
+    }
+}
+
 priv fn expand_stmts(mut ex: Expander, stmts: Vec<StmtId>, depth: u32) -> Vec<StmtId> {
     let out: Vec<StmtId> = []
-    if depth > MAX_NESTING || ex.expanded_stmts >= MAX_EXPANDED_STMTS {
+    if depth > MAX_NESTING {
         if !stmts.is_empty() && ex.diags.len() < 64 {
             let sp = ex.module.stmts[stmts[0].idx.to_u64()].span
-            let what = if depth > MAX_NESTING { "blocks and inline calls nest more than $MAX_NESTING deep" } else { "expansion size limit exceeded" }
-            ex.diags.push(mallow.diag.Diag.at("E0204", sp, what))
+            ex.diags.push(mallow.diag.Diag.at("E0204", sp, "blocks and inline calls nest more than $MAX_NESTING deep"))
+        }
+        return out
+    }
+    if ex.expanded_stmts >= MAX_EXPANDED_STMTS || ex.module_expanded_stmts >= MAX_MODULE_EXPANDED_STMTS {
+        if !stmts.is_empty() {
+            let sp = ex.module.stmts[stmts[0].idx.to_u64()].span
+            report_expansion_limit(mut ex, sp, ex.module_expanded_stmts >= MAX_MODULE_EXPANDED_STMTS)
         }
         return out
     }
     for sid in stmts {
         ex.expanded_stmts += 1
-        if ex.expanded_stmts >= MAX_EXPANDED_STMTS {
+        ex.module_expanded_stmts += 1
+        if ex.expanded_stmts >= MAX_EXPANDED_STMTS || ex.module_expanded_stmts >= MAX_MODULE_EXPANDED_STMTS {
             let sp = ex.module.stmts[sid.idx.to_u64()].span
-            ex.diags.push(mallow.diag.Diag.at("E0204", sp, "expansion size limit exceeded"))
+            report_expansion_limit(mut ex, sp, ex.module_expanded_stmts >= MAX_MODULE_EXPANDED_STMTS)
             break
         }
         expand_one_stmt(mut ex, sid, depth, mut out)
+        if ex.proc_limit_reported || ex.module_limit_reported { break }
     }
     out
 }
@@ -1135,6 +1173,7 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
                     let lit = ex.module.add_expr(Expr { kind: .IntLit { value: cur.to_u64(), raw: "$cur" }, span: sp })
                     subst.insert(var.clone(), lit)
                     out.append_move(expand_iteration(mut ex, body, subst, depth))
+                    if ex.proc_limit_reported || ex.module_limit_reported { break }
                     cur += 1
                     iters += 1
                 }
@@ -1155,6 +1194,7 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
                         subst.insert(var.clone(), item)
                     }
                     out.append_move(expand_iteration(mut ex, body, subst, depth))
+                    if ex.proc_limit_reported || ex.module_limit_reported { break }
                     idx += 1
                 }
             }

@@ -21,6 +21,7 @@ pub struct LoweringCheckConfig {
     pub suppress_warnings: bool = false
     pub report_all: bool = false
     pub report_procs: Vec<str> = []
+    pub root_only: bool = false
 }
 
 /// One variable or expression value that register allocation placed in a stack slot.
@@ -32,6 +33,8 @@ pub struct SpilledVarInfo {
     pub is_user_var: bool
     pub is_fp: bool
     pub across_call: bool
+    pub across_in_loop_call: bool = false
+    pub loop_depth: u32 = 0
     pub live_regs: u32
     pub avail_regs: u32
     pub callee_saved_cap: u32
@@ -97,6 +100,102 @@ pub fn lowering_clean_name(name: str) -> str {
     rest
 }
 
+// Maximum natural loop depth at which each virtual register is directly read or written
+// (either in a loop block op or on an in-loop edge move). Passthrough values untouched
+// inside every loop stay at depth 0.
+priv fn compute_vreg_loop_depths(flow: RegFlow, depths: Vec<u32>) -> Vec<u32> {
+    let max_depth: Vec<u32> = Vec.filled(flow.vregs.to_u64(), 0u32)
+    let nb = std.num.min(flow.blocks.len(), depths.len())
+    for bi in 0..nb {
+        let d = depths[bi]
+        if d == 0 { continue }
+        let (o0, o1) = flow.block_ops(bi)
+        for oi in o0..o1 {
+            let (r0, r1) = flow.op_refs(oi)
+            for r in r0..r1 {
+                match flow.refs[r] {
+                    .Use(v) | .Def(v) => {
+                        let vi = v.to_u64()
+                        if vi < max_depth.len() && d > max_depth[vi] { max_depth[vi] = d }
+                    }
+                    .Copy { dst, src } => {
+                        let di = dst.to_u64()
+                        if di < max_depth.len() && d > max_depth[di] { max_depth[di] = d }
+                        let si = src.to_u64()
+                        if si < max_depth.len() && d > max_depth[si] { max_depth[si] = d }
+                    }
+                    .Dropped => {}
+                }
+            }
+        }
+    }
+    for ei in 0..flow.edges.len() {
+        let from = flow.edges[ei].from
+        let to = flow.edges[ei].to
+        if from >= depths.len() || to >= depths.len() { continue }
+        let d = std.num.min(depths[from], depths[to])
+        if d == 0 { continue }
+        let (m0, m1) = flow.edge_moves(ei)
+        for k in m0..m1 {
+            let (dst, src) = flow.moves[k]
+            let di = dst.to_u64()
+            if di < max_depth.len() && d > max_depth[di] { max_depth[di] = d }
+            let si = src.to_u64()
+            if si < max_depth.len() && d > max_depth[si] { max_depth[si] = d }
+        }
+        if ei < flow.edge_defs.len() {
+            for dst in flow.edge_defs[ei] {
+                let di = dst.to_u64()
+                if di < max_depth.len() && d > max_depth[di] { max_depth[di] = d }
+            }
+        }
+    }
+    max_depth
+}
+
+// Virtual registers live across at least one call located inside a natural loop block.
+priv fn compute_in_loop_call_live(flow: RegFlow, live: RegLiveness, depths: Vec<u32>) -> Set<u32> {
+    let across: Set<u32> = Set.new()
+    if live.across_calls.is_empty() || live.words == 0 { return across }
+    let nb = std.num.min(flow.blocks.len(), depths.len())
+    for bi in 0..nb {
+        if depths[bi] == 0 { continue }
+        let (o0, o1) = flow.block_ops(bi)
+        let block_has_call = for oi in o0..o1 {
+            if flow.ops[oi].call { break true }
+        } else {
+            false
+        }
+        if !block_has_call { continue }
+        let cur: Set<u32> = Set.new()
+        for w in 0..live.words {
+            let bits = live.live_out[bi * live.words + w]
+            while bits != 0 {
+                let _ = cur.insert((w * 64).to_u32() + bits.trailing_zeros().to_u32())
+                bits &= bits - 1
+            }
+        }
+        let oi = o1
+        while oi > o0 {
+            oi -= 1
+            let (start, end) = flow.op_refs(oi)
+            if flow.ops[oi].call {
+                for r in start..end {
+                    if flow.refs[r] is .Def(d) | .Copy { dst: d, .. } { let _ = cur.remove(d) }
+                }
+                for v in cur.items_view() { let _ = across.insert(v) }
+            }
+            for r in start..end {
+                if flow.refs[r] is .Def(d) | .Copy { dst: d, .. } { let _ = cur.remove(d) }
+            }
+            for r in start..end {
+                if flow.refs[r] is .Use(u) | .Copy { src: u, .. } { let _ = cur.insert(u) }
+            }
+        }
+    }
+    across
+}
+
 /// Record spilled virtual registers from one completed bank allocation (x86-64 or ARM64).
 pub fn collect_bank_spills(
     pr: mallow.ir.IrProc,
@@ -111,6 +210,9 @@ pub fn collect_bank_spills(
     mut out: Vec<SpilledVarInfo>
 ) {
     let nb = flow.blocks.len()
+    let depths = if flow.loop_depths.len() == nb { flow.loop_depths.clone() } else { compute_loop_info(pr).0 }
+    let vreg_loop_depth = compute_vreg_loop_depths(flow, depths)
+    let in_loop_call_live = compute_in_loop_call_live(flow, live, depths)
     for (val_idx, vreg, is_aux) in vregs {
         if vreg.to_u64() >= alloc.homes.len() { continue }
         if !(alloc.homes[vreg.to_u64()] is .Slot(_)) { continue }
@@ -125,12 +227,15 @@ pub fn collect_bank_spills(
         } else {
             base
         }
-        let is_loop_var = for bi in 0..std.num.min(nb, loop_headers.len()) {
+        let ref_depth = if vreg.to_u64() < vreg_loop_depth.len() { vreg_loop_depth[vreg.to_u64()] } else { 0u32 }
+        let live_at_header = for bi in 0..std.num.min(nb, loop_headers.len()) {
             if loop_headers[bi] && reg_live_at_block_entry(flow, live, bi, vreg) { break true }
         } else {
             false
         }
+        let is_loop_var = live_at_header && ref_depth > 0
         let across_call = live.across_calls.contains(vreg)
+        let across_in_loop_call = across_call && in_loop_call_live.contains(vreg)
         let peak = if vreg.to_u64() < alloc.peak_live.len() { alloc.peak_live[vreg.to_u64()] } else { 0u32 }
         let avail = if across_call { callee_cap } else { caller_cap + callee_cap }
         let span = if vm.decl_span.line > 0 { vm.decl_span } else { pr.span }
@@ -142,6 +247,8 @@ pub fn collect_bank_spills(
             is_user_var: vm.is_user_var
             is_fp
             across_call
+            across_in_loop_call
+            loop_depth: ref_depth
             live_regs: std.num.max(1u32, peak)
             avail_regs: avail
             callee_saved_cap: callee_cap
@@ -149,17 +256,34 @@ pub fn collect_bank_spills(
     }
 }
 
-/// Deduplicate spilled SSA versions that share the same source variable, declaration line, and bank.
+priv fn spill_span_better(cand: SpilledVarInfo, cur: SpilledVarInfo) -> bool {
+    if cand.is_pinned != cur.is_pinned { return cand.is_pinned }
+    if cand.is_loop_var != cur.is_loop_var { return cand.is_loop_var }
+    if cand.loop_depth != cur.loop_depth { return cand.loop_depth > cur.loop_depth }
+    if cand.span.line == 0 { return false }
+    if cur.span.line == 0 { return true }
+    if cand.span.source_id != cur.span.source_id { return cand.span.source_id < cur.span.source_id }
+    if cand.span.line != cur.span.line { return cand.span.line < cur.span.line }
+    cand.span.col < cur.span.col
+}
+
+/// Deduplicate spilled SSA versions and shadowed declarations sharing the same `(name, is_fp)` in a proc,
+/// retaining the pinned / hottest / earliest loop span.
 pub fn dedup_spilled_vars(raw: Vec<SpilledVarInfo>) -> Vec<SpilledVarInfo> {
     let out: Vec<SpilledVarInfo> = []
     let index: Map<str, u64> = Map.new()
     for s in raw {
-        let key = "${s.name}:${s.span.line}:${if s.is_fp { "fp" } else { "gp" }}"
+        let key = "${s.name}:${if s.is_fp { "fp" } else { "gp" }}"
         if index.get_cloned(key) is .Some(pos) {
+            if spill_span_better(s, out[pos]) {
+                out[pos].span = s.span
+            }
+            if s.loop_depth > out[pos].loop_depth { out[pos].loop_depth = s.loop_depth }
             if s.is_pinned { out[pos].is_pinned = true }
             if s.is_loop_var { out[pos].is_loop_var = true }
             if s.is_user_var { out[pos].is_user_var = true }
             if s.across_call { out[pos].across_call = true }
+            if s.across_in_loop_call { out[pos].across_in_loop_call = true }
             if s.live_regs > out[pos].live_regs { out[pos].live_regs = s.live_regs }
             if s.avail_regs < out[pos].avail_regs { out[pos].avail_regs = s.avail_regs }
         } else {
@@ -206,6 +330,28 @@ pub fn build_x86_telemetry(
 
 priv fn bank_label(is_fp: bool) -> str {
     if is_fp { "FP regs" } else { "GPRs" }
+}
+
+priv fn format_spill_detail_err(sv: SpilledVarInfo, has_loop: bool, bank: str) -> str {
+    if !sv.across_call {
+        "${sv.live_regs} live $bank"
+    } else if sv.across_in_loop_call {
+        "${sv.live_regs} live $bank, live across in-loop call with ${sv.callee_saved_cap} callee-saved $bank"
+    } else if has_loop {
+        "${sv.live_regs} live $bank, live across pre/post-loop call with ${sv.callee_saved_cap} callee-saved $bank"
+    } else {
+        "${sv.live_regs} live $bank, live across call with ${sv.callee_saved_cap} callee-saved $bank"
+    }
+}
+
+priv fn format_spill_detail_warn(sv: SpilledVarInfo, bank: str) -> str {
+    if !sv.across_call {
+        "${sv.live_regs} live $bank"
+    } else if sv.across_in_loop_call {
+        "${sv.live_regs} live $bank; across in-loop call (${sv.callee_saved_cap} callee-saved $bank)"
+    } else {
+        "${sv.live_regs} live $bank; across pre/post-loop call (${sv.callee_saved_cap} callee-saved $bank)"
+    }
 }
 
 priv fn format_span_text(note: mallow.ir.MatchLoweringNote) -> str {
@@ -381,11 +527,7 @@ pub fn check_module_lowering(
             if sv.is_loop_var { loop_spills += 1 }
             let bank = bank_label(sv.is_fp)
             if sv.is_pinned {
-                let detail = if sv.across_call {
-                    "${sv.live_regs} live $bank, live across call with ${sv.callee_saved_cap} callee-saved $bank"
-                } else {
-                    "${sv.live_regs} live $bank"
-                }
+                let detail = format_spill_detail_err(sv, tele.has_loop, bank)
                 errors.push(mallow.diag.Diag.with_help(
                     "E0801",
                     sv.span,
@@ -394,11 +536,7 @@ pub fn check_module_lowering(
                 ))
             }
             if pr.no_spill {
-                let detail = if sv.across_call {
-                    "${sv.live_regs} live $bank, live across call with ${sv.callee_saved_cap} callee-saved $bank"
-                } else {
-                    "${sv.live_regs} live $bank"
-                }
+                let detail = format_spill_detail_err(sv, tele.has_loop, bank)
                 errors.push(mallow.diag.Diag.with_help(
                     "E0802",
                     sv.span,
@@ -406,11 +544,7 @@ pub fn check_module_lowering(
                     "reduce register pressure in '${pr.name}' or remove `no_spill`"
                 ))
             } else if !sv.is_pinned && sv.is_loop_var {
-                let detail = if sv.across_call {
-                    "${sv.live_regs} live $bank; across call"
-                } else {
-                    "${sv.live_regs} live $bank"
-                }
+                let detail = format_spill_detail_warn(sv, bank)
                 warnings.push(mallow.diag.Diag.at(
                     "W0801",
                     sv.span,
@@ -504,7 +638,7 @@ pub fn x86_module_telemetry(xm: X86Module) -> Map<str, LoweringProcTelemetry> {
 }
 
 /// Format one concise lowering summary line for `--lowering-report` / `--report-proc <name>`.
-pub fn format_lowering_proc_line(p: LoweringProcSummary) -> str {
+pub fn format_lowering_proc_line(p: LoweringProcSummary, filename: str = "") -> str {
     let jt_s = if p.jump_table_spans.is_empty() {
         "0"
     } else {
@@ -512,7 +646,8 @@ pub fn format_lowering_proc_line(p: LoweringProcSummary) -> str {
         for sp in p.jump_table_spans { parts.push("span=$sp") }
         "${p.jump_table_spans.len()}(${std.text.join(parts, ",")})"
     }
-    let line = "lowering: ${p.name} (${p.target.name()}): stack=${p.stack_bytes}B, spills=${p.spill_count}, loop_spills=${p.loop_spill_count}, bounds_elided=${p.bounds_elided}/${p.bounds_total}, jump_tables=$jt_s, vzeroupper=${p.vzeroupper_count}"
+    let file_prefix = if filename.is_empty() { "" } else { "$filename: " }
+    let line = "lowering: ${file_prefix}${p.name} (${p.target.name()}): stack=${p.stack_bytes}B, spills=${p.spill_count}, loop_spills=${p.loop_spill_count}, bounds_elided=${p.bounds_elided}/${p.bounds_total}, jump_tables=$jt_s, vzeroupper=${p.vzeroupper_count}"
     if !p.spilled.is_empty() {
         let items: Vec<str> = []
         for sv in p.spilled { items.push("${sv.name}@L${sv.span.line}") }
@@ -541,6 +676,19 @@ pub fn format_lowering_warning(d: mallow.diag.Diag, filename: str) -> str {
     out
 }
 
+priv fn resolve_diag_source(
+    d: mallow.diag.Diag,
+    filename: str,
+    source: str,
+    source_files: Vec<mallow.verify.WorkspaceSource>
+) -> (str, str) {
+    if d.source_id > 0 && d.source_id.to_u64() <= source_files.len() {
+        let sf = source_files[(d.source_id - 1).to_u64()]
+        return (sf.path.clone(), sf.src.clone())
+    }
+    (filename.clone(), source.clone())
+}
+
 /// Render all diagnostics and requested report lines for one module; returns `true` if hard errors occurred.
 pub fn render_lowering_report(
     rep: LoweringCheckReport,
@@ -548,26 +696,36 @@ pub fn render_lowering_report(
     filename: str,
     source: str,
     mut lines_out: Vec<str>,
-    mut matched_procs: Set<str>
+    mut matched_procs: Set<str>,
+    source_files: Vec<mallow.verify.WorkspaceSource> = [],
+    is_root: bool = true
 ) -> bool {
-    for p in rep.procs {
-        let show = cfg.report_all || cfg.report_procs.contains(p.name)
-        if show {
-            let _ = matched_procs.insert(p.name.clone())
-            lines_out.push(format_lowering_proc_line(p))
+    let show_reports_and_warnings = is_root || !cfg.root_only
+    if show_reports_and_warnings {
+        for p in rep.procs {
+            let show = cfg.report_all || cfg.report_procs.contains(p.name)
+            if show {
+                let _ = matched_procs.insert(p.name.clone())
+                lines_out.push(format_lowering_proc_line(p, filename))
+            }
         }
     }
     for e in rep.errors {
-        lines_out.push(mallow.diag.format_diag(e, filename, source).trim_end().clone())
+        let (f, s) = resolve_diag_source(e, filename, source, source_files)
+        lines_out.push(mallow.diag.format_diag(e, f, s).trim_end().clone())
     }
-    if cfg.strict {
-        for w in rep.warnings {
-            lines_out.push(mallow.diag.format_diag(w, filename, source).trim_end().clone())
-        }
-    } else if !cfg.suppress_warnings {
-        for w in rep.warnings {
-            lines_out.push(format_lowering_warning(w, filename).trim_end().clone())
+    if show_reports_and_warnings {
+        if cfg.strict {
+            for w in rep.warnings {
+                let (f, s) = resolve_diag_source(w, filename, source, source_files)
+                lines_out.push(mallow.diag.format_diag(w, f, s).trim_end().clone())
+            }
+        } else if !cfg.suppress_warnings {
+            for w in rep.warnings {
+                let (f, _) = resolve_diag_source(w, filename, source, source_files)
+                lines_out.push(format_lowering_warning(w, f).trim_end().clone())
+            }
         }
     }
-    rep.has_hard_errors(cfg.strict)
+    rep.has_hard_errors(cfg.strict && show_reports_and_warnings)
 }

@@ -67,6 +67,42 @@ pub fn Diag.with_help(code: str, span: Span, message: str, help: str) -> Diag {
     }
 }
 
+priv const DIAG_MAX_LINE_LEN: u64 = 200
+priv const DIAG_WINDOW_LEN: u64 = 160
+
+priv fn format_source_snippet(line_str: str, col: u32) -> (str, u64) {
+    let bytes = std.bytes.of_str(line_str)
+    let total = bytes.len()
+    let col_idx = if col > 1 { (col - 1).to_u64() } else { 0u64 }
+    if total <= DIAG_MAX_LINE_LEN {
+        return (line_str.clone(), col_idx)
+    }
+    let focus = if col_idx < total { col_idx } else { total }
+    let half = DIAG_WINDOW_LEN / 2
+    let start = if focus > half { focus - half } else { 0u64 }
+    let end = start + DIAG_WINDOW_LEN
+    if end > total {
+        end = total
+        start = if end > DIAG_WINDOW_LEN { end - DIAG_WINDOW_LEN } else { 0u64 }
+    }
+    while start > 0 && (bytes[start] & 0xC0u8) == 0x80u8 {
+        start -= 1
+    }
+    while end < total && (bytes[end] & 0xC0u8) == 0x80u8 {
+        end += 1
+    }
+    let has_prefix = start > 0
+    let has_suffix = end < total
+    let slice_v: view str = line_str[start..end]
+    let shown: str = ""
+    if has_prefix { shown.push("...") }
+    shown.push(slice_v)
+    if has_suffix { shown.push("...") }
+    let prefix_len: u64 = if has_prefix { 3 } else { 0 }
+    let caret_off = prefix_len + (if focus >= start { focus - start } else { 0u64 })
+    (shown, caret_off)
+}
+
 /// Format a diagnostic with source snippet and optional help note.
 pub fn format_diag(d: Diag, filename: str, source: str) -> str {
     let out: str = "error[${d.code}]: ${d.message}\n  --> $filename:${d.line}:${d.col}\n"
@@ -74,11 +110,11 @@ pub fn format_diag(d: Diag, filename: str, source: str) -> str {
         let lines = source.lines()
         let idx = (d.line - 1).to_u64()
         if idx < lines.len() {
-            let line_str = lines[idx]
+            let (snippet, caret_off) = format_source_snippet(lines[idx], d.col)
             let gutter = "${d.line}"
             let pad = repeat_char(" ", gutter.len())
-            let col_pad = if d.col > 1 { repeat_char(" ", (d.col - 1).to_u64()) } else { "" }
-            out.push(" $pad |\n $gutter | $line_str\n $pad | $col_pad^\n")
+            let col_pad = if caret_off > 0 { repeat_char(" ", caret_off) } else { "" }
+            out.push(" $pad |\n $gutter | $snippet\n $pad | $col_pad^\n")
         }
     }
     if !d.help.is_empty() {

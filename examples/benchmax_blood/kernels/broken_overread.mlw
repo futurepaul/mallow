@@ -1,0 +1,119 @@
+target x86_64(+avx2, +bmi2, +avx512f, +avx512bw, +pclmulqdq);
+
+// Deliberately broken 1-line mutation of `csv_scan_avx512.mlw`:
+// The tail load drops `{km} {z}`, reading 64 bytes when only `rem < 64` remain.
+// Mallow refuses this build with `E0341` before emitting any `.o` file.
+inline proc scan_block64(
+  z0: v512,
+  v_quote: v256,
+  v_comma: v256,
+  v_nl: v256,
+  v_ones: v128,
+  mut carry: u64,
+) -> u64 {
+  lease h0: v256;
+  lease qlo: v256;
+  lease qhi: v256;
+  lease slo: v256;
+  lease shi: v256;
+  lease tlo: v256;
+  lease thi: v256;
+  lease vq: v128;
+
+  vextracti64x4 h0, z0, 1;
+  vpcmpeqb qlo, ymm (z0), v_quote;
+  vpcmpeqb qhi, h0, v_quote;
+  vpcmpeqb slo, ymm (z0), v_comma;
+  vpcmpeqb shi, h0, v_comma;
+  vpcmpeqb tlo, ymm (z0), v_nl;
+  vpcmpeqb thi, h0, v_nl;
+  vpor slo, slo, tlo;
+  vpor shi, shi, thi;
+
+  lease qml: u32 = 0;
+  lease qmh: u32 = 0;
+  lease sml: u32 = 0;
+  lease smh: u32 = 0;
+  vpmovmskb qml, qlo;
+  vpmovmskb qmh, qhi;
+  vpmovmskb sml, slo;
+  vpmovmskb smh, shi;
+
+  lease q_mask: u64 = u64(qml) | (u64(qmh) << 32);
+  lease s_mask: u64 = u64(sml) | (u64(smh) << 32);
+
+  vmovq vq, q_mask;
+  vpclmulqdq vq, vq, v_ones, 0;
+  lease in_quote: u64 = 0;
+  vmovq in_quote, vq;
+  in_quote = in_quote ^ carry;
+  carry = u64(i64(in_quote) >> 63);
+  return s_mask & (~in_quote);
+}
+
+export proc csv_scan_structural(src: slice<u8>, out_bits: mut slice<u64>) -> u64
+ensures ret <= src.len
+{
+  if src.len == 0 {
+    return 0;
+  }
+  lease words: u64 = (src.len >> 6) + select((src.len & 63) != 0, 1, 0);
+  if out_bits.len < words {
+    return 0;
+  }
+
+  lease q32: u32 = 34;
+  lease c32: u32 = 44;
+  lease n32: u32 = 10;
+  lease all_ones: u64 = 18446744073709551615;
+
+  lease v_quote: v256;
+  lease v_comma: v256;
+  lease v_nl: v256;
+  lease v_ones: v128;
+  vmovd xmm (v_quote), q32;
+  vpbroadcastb v_quote, xmm (v_quote);
+  vmovd xmm (v_comma), c32;
+  vpbroadcastb v_comma, xmm (v_comma);
+  vmovd xmm (v_nl), n32;
+  vpbroadcastb v_nl, xmm (v_nl);
+  vmovq v_ones, all_ones;
+
+  lease z0: v512;
+  lease i: u64 = 0;
+  lease w: u64 = 0;
+  lease carry: u64 = 0;
+  lease total: u64 = 0;
+
+  if src.len >= 64 {
+    lease last64: u64 = src.len - 64;
+    while i <= last64 && w < out_bits.len {
+      vmovdqu8 z0, [src.ptr + i];
+      lease active: u64 = scan_block64(z0, v_quote, v_comma, v_nl, v_ones, carry);
+      out_bits[w] = active;
+      lease cnt: u64 = 0;
+      popcnt cnt, active;
+      total += cnt;
+      i += 64;
+      w += 1;
+    }
+  }
+
+  // BUG: missing `{km} {z}` mask on the tail load -> over-reads up to 63 bytes past `src.len`!
+  if i < src.len && w < out_bits.len {
+    lease rem: u64 = src.len - i;
+    if rem < 64 {
+      lease km: mask;
+      prefix_mask km, rem;
+      vmovdqu8 z0, [src.ptr + i];
+      lease active_t: u64 = scan_block64(z0, v_quote, v_comma, v_nl, v_ones, carry);
+      out_bits[w] = active_t;
+      lease tcnt: u64 = 0;
+      popcnt tcnt, active_t;
+      total += tcnt;
+    }
+  }
+
+  vzeroupper;
+  return min(total, src.len);
+}

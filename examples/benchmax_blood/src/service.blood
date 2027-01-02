@@ -1,0 +1,186 @@
+namespace benchmax_blood
+
+/// Number of `u64` bitmask words required for an input slice of `len` bytes (`ceil(len / 64)`).
+pub fn words_for_len(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        ((len - 1) >> 6) + 1
+    }
+}
+
+/// Pure-Blood reference & fallback RFC 4180 CSV quote-aware structural scanner.
+///
+/// Sets bit `i % 64` of `out_bits[i / 64]` iff `src[i]` is an unquoted `','` or `'\n'`.
+/// Doubled quotes `""` inside quoted fields toggle quote parity twice, preserving state.
+/// Returns the total number of unquoted structural bytes found.
+pub fn scan_csv_scalar(src: [u8], mut out_bits: [u64]) -> u64 {
+    let n = src.len()
+    let needed = words_for_len(n)
+    if out_bits.len() < needed {
+        return 0
+    }
+
+    let in_quote = false
+    let total: u64 = 0
+    let w: u64 = 0
+    let base: u64 = 0
+    while base < n {
+        let remaining = n - base
+        let chunk = if remaining < 64 { remaining } else { 64 }
+        let bits: u64 = 0
+        let bit: u64 = 0
+        while bit < chunk {
+            let b = src[base + bit]
+            if b == 34u8 {
+                in_quote = !in_quote
+            } else if !in_quote && (b == 44u8 || b == 10u8) {
+                bits |= 1u64 << bit
+                total += 1
+            }
+            bit += 1
+        }
+        out_bits[w] = bits
+        base += 64
+        w += 1
+    }
+    total
+}
+
+/// Deterministic realistic RFC 4180 CSV corpus with quoted fields, embedded commas,
+/// escaped `""` quotes, and multiline quoted values.
+pub fn generate_csv_corpus(len: u64) -> Vec<u8> {
+    let rows: [str; 5] = [
+        "2026-12-10T14:22:01Z,ord_98412,\"Acme, Inc. (\"\"North\"\")\",42.50,USD,\"ship, priority\"\n",
+        "2026-12-10T14:22:02Z,ord_98413,PlainCorp,199.00,EUR,standard\n",
+        "2026-12-10T14:22:03Z,ord_98414,\"Multi\nline, quoted note\",7.25,GBP,\"ok\"\n",
+        "2026-12-10T14:22:04Z,ord_98415,Beta LLC,12040.99,USD,wire\n",
+        "2026-12-10T14:22:05Z,ord_98416,\"\"\"QuotedStart\"\", middle, end\",0.01,JPY,\"\"\n",
+    ]
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let row_idx: u64 = 0
+    while out.len() < len {
+        let row = rows[row_idx % 5]
+        let row_len = row.len()
+        let rem = len - out.len()
+        let take = if row_len < rem { row_len } else { rem }
+        let i: u64 = 0
+        while i < take {
+            out.push(row.byte(i))
+            i += 1
+        }
+        row_idx += 1
+    }
+    out
+}
+
+/// Deterministic xorshift64 step used by fuzz tests and paired A/B randomization.
+pub fn xorshift64(state: u64) -> u64 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+/// Builds one deterministic fuzz buffer matching the Rust Benchmax corpus distributions.
+pub fn generate_fuzz_input(trial: u64, mut rng: u64) -> Vec<u8> {
+    rng = xorshift64(rng)
+    let len = rng % 2049
+    let dist = trial % 3
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        rng = xorshift64(rng)
+        let r = (rng & 0xFF).to_u8()
+        let byte = if dist == 0 {
+            if r <= 15u8 {
+                34u8
+            } else if r <= 45u8 {
+                44u8
+            } else if r <= 60u8 {
+                10u8
+            } else if r <= 70u8 {
+                13u8
+            } else {
+                97u8 + (r % 26u8)
+            }
+        } else if dist == 1 {
+            let m = r % 4u8
+            if m == 0u8 {
+                34u8
+            } else if m == 1u8 {
+                44u8
+            } else if m == 2u8 {
+                10u8
+            } else {
+                120u8
+            }
+        } else {
+            r
+        }
+        buf.push(byte)
+        i += 1
+    }
+    buf
+}
+
+/// Open RFC 4180 CSV structural scanner service.
+///
+/// Swap between the pure-Blood scalar reference and the Lean-4-certified Mallow SIMD
+/// kernel with a 1-line `provide` change:
+///   `provide { CsvScanner.Scalar }` -> pure Blood
+///   `provide { CsvScanner.Native }` -> Lean-certified Mallow SIMD (or Scalar if `MALLOW_BENCHMAX=0`)
+pub service CsvScanner {
+    fn scan_structural(src: [u8], mut out_bits: [u64]) -> u64
+    fn backend_name() -> str
+}
+
+namespace benchmax_blood.CsvScanner
+
+/// Pure-Blood scalar layer (zero FFI, always available as living fallback and reference).
+pub layer Scalar: benchmax_blood.CsvScanner {
+    fn scan_structural(src: [u8], mut out_bits: [u64]) -> u64 {
+        benchmax_blood.scan_csv_scalar(src, mut out_bits)
+    }
+
+    fn backend_name() -> str {
+        "blood-scalar"
+    }
+}
+
+priv fn mallow_disabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("MALLOW_BENCHMAX") is .Some(val) {
+        val == "0"
+    } else {
+        false
+    }
+}
+
+/// Native layer delegating to the Lean-4-certified Mallow `extern service`,
+/// falling back cleanly to `CsvScanner.Scalar` when `MALLOW_BENCHMAX=0` is set.
+pub layer NativeImpl: benchmax_blood.CsvScanner needs { benchmax_blood.ffi.CsvScanKernels, std.sys.Env } {
+    let disabled: bool = mallow_disabled()
+
+    fn scan_structural(src: [u8], mut out_bits: [u64]) -> u64 {
+        if disabled {
+            return benchmax_blood.scan_csv_scalar(src, mut out_bits)
+        }
+        let needed = benchmax_blood.words_for_len(src.len())
+        if out_bits.len() < needed {
+            return 0
+        }
+        benchmax_blood.ffi.CsvScanKernels.csv_scan_structural(src, mut out_bits)
+    }
+
+    fn backend_name() -> str {
+        if disabled {
+            "blood-scalar (MALLOW_BENCHMAX=0)"
+        } else {
+            "mallow-simd"
+        }
+    }
+}
+
+/// One-line bundle wiring the Lean-certified Mallow extern service to `CsvScanner`.
+pub bundle Native = { benchmax_blood.ffi.CsvScanKernels, benchmax_blood.CsvScanner.NativeImpl }

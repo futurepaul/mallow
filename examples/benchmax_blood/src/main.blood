@@ -1,0 +1,387 @@
+namespace benchmax_blood
+
+priv const BOOTSTRAP_RESAMPLES: u64 = 10000
+priv const RNG_SEED: u64 = 0x5EED_BEEF_CAFE_2026
+
+priv fn write_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    if text.len() >= width {
+        return text.clone()
+    }
+    let out = ""
+    let pad = width - text.len()
+    let i: u64 = 0
+    while i < pad {
+        out.push(" ")
+        i += 1
+    }
+    out.push(text)
+    out
+}
+
+priv fn format_fixed_2(val: f64) -> str {
+    let scaled = (val * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn format_fixed_3(val: f64) -> str {
+    let scaled = (val * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    if frac < 10 {
+        "$whole.00$frac"
+    } else if frac < 100 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn median_ns(samples: [u64]) -> f64 {
+    let sorted = samples.to_vec()
+    sorted.sort()
+    let n = sorted.len()
+    if n == 0 {
+        return 0.0
+    }
+    if (n & 1) == 1 {
+        sorted[n / 2].to_f64()
+    } else {
+        0.5 * (sorted[n / 2 - 1].to_f64() + sorted[n / 2].to_f64())
+    }
+}
+
+@derive(Copy)
+priv struct SpeedupCi {
+    point: f64
+    lo: f64
+    hi: f64
+}
+
+/// Paired 95% bootstrap confidence interval for `median(scalar) / median(native)`,
+/// resampling whole `(scalar_i, native_i)` pairs with replacement.
+priv fn paired_speedup_ci(scalar_ns: [u64], native_ns: [u64], seed: u64) -> SpeedupCi {
+    let n = scalar_ns.len()
+    let point = median_ns(scalar_ns) / median_ns(native_ns)
+    let rng = seed
+    let s_sample: Vec<u64> = Vec.filled(n, 0u64)
+    let m_sample: Vec<u64> = Vec.filled(n, 0u64)
+    let ratios: Vec<u64> = Vec.with_capacity(BOOTSTRAP_RESAMPLES)
+
+    let r: u64 = 0
+    while r < BOOTSTRAP_RESAMPLES {
+        let j: u64 = 0
+        while j < n {
+            rng = xorshift64(rng)
+            let idx = rng % n
+            s_sample[j] = scalar_ns[idx]
+            m_sample[j] = native_ns[idx]
+            j += 1
+        }
+        let ratio = median_ns(s_sample) / median_ns(m_sample)
+        ratios.push((ratio * 10000.0 + 0.5).to_u64())
+        r += 1
+    }
+    ratios.sort()
+    let lo_idx = (BOOTSTRAP_RESAMPLES * 25) / 1000
+    let hi_idx = (BOOTSTRAP_RESAMPLES * 975) / 1000
+    SpeedupCi {
+        point,
+        lo: ratios[lo_idx].to_f64() / 10000.0,
+        hi: ratios[hi_idx].to_f64() / 10000.0,
+    }
+}
+
+priv fn check_parity_buf(
+    label: str,
+    data: [u8],
+) -> u64 needs { CsvScanner, std.sys.Stdio } {
+    let words = words_for_len(data.len())
+    let out_scalar: Vec<u64> = Vec.filled(words, 0u64)
+    let out_native: Vec<u64> = Vec.filled(words, 0u64)
+
+    let c_scalar = provide { CsvScanner.Scalar } {
+        CsvScanner.scan_structural(data, mut out_scalar)
+    }
+    let c_native = CsvScanner.scan_structural(data, mut out_native)
+    if c_native != c_scalar || out_native != out_scalar {
+        let n = data.len()
+        std.sys.Stdio.eprintln("FAIL parity ($label, len=$n): scalar=$c_scalar native=$c_native")
+        return std.u64.MAX
+    }
+    c_native
+}
+
+priv fn run_parity_suite() -> bool needs { CsvScanner, std.sys.Stdio } fails { std.sys.IoError } {
+    let edge_lengths: [u64; 15] = [
+        0, 1, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 4096, 1000000,
+    ]
+    let total_bytes: u64 = 0
+    let total_delims: u64 = 0
+
+    for n in edge_lengths {
+        let buf = generate_csv_corpus(n)
+        let delims = check_parity_buf("edge", buf)
+        if delims == std.u64.MAX {
+            return false
+        }
+        total_bytes += n
+        total_delims += delims
+    }
+
+    let fuzz_trials: u64 = 500
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15
+    let fuzz_bytes: u64 = 0
+    let trial: u64 = 0
+    while trial < fuzz_trials {
+        let buf = generate_fuzz_input(trial, mut rng)
+        let delims = check_parity_buf("fuzz", buf)
+        if delims == std.u64.MAX {
+            return false
+        }
+        fuzz_bytes += buf.len()
+        total_delims += delims
+        trial += 1
+    }
+
+    let backend = CsvScanner.backend_name()
+    let abi_fp = benchmax_blood.ffi.mw_abi_fingerprint_csv_scan_structural()
+    write_line(
+        "PASS parity ($backend, abi_fp=$abi_fp): 15 edge lengths ($total_bytes bytes) + $fuzz_trials fuzz inputs ($fuzz_bytes bytes, $total_delims unquoted delimiters), 0 bits different"
+    )?
+    true
+}
+
+priv fn bench_size(
+    size_mib: u64,
+    rounds: u64,
+) -> bool needs { CsvScanner, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let size = size_mib * 1024 * 1024
+    let data = generate_csv_corpus(size)
+    let words = words_for_len(size)
+    let out_scalar: Vec<u64> = Vec.filled(words, 0u64)
+    let out_native: Vec<u64> = Vec.filled(words, 0u64)
+
+    // Verify exact 0-byte diff before timing.
+    let c_scalar = provide { CsvScanner.Scalar } {
+        CsvScanner.scan_structural(data, mut out_scalar)
+    }
+    let c_native = CsvScanner.scan_structural(data, mut out_native)
+    if c_native != c_scalar || out_native != out_scalar {
+        std.sys.Stdio.eprintln("FAIL parity before bench on $size_mib MiB buffer")
+        return false
+    }
+
+    // Warm up both implementations.
+    let checksum: u64 = 0
+    let warm: u64 = 0
+    while warm < 3 {
+        let ws = provide { CsvScanner.Scalar } {
+            CsvScanner.scan_structural(data, mut out_scalar)
+        }
+        let wn = CsvScanner.scan_structural(data, mut out_native)
+        checksum ^= ws ^ out_scalar[0] ^ wn ^ out_native[0]
+        warm += 1
+    }
+
+    // Interleaved pairs with deterministic randomized A/B order per round.
+    let rng = RNG_SEED ^ size_mib.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let scalar_ns: Vec<u64> = Vec.with_capacity(rounds)
+    let native_ns: Vec<u64> = Vec.with_capacity(rounds)
+    let wins: u64 = 0
+
+    let round: u64 = 0
+    while round < rounds {
+        rng = xorshift64(rng)
+        let native_first = (rng & 1) == 1
+        let ts: u64 = 0
+        let tn: u64 = 0
+        if native_first {
+            let t0 = std.time.Timer.start()
+            let cn = CsvScanner.scan_structural(data, mut out_native)
+            tn = t0.elapsed_ns()
+
+            let cs = provide { CsvScanner.Scalar } {
+                let t1 = std.time.Timer.start()
+                let c = CsvScanner.scan_structural(data, mut out_scalar)
+                ts = t1.elapsed_ns()
+                c
+            }
+
+            checksum ^= cn ^ cs ^ out_native[0] ^ out_scalar[0]
+        } else {
+            let cs = provide { CsvScanner.Scalar } {
+                let t0 = std.time.Timer.start()
+                let c = CsvScanner.scan_structural(data, mut out_scalar)
+                ts = t0.elapsed_ns()
+                c
+            }
+
+            let t1 = std.time.Timer.start()
+            let cn = CsvScanner.scan_structural(data, mut out_native)
+            tn = t1.elapsed_ns()
+
+            checksum ^= cn ^ cs ^ out_native[0] ^ out_scalar[0]
+        }
+
+        if tn < ts {
+            wins += 1
+        }
+        scalar_ns.push(ts)
+        native_ns.push(tn)
+        round += 1
+    }
+
+    // Guard against any dead-code elimination of the timed scans.
+    if out_native != out_scalar || (checksum == 0xFFFF_FFFF_FFFF_FFFF && c_native == 0) {
+        std.sys.Stdio.eprintln("FAIL post-bench parity on $size_mib MiB buffer")
+        return false
+    }
+
+    let med_scalar_ms = median_ns(scalar_ns) / 1000000.0
+    let med_native_ms = median_ns(native_ns) / 1000000.0
+    let ci = paired_speedup_ci(scalar_ns, native_ns, RNG_SEED)
+    let gb = size.to_f64() / 1000000000.0
+    let scalar_gbs = gb / (med_scalar_ms / 1000.0)
+    let native_gbs = gb / (med_native_ms / 1000.0)
+
+    let col_size = pad_left("$size_mib", 2)
+    let col_s_ms = pad_left(format_fixed_3(med_scalar_ms), 7)
+    let col_s_gb = pad_left(format_fixed_2(scalar_gbs), 5)
+    let col_n_ms = pad_left(format_fixed_3(med_native_ms), 7)
+    let col_n_gb = pad_left(format_fixed_2(native_gbs), 5)
+    let col_sp = pad_left(format_fixed_2(ci.point), 6)
+    let col_lo = pad_left(format_fixed_2(ci.lo), 5)
+    let col_hi = pad_left(format_fixed_2(ci.hi), 5)
+    let col_wins = pad_left("$wins", 2)
+
+    write_line(
+        "$col_size MiB | $col_s_ms ms ($col_s_gb GB/s) | $col_n_ms ms ($col_n_gb GB/s) | ${col_sp}x [${col_lo}x, ${col_hi}x] | $col_wins/$rounds | 0 B"
+    )?
+    true
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "Usage: blood run --release [-- [--check | --bench [--rounds N] [--size-mb M]]]"
+    )
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, CsvScanner.Native } {
+        let args = std.os.args()
+        let do_bench = false
+        let rounds: u64 = 31
+        let single_size: Option<u64> = .None
+
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--bench" {
+                do_bench = true
+            } else if arg == "--check" {
+                do_bench = false
+            } else if arg == "--rounds" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("error: --rounds requires a positive integer")
+                    return 2
+                }
+                i += 1
+                let parsed = std.num.parse_u64(args[i]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("error: invalid --rounds value")
+                        return 2
+                    }
+                }
+                if parsed == 0 {
+                    std.sys.Stdio.eprintln("error: --rounds must be >= 1")
+                    return 2
+                }
+                rounds = parsed
+            } else if arg == "--size-mb" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("error: --size-mb requires a positive integer")
+                    return 2
+                }
+                i += 1
+                let parsed = std.num.parse_u64(args[i]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("error: invalid --size-mb value")
+                        return 2
+                    }
+                }
+                if parsed == 0 {
+                    std.sys.Stdio.eprintln("error: --size-mb must be >= 1")
+                    return 2
+                }
+                single_size = .Some(parsed)
+            } else if arg == "-h" || arg == "--help" {
+                print_usage()
+                return 0
+            } else {
+                std.sys.Stdio.eprintln("unknown argument: $arg")
+                print_usage()
+                return 2
+            }
+            i += 1
+        }
+
+        let ok = run_parity_suite() catch {
+            std.sys.IoError { .. } => return 3
+        }
+        if !ok {
+            return 1
+        }
+
+        if do_bench {
+            let backend = CsvScanner.backend_name()
+            write_line("") catch {
+                std.sys.IoError { .. } => return 3
+            }
+            write_line(
+                "Paired interleaved benchmark (backend=$backend, rounds=$rounds, bootstrap=$BOOTSTRAP_RESAMPLES)"
+            ) catch {
+                std.sys.IoError { .. } => return 3
+            }
+            write_line(
+                "  size |  pure Blood (median)  |  Mallow SIMD (median) |  speedup (95% paired CI) |  wins | diff"
+            ) catch {
+                std.sys.IoError { .. } => return 3
+            }
+            write_line(
+                "-------------------------------------------------------------------------------------------------"
+            ) catch {
+                std.sys.IoError { .. } => return 3
+            }
+
+            if single_size is .Some(m) {
+                let bench_ok = bench_size(m, rounds) catch {
+                    std.sys.IoError { .. } => return 3
+                }
+                if !bench_ok {
+                    return 1
+                }
+            } else {
+                let sizes: [u64; 3] = [1, 4, 16]
+                for m in sizes {
+                    let bench_ok = bench_size(m, rounds) catch {
+                        std.sys.IoError { .. } => return 3
+                    }
+                    if !bench_ok {
+                        return 1
+                    }
+                }
+            }
+        }
+        0
+    }
+}

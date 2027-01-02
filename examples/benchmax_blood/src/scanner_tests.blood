@@ -1,0 +1,144 @@
+namespace benchmax_blood
+
+priv const SENTINEL: u64 = 0xDEAD_BEEF_CAFE_BABE
+
+priv fn assert_parity_with_sentinels(input: [u8]) needs { CsvScanner } {
+    let words = words_for_len(input.len())
+    let out_scalar: Vec<u64> = Vec.filled(words + 2, SENTINEL)
+    let out_native: Vec<u64> = Vec.filled(words + 2, SENTINEL)
+
+    let count_scalar = provide { CsvScanner.Scalar } {
+        CsvScanner.scan_structural(input, mut out_scalar.slice_mut(0, words))
+    }
+    let count_native = CsvScanner.scan_structural(input, mut out_native.slice_mut(0, words))
+
+    assert count_native == count_scalar
+    assert out_native == out_scalar
+    assert out_native[words] == SENTINEL
+    assert out_native[words + 1] == SENTINEL
+}
+
+test "Parity across all edge lengths and misaligned offsets" {
+    provide { std.sys.Env.Test, CsvScanner.Native } {
+        let lengths: [u64; 18] = [
+            0, 1, 7, 15, 16, 31, 32, 62, 63, 64, 65, 66, 127, 128, 129, 255, 4096, 1000000,
+        ]
+        for n in lengths {
+            let buf = generate_csv_corpus(n)
+            assert_parity_with_sentinels(buf)
+        }
+
+        let big = generate_csv_corpus(4096 + 64)
+        let offsets: [u64; 8] = [1, 3, 7, 15, 17, 31, 33, 63]
+        let sub_lengths: [u64; 13] = [0, 1, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129]
+        for off in offsets {
+            for n in sub_lengths {
+                assert_parity_with_sentinels(big.view_of()[off..off + n])
+            }
+        }
+    }
+}
+
+test "Parity on RFC 4180 quote-boundary corner cases and all 256 byte values" {
+    provide { std.sys.Env.Test, CsvScanner.Native } {
+        let cases: [str; 9] = [
+            "",
+            ",",
+            "\n",
+            "\"",
+            "\"\",",
+            "\"a\"\"b,c\",d\n",
+            "\"\"\"\",x\n",
+            "a,\"b,c\nd,e",
+            "a,\"b\r\nc\",d\r\n",
+        ]
+        for text in cases {
+            let bytes = std.bytes.of_str(text)
+            assert_parity_with_sentinels(bytes)
+        }
+
+        // Quotes placed right across 32-, 64-, and 128-byte chunk boundaries.
+        let quote_positions: [u64; 12] = [0, 1, 31, 32, 62, 63, 64, 65, 126, 127, 128, 129]
+        for pos in quote_positions {
+            let buf: Vec<u8> = Vec.filled(195, 44u8)
+            buf[pos] = 34u8
+            buf[pos + 3] = 10u8
+            assert_parity_with_sentinels(buf)
+
+            buf[pos + 5] = 34u8
+            assert_parity_with_sentinels(buf)
+        }
+
+        let all_quotes: Vec<u8> = Vec.filled(193, 34u8)
+        let all_commas: Vec<u8> = Vec.filled(193, 44u8)
+        let all_newlines: Vec<u8> = Vec.filled(193, 10u8)
+        assert_parity_with_sentinels(all_quotes)
+        assert_parity_with_sentinels(all_commas)
+        assert_parity_with_sentinels(all_newlines)
+
+        let all_bytes: Vec<u8> = Vec.with_capacity(256)
+        let b: u64 = 0
+        while b < 256 {
+            all_bytes.push(b.to_u8())
+            b += 1
+        }
+        assert_parity_with_sentinels(all_bytes)
+    }
+}
+
+test "Parity across 500 deterministic fuzz inputs with sentinel guards" {
+    provide { std.sys.Env.Test, CsvScanner.Native } {
+        let rng: u64 = 0x9E37_79B9_7F4A_7C15
+        let trial: u64 = 0
+        while trial < 500 {
+            let buf = generate_fuzz_input(trial, mut rng)
+            assert_parity_with_sentinels(buf)
+            trial += 1
+        }
+    }
+}
+
+test "MALLOW_BENCHMAX=0 cleanly falls back to pure-Blood CsvScanner.Scalar" {
+    provide { std.sys.Env.Test } {
+        let sample = generate_csv_corpus(257)
+        let words = words_for_len(sample.len())
+
+        // Default: Native uses the Lean-certified Mallow SIMD kernel.
+        let out_default: Vec<u64> = Vec.filled(words, 0u64)
+        let default_name = provide { CsvScanner.Native } {
+            let _ = CsvScanner.scan_structural(sample, mut out_default)
+            CsvScanner.backend_name()
+        }
+        assert default_name == "mallow-simd"
+
+        // With MALLOW_BENCHMAX=0: Native transparently delegates to pure-Blood Scalar.
+        std.sys.Env.Test.set("MALLOW_BENCHMAX", "0")
+        let out_fallback: Vec<u64> = Vec.filled(words, 0u64)
+        let fallback_name = provide { CsvScanner.Native } {
+            let _ = CsvScanner.scan_structural(sample, mut out_fallback)
+            CsvScanner.backend_name()
+        }
+        assert fallback_name == "blood-scalar (MALLOW_BENCHMAX=0)"
+        assert out_fallback == out_default
+    }
+}
+
+test "Undersized output bitmask leaves sentinel untouched and returns zero" {
+    provide { std.sys.Env.Test } {
+        let input: Vec<u8> = Vec.filled(65, 44u8)
+        let out_scalar: Vec<u64> = Vec.filled(1, SENTINEL)
+        let out_native: Vec<u64> = Vec.filled(1, SENTINEL)
+
+        let cs = provide { CsvScanner.Scalar } { CsvScanner.scan_structural(input, mut out_scalar) }
+        let cn = provide { CsvScanner.Native } { CsvScanner.scan_structural(input, mut out_native) }
+
+        assert cs == 0
+        assert cn == 0
+        assert out_scalar[0] == SENTINEL
+        assert out_native[0] == SENTINEL
+    }
+}
+
+test "Generated Mallow ABI fingerprint is non-zero and stable" {
+    assert benchmax_blood.ffi.mw_abi_fingerprint_csv_scan_structural() == 0xcf018b80b4e11c1f
+}

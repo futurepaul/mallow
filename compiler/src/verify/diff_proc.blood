@@ -111,6 +111,35 @@ priv fn proc_library(target: LeanTarget, base: str) -> Result<(), str> needs { M
     proc_cc(["-shared", "-nostdlib", "-Wl,-Bsymbolic", "-o", "$base.so", "$base.o"])
 }
 
+// Both native differential runners isolate host logging and load local symbols.
+priv fn proc_prelude() -> str {
+    """
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <inttypes.h>
+        #include <setjmp.h>
+        #include <signal.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+        static FILE *reply;
+        static void report(const char *line) { fprintf(reply, "%s\\n", line); }
+        static void *load(const char *path, const char *name) {
+          void *so = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+          if (!so) { fprintf(reply, "cannot open '%s': %s\\n", path, dlerror()); exit(1); }
+          dlerror();
+          void *f = dlsym(so, name);
+          const char *err = dlerror();
+          if (err || !f) {
+            fprintf(reply, "cannot load symbol '%s' from '%s': %s\\n", name, path, err ? err : "null address");
+            exit(1);
+          }
+          return f;
+        }
+        """
+}
+
 // One persistent process, two local symbol tables (even for identical names).
 // The original bytes stay separate from both calls, including layout padding.
 priv fn proc_runner(plan: DiffPlan, bail: Option<u64>) -> str {
@@ -130,17 +159,7 @@ priv fn proc_runner(plan: DiffPlan, bail: Option<u64>) -> str {
         }
     }
     """
-        #define _GNU_SOURCE
-        #include <dlfcn.h>
-        #include <inttypes.h>
-        #include <setjmp.h>
-        #include <signal.h>
-        #include <stdio.h>
-        #include <stdlib.h>
-        #include <string.h>
-        #include <unistd.h>
-        static FILE *reply;
-        static void report(const char *line) { fprintf(reply, "%s\\n", line); }
+        ${proc_prelude()}
         typedef $ret (*proc)($types);
         static uint8_t *orig[${n + 1}], *fast[${n + 1}], *slow[${n + 1}];
         static uint64_t len[${n + 1}];
@@ -170,18 +189,6 @@ priv fn proc_runner(plan: DiffPlan, bail: Option<u64>) -> str {
             return;
           }
         $checks  report(bailed ? "bail" : "hit");
-        }
-        static proc load(const char *path, const char *name) {
-          void *so = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-          if (!so) { fprintf(reply, "cannot open '%s': %s\\n", path, dlerror()); exit(1); }
-          dlerror();
-          proc f = dlsym(so, name);
-          const char *err = dlerror();
-          if (err || !f) {
-            fprintf(reply, "cannot load symbol '%s' from '%s': %s\\n", name, path, err ? err : "null address");
-            exit(1);
-          }
-          return f;
         }
         static int digit(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
         int main(int argc, char **argv) {
@@ -458,6 +465,24 @@ priv fn proc_reference(o: ProcDiffOptions, sig: mallow.ir.FrozenProcSig, mut pla
     .Ok("$dir/slow.so")
 }
 
+priv fn proc_start(dir: str, source: str, move args: Vec<str>) -> Result<std.sys.IoChild, str> needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.write_text("$dir/runner.c", source)).is_err() { return .Err("cannot write runner") }
+    if proc_cc(["-O2", "-o", "$dir/runner", "$dir/runner.c", "-ldl"]) is .Err(e) { return .Err("cannot build runner:\n$e") }
+    let cmd = std.sys.command("$dir/runner")
+    cmd.args = args
+    let runner = match diff_spawn(cmd, "$dir/runner.log") {
+        .Ok(child) => move child
+        .Err(e) => return .Err(e)
+    }
+    let held = std.bytes.Bytes.new()
+    let ready = diff_line(mut runner, mut held, 5_000_000_000)
+    if ready != .Some("ready") {
+        std.sys.IoChild.abort(move runner)
+        return .Err("cannot load native procedures: ${ready ?? "runner stopped"}")
+    }
+    .Ok(move runner)
+}
+
 priv fn proc_diff(o: ProcDiffOptions) -> Result<u8, str> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let fast = match load_lean_target(o.path, o.fast) {
         .Ok(t) => t
@@ -485,18 +510,11 @@ priv fn proc_diff(o: ProcDiffOptions) -> Result<u8, str> needs { MwCert, std.sys
         .Err(e) => return .Err(e)
     }
     if proc_library(fast, "$dir/fast") is .Err(e) { return .Err("${o.fast}: $e") }
-    if (try std.sys.write_text("$dir/runner.c", proc_runner(plan, bail))).is_err() { return .Err("cannot write runner") }
-    if proc_cc(["-O2", "-o", "$dir/runner", "$dir/runner.c", "-ldl"]) is .Err(e) { return .Err("cannot build runner:\n$e") }
-    let cmd = std.sys.command("$dir/runner")
-    cmd.args = ["$dir/fast.so", reference, o.slow.clone()]
-    let runner = match diff_spawn(cmd, "$dir/runner.log") {
+    let runner = match proc_start(dir, proc_runner(plan, bail), ["$dir/fast.so", reference, o.slow.clone()]) {
         .Ok(child) => move child
         .Err(e) => return .Err(e)
     }
     defer std.sys.IoChild.abort(move runner)
-    let held = std.bytes.Bytes.new()
-    let ready = diff_line(mut runner, mut held, 5_000_000_000)
-    if ready != .Some("ready") { return .Err("cannot load native procedures: ${ready ?? "runner stopped"}") }
     proc_session(o, left.index, plan, bail, mut runner)
 }
 

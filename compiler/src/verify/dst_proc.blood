@@ -1,0 +1,747 @@
+namespace mallow.verify
+
+priv const DST_MAX_STEPS: u64 = 100000
+
+priv struct DstOptions {
+    path: str
+    root: str
+    init: str = "init"
+    step: str = "step"
+    invariant: str = ""
+    ref_init: str = ""
+    ref_step: str = ""
+    other: str = ""
+    ref_so: str = ""
+    bail: str = ""
+    lengths: Vec<str> = []
+    steps: u64 = 100
+    trials: u64 = 100
+    seed: u64 = 1
+    cases: str = ""
+    save: Option<str> = .None
+}
+
+priv fn dst_options(args: Vec<str>, stem: str) -> Option<DstOptions> {
+    if args.len() < 2 || args[1].starts_with("-") || stem.is_empty() || stem == "." || stem == ".." { return .None }
+    let o = DstOptions { path: args[1].clone(), root: "cases/$stem" }
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--save-cases" && (i == args.len() || args[i].starts_with("-")) {
+            o.save = .Some(o.root.clone())
+            continue
+        }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
+        let v = args[i]
+        match flag {
+            "--init" => { o.init = v.clone() }
+            "--step" => { o.step = v.clone() }
+            "--invariant" => { o.invariant = v.clone() }
+            "--ref-init" => { o.ref_init = v.clone() }
+            "--ref-step" => { o.ref_step = v.clone() }
+            "--ref-file" => { o.other = v.clone() }
+            "--ref-so" => { o.ref_so = v.clone() }
+            "--slice-len" => { o.lengths.push(v.clone()) }
+            "--on-bail" => { o.bail = v.clone() }
+            "--cases" => { o.cases = v.clone() }
+            "--save-cases" => { o.save = .Some(v.clone()) }
+            "--steps" | "--trials" | "--seed" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                let .Some(n) = parsed else { return .None }
+                if flag == "--seed" { o.seed = n }
+                else if flag == "--steps" && n <= DST_MAX_STEPS { o.steps = n }
+                else if flag == "--trials" && n <= 1_000_000 { o.trials = n }
+                else { return .None }
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    if !o.other.is_empty() && !o.ref_so.is_empty() { return .None }
+    if o.other.is_empty() { o.other = o.path.clone() }
+    if o.ref_init.is_empty() { o.ref_init = o.init.clone() }
+    if o.ref_step.is_empty() { o.ref_step = o.step.clone() }
+    .Some(o)
+}
+
+priv struct DstPlan {
+    init: DiffPlan
+    step: DiffPlan
+    invariant: str = ""
+    alignment: u64 = 64
+    bail: Option<u64> = .None
+    // Parallel arrays sorted by the signed or unsigned IR discriminant.
+    names: Vec<str> = []
+    codes: Vec<u64> = []
+    lengths: Vec<u64> = []
+}
+
+// State is opaque, including padding. Only by-value arguments need diff's
+// typed generators, so even buffers without a Lean value type can participate.
+priv fn dst_export(ir: mallow.ir.IrModule, name: str) -> Result<(DiffPlan, u64), str> {
+    let .Some(i) = ir.index.proc_by_name.get_cloned(name) else { return .Err("no procedure '$name'") }
+    let sig = ir.index.procs[i]
+    if !sig.is_export || sig.is_extern || !(sig.kind is .Safe) { return .Err("'$name' must be a safe exported procedure") }
+    let .Some(k) = ir.procs.find_index({ pr => pr.name == name }) else { return .Err("no procedure '$name'") }
+    let pr = ir.procs[k]
+    let plan = DiffPlan { name: name.clone(), pre: pr.requires_preds.clone() }
+    for p in pr.abi_params {
+        if p.is_guarded_u32 { return .Err("guarded_u32 needs a reserved arena") }
+        let arg = DiffArg { name: p.name.clone(), ty: p.ty.display(), shape: .Scalar(.U8, ""), size: 0, is_mut: true }
+        match p.ty {
+            .Ptr { target_name, is_mut: true, is_bare: false } => {
+                arg.size = mallow.ir.ir_type_size_align(ir.index, .Layout(target_name.clone())).0.to_u64()
+            }
+            .Slice { elem_size, is_mut: true, elem_is_ptr: false, .. } => {
+                arg.many = true
+                arg.size = elem_size.to_u64()
+            }
+            .Prim(_) | .Enum { .. } => {
+                match diff_arg(ir.index, p) {
+                    .Ok(a) => { arg = a }
+                    .Err(e) => return .Err("'$name': $e")
+                }
+                if p.ty is .Enum { .. } && arg.leaves[0].domain.is_empty() { return .Err("empty enum '${arg.ty}'") }
+            }
+            _ => return .Err("'$name': expected mut ptr<Layout>, mut slice<T> or scalar, got '${arg.ty}'")
+        }
+        plan.args.push(move arg)
+    }
+    if !(pr.ret_ty is .Prim(.Void)) {
+        let .Some(t) = mallow.ir.scalar_prim(pr.ret_ty) else { return .Err("'$name' needs a scalar or void return") }
+        if lean_prim(t).is_none() { return .Err("unsupported return type '${pr.ret_ty.display()}'") }
+        plan.ret = .Some(t)
+    }
+    for op in pr.ops {
+        if op is .Const { value, .. } && plan.marks.len() < 768 { plan.marks.push(value.to_u64()) }
+    }
+    .Ok((plan, i))
+}
+
+// Compare the full transitive layout/enum records, independent of the export
+// names. The two sets of preconditions are combined separately by position.
+priv fn dst_abi(ir: mallow.ir.IrModule, name: str) -> str {
+    let .Some(k) = ir.procs.find_index({ pr => pr.name == name }) else { return "" }
+    let pr = ir.procs[k].clone()
+    pr.requires_preds = []
+    mallow.emit.proc_abi_record(ir, pr, "dst")
+}
+
+priv fn dst_globals(target: LeanTarget) -> Result<(), str> {
+    for m in target.modules {
+        for g in m.ir.index.globals {
+            if g.is_mut { return .Err("mutable global '${g.name}' in '${m.path}': pass all state explicitly to init and step") }
+        }
+    }
+    .Ok(())
+}
+
+// Headers override CLI defaults for this trace only. Lengths count elements.
+priv fn dst_lengths(init: DiffPlan, specs: Vec<str>, mut lengths: Vec<u64>) -> Result<(), str> {
+    let seen: Set<str> = Set.new()
+    for spec in specs {
+        let parts = spec.split("=")
+        if parts.len() != 2 { return .Err("expected slice name=N, got '$spec'") }
+        let name = parts[0].trim()
+        let .Some(i) = init.args.find_index({ a => a.many && a.name == name }) else { return .Err("unknown state slice '$name'") }
+        if !seen.insert(name.clone()) { return .Err("duplicate slice length for '$name'") }
+        let parsed: Option<u64> = try std.num.parse_u64(parts[1].trim())
+        let .Some(n) = parsed else { return .Err("invalid slice length '$spec'") }
+        lengths[i] = n
+    }
+    for i in 0..init.args.len() {
+        let a = init.args[i]
+        if a.size == 0 || lengths[i] > DIFF_MAX_BYTES / a.size { return .Err("state '${a.name}' exceeds $DIFF_MAX_BYTES bytes") }
+    }
+    .Ok(())
+}
+
+priv fn dst_plan(o: DstOptions, ir: mallow.ir.IrModule) -> Result<DstPlan, str> {
+    let (init, si) = match dst_export(ir, o.init) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let (step, fi) = match dst_export(ir, o.step) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let idx = ir.index
+    let n = init.args.len()
+    let start = idx.procs[si]
+    let sig = idx.procs[fi]
+    if n == 0 || start.params.len() != n || init.args.any({ a => a.by_value || a.size == 0 }) {
+        return .Err("'${o.init}' needs one or more mut ptr<Layout> or mut slice<T> parameters")
+    }
+    if sig.params.len() != step.args.len() || step.args.len() <= n { return .Err("'${o.step}' needs the init state followed by an enum operation") }
+    let alignment = 64u64
+    for i in 0..n {
+        let a = start.params[i]
+        let b = sig.params[i]
+        let align = match a.ty {
+            .Slice { elem_align, .. } => elem_align.to_u64()
+            .Ptr { target_name, .. } => mallow.ir.ir_type_size_align(idx, .Layout(target_name.clone())).1.to_u64()
+            _ => 1u64
+        }
+        if align == 0 || align > DIFF_MAX_BYTES || (align & (align - 1)) != 0 { return .Err("unsupported state alignment $align") }
+        alignment = std.num.max(alignment, align)
+        if a.ty != b.ty || a.distinct_name != b.distinct_name || a.is_volatile != b.is_volatile || a.is_secret != b.is_secret {
+            return .Err("'${o.step}' state parameter '${b.name}' must match '${a.name}' (${init.args[i].ty})")
+        }
+    }
+    let .Enum { name, repr } = sig.params[n].ty else { return .Err("step operation must be an enum") }
+    let .Some(ei) = idx.enum_by_name.get_cloned(name) else { return .Err("no enum '$name'") }
+    for i in (n + 1)..step.args.len() {
+        let a = step.args[i]
+        if !a.by_value || a.leaves[0].prim is .F32 | .F64 {
+            return .Err("step argument '${a.name}' must be an integer, bool or enum")
+        }
+    }
+    let plan = DstPlan { init, step, alignment }
+    let variants = idx.enums[ei].variants
+    let order: Vec<u64> = []
+    let sign = if diff_signed(repr) { (diff_mask(repr) >> 1) + 1 } else { 0u64 }
+    let keys: Map<u64, str> = Map.new()
+    for key in variants.keys_view() {
+        let code = (variants.get_cloned(key) ?? 0).to_u64() & diff_mask(repr)
+        keys.insert(code, key.clone())
+        order.push(code ^ sign)
+    }
+    order.sort()
+    for v in order {
+        plan.codes.push(v ^ sign)
+        plan.names.push(keys.get_cloned(v ^ sign) ?? "")
+    }
+    if order.is_empty() { return .Err("operation enum '$name' has no variants") }
+    match proc_bail(sig, o.bail) { .Ok(b) => { plan.bail = b }, .Err(e) => return .Err(e) }
+    for a in plan.init.args { plan.lengths.push(if a.many { 16 } else { 1 }) }
+    if dst_lengths(plan.init, o.lengths, mut plan.lengths) is .Err(e) { return .Err("--slice-len: $e") }
+    let inv = if o.invariant.is_empty() { "invariant" } else { o.invariant.clone() }
+    if idx.proc_by_name.get_cloned(inv) is .Some(k) {
+        let check = idx.procs[k]
+        if check.is_export && !check.is_extern && check.kind is .Safe && check.ret_ty is .Prim(.Bool)
+            && (check.effect is .Readonly || !o.invariant.is_empty()) {
+            if check.params.len() != n { return .Err("'$inv' must take the same state as '${o.init}'") }
+            for i in 0..n {
+                let p = check.params[i]
+                let same = match p.ty {
+                    .Ptr { target_name, is_mut, is_bare: false } =>
+                        (check.effect is .Readonly || !is_mut) && start.params[i].ty is .Ptr { target_name: other, .. } && target_name == other
+                    .Slice { elem_label, is_mut, .. } =>
+                        (check.effect is .Readonly || !is_mut) && start.params[i].ty is .Slice { elem_label: other, .. } && elem_label == other
+                    _ => false
+                }
+                if p.is_guarded_u32 || !same {
+                    return .Err("'$inv' state parameter '${p.name}' must match '${start.params[i].name}'")
+                }
+            }
+            plan.invariant = inv.clone()
+        }
+    }
+    if !o.invariant.is_empty() && plan.invariant.is_empty() { return .Err("'$inv' must be an exported readonly procedure returning bool") }
+    .Ok(plan)
+}
+
+priv fn dst_reference(o: DstOptions, fast: mallow.ir.IrModule, mut plan: DstPlan, dir: str) -> Result<str, str>
+    needs { MwCert, std.sys.Fs, std.sys.Process } {
+    if !o.ref_so.is_empty() { return .Ok(if o.ref_so.contains("/") { o.ref_so.clone() } else { "./${o.ref_so}" }) }
+    let target = match load_lean_target(o.other, "") { .Ok(t) => t, .Err(e) => return .Err(e) }
+    if dst_globals(target) is .Err(e) { return .Err(e) }
+    let ir = target.modules[0].ir
+    for (name, other) in [(o.init.clone(), o.ref_init.clone()), (o.step.clone(), o.ref_step.clone())] {
+        let (right, ri) = match dst_export(ir, other) { .Ok(p) => p, .Err(e) => return .Err(e) }
+        let .Some(fi) = fast.index.proc_by_name.get_cloned(name) else { return .Err("no procedure '$name'") }
+        if !mallow.ir.sigs_abi_identical(fast.index.procs[fi], ir.index.procs[ri]) || dst_abi(fast, name) != dst_abi(ir, other) {
+            return .Err("ABI mismatch between '$name' and '$other'")
+        }
+        if name == o.step {
+            for q in right.pre {
+                let pred = mallow.ir.IrPred {
+                    lhs: proc_atom(q.lhs, right, plan.step), op: q.op, rhs: proc_atom(q.rhs, right, plan.step), text: q.text.clone()
+                }
+                if !plan.step.pre.contains(pred) { plan.step.pre.push(pred) }
+            }
+        }
+    }
+    if proc_library(target, "$dir/slow") is .Err(e) { return .Err("reference: $e") }
+    .Ok("$dir/slow.so")
+}
+
+// One line per trace, including its buffer sizes. Read the whole request before
+// invoking any exports so an early failure cannot leave a partial next request.
+// Reply with the successful prefix length, bails in that prefix, and verdict.
+priv fn dst_runner(plan: DstPlan) -> str {
+    let (state_types, state, _) = diff_c_args(plan.init)
+    let (types, args, _) = diff_c_args(plan.step)
+    let n = plan.init.args.len()
+    let count = plan.step.args.len()
+    let init_ret = if plan.init.ret is .Some(p) { diff_c_type(p) } else { "void" }
+    let ret = "void"
+    let call = "f($args);"
+    if plan.step.ret is .Some(p) {
+        ret = diff_c_type(p)
+        call = "$ret r = f($args); memcpy(result, &r, sizeof r);"
+    }
+    let check = if plan.bail is .Some(w) { "a == UINT64_C($w)" } else { "0" }
+    let names = plan.init.args.map { a => "\"${a.name}\"" }
+    let scalars = ""
+    for i in n..count {
+        let ty = diff_c_type(plan.step.args[i].leaves[0].prim)
+        scalars.push("    $ty x$i = ($ty)strtoull(c, &c, 10); fast[$i] = slow[$i] = (uint8_t *)&x$i;\n")
+    }
+    """
+        ${proc_prelude()}
+        typedef $init_ret (*initializer)($state_types);
+        typedef $ret (*operation)($types);
+        typedef _Bool (*predicate)($state_types);
+        static initializer start, reference_start;
+        static operation step, reference_step;
+        static predicate invariant;
+        static uint8_t *fast[$count], *slow[$count], *before[$n];
+        static const char *names[] = { ${std.text.join(names, ", ")} };
+        static uint64_t len[$n];
+        static sigjmp_buf recover;
+        static void trap(int sig) { siglongjmp(recover, sig); }
+        static int reset(initializer f, uint8_t **buf) {
+          if (sigsetjmp(recover, 1)) return 1;
+          f($state);
+          return 0;
+        }
+        static int invoke(operation f, uint8_t **buf, uint64_t *result) {
+          if (sigsetjmp(recover, 1)) return 1;
+          $call
+          return 0;
+        }
+        static int valid(uint8_t **buf) {
+          if (sigsetjmp(recover, 1)) return 0;
+          return !invariant || invariant($state);
+        }
+        static size_t passed, bails;
+        static void verdict(const char *kind) {
+          fprintf(reply, "%zu %zu %s\\n", passed, bails, kind);
+        }
+        static int different(uint8_t **expected, const char *kind) {
+          for (int i = 0; i < $n; ++i) {
+            if (!memcmp(fast[i], expected[i], len[i])) continue;
+            size_t j = 0;
+            while (fast[i][j] == expected[i][j]) ++j;
+            fprintf(reply, "%zu %zu %s %s byte %zu: fast=0x%02x expected=0x%02x\\n",
+                    passed, bails, kind, names[i], j, fast[i][j], expected[i][j]);
+            return 1;
+          }
+          return 0;
+        }
+        static void replay(char *c) {
+          passed = bails = 0;
+          for (int i = 0; i < $n; ++i) {
+            len[i] = strtoull(c, &c, 10);
+            if (len[i] > $DIFF_MAX_BYTES) exit(1);
+            memset(fast[i], 0, len[i]);
+            memset(slow[i], 0, len[i]);
+          }
+          if (reset(start, fast)) return verdict("init.fastTrap");
+          if (reset(reference_start, slow)) return verdict("init.refTrap");
+          if (different(slow, "init.initMismatch")) return;
+          if (!valid(slow)) return verdict("init.invariantViolated");
+          size_t steps = strtoull(c, &c, 10);
+          for (; passed < steps; ++passed) {
+        $scalars    for (int i = 0; i < $n; ++i) memcpy(before[i], fast[i], len[i]);
+            uint64_t a = 0, b = 0;
+            if (invoke(step, fast, &a)) return verdict("fastTrap");
+            int bail = $check;
+            if (bail && different(before, "dirtyBail")) return;
+            if (invoke(reference_step, slow, &b)) return verdict("refTrap");
+            if (bail) {
+              for (int i = 0; i < $n; ++i) memcpy(fast[i], slow[i], len[i]);
+            } else {
+              if (a != b) {
+                fprintf(reply, "%zu %zu retMismatch fast=%" PRIu64 " ref=%" PRIu64 "\\n", passed, bails, a, b);
+                return;
+              }
+              if (different(slow, "stateMismatch")) return;
+            }
+            if (!valid(slow)) return verdict("invariantViolated");
+            bails += bail;
+          }
+          verdict("ok");
+        }
+        int main(int argc, char **argv) {
+          if (argc != 6) return 1;
+          reply = fdopen(dup(STDOUT_FILENO), "w");
+          if (!reply || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
+          start = load(argv[1], "${plan.init.name}");
+          step = load(argv[1], "${plan.step.name}");
+          reference_start = load(argv[2], argv[3]);
+          reference_step = load(argv[2], argv[4]);
+          if (argv[5][0]) invariant = load(argv[1], argv[5]);
+          signal(SIGILL, trap);
+          signal(SIGTRAP, trap);
+          signal(SIGFPE, trap);
+          signal(SIGSEGV, trap);
+          signal(SIGBUS, trap);
+          for (int i = 0; i < $n; ++i) {
+            fast[i] = aligned_alloc(${plan.alignment}, $DIFF_MAX_BYTES);
+            slow[i] = aligned_alloc(${plan.alignment}, $DIFF_MAX_BYTES);
+            before[i] = malloc($DIFF_MAX_BYTES);
+            if (!fast[i] || !slow[i] || !before[i]) return 1;
+          }
+          char *line = NULL;
+          size_t cap = 0;
+          report("ready");
+          fflush(reply);
+          while (getline(&line, &cap, stdin) > 0) {
+            replay(line);
+            fflush(reply);
+          }
+          return 0;
+        }
+
+        """
+}
+
+priv fn dst_run(o: DstOptions) -> Result<u8, str> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let fast = match load_lean_target(o.path, "") { .Ok(t) => t, .Err(e) => return .Err(e) }
+    if dst_globals(fast) is .Err(e) { return .Err(e) }
+    let ir = fast.modules[0].ir
+    let plan = match dst_plan(o, ir) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let tmp = std.r#test.TempDir.with_prefix("mallow_dst_") catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot create a temporary directory: $kind")
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let reference = match dst_reference(o, ir, mut plan, dir) { .Ok(path) => path, .Err(e) => return .Err(e) }
+    if proc_library(fast, "$dir/fast") is .Err(e) { return .Err("fast: $e") }
+    let args: Vec<str> = ["$dir/fast.so", reference, o.ref_init.clone(), o.ref_step.clone(), plan.invariant.clone()]
+    let runner = match proc_start(dir, dst_runner(plan), move args) {
+        .Ok(child) => move child
+        .Err(e) => return .Err(e)
+    }
+    defer std.sys.IoChild.abort(move runner)
+    dst_session(o, plan, mut runner)
+}
+
+pub fn run_dst_proc(args: Vec<str>, stem: str) -> u8 needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(o) = dst_options(args, stem) else {
+        std.sys.Stdio.eprintln("""
+            usage: mallow dst <file.mlw> [--ref-file <ref.mlw> | --ref-so <libref.so>]
+                       [--init <name>] [--step <name>] [--invariant <name>]
+                       [--ref-init <name>] [--ref-step <name>]
+                       [--slice-len <name>=<N> ...] [--on-bail <val>]
+                       [--steps N] [--trials T] [--seed S]
+                       [--cases <dir>] [--save-cases [<dir>]]
+            """)
+        return 2
+    }
+    match dst_run(o) {
+        .Ok(code) => code
+        .Err(e) => { std.sys.Stdio.eprintln("error: dst: $e"); 1 }
+    }
+}
+
+// Rows contain a variant index followed by storage-width scalar words.
+priv struct DstTrace {
+    lengths: Vec<u64>
+    rows: Vec<Vec<u64>> = []
+}
+
+priv fn dst_read(path: str, plan: DstPlan) -> Result<DstTrace, str> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if !(stat is .Some(s) && s.kind is .File && s.len <= 64 * DIFF_MAX_BYTES) { return .Err("expected a regular trace up to 64 MiB") }
+    let body: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(content) = body else { return .Err("cannot read trace") }
+    let trace = DstTrace { lengths: plan.lengths.clone() }
+    let headers: Vec<str> = []
+    let n = plan.init.args.len()
+    let line_no = 0u64
+    for raw in content.split("\n") {
+        line_no += 1
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("#") {
+            if line.starts_with("# slice ") { headers.push(line[8..].trim().clone()) }
+            if line.starts_with("# mallow-dst ") && line != "# mallow-dst v1" { return .Err("unsupported trace version '$line'") }
+            continue
+        }
+        let words = line.replace("\t", " ").split(" ").filter { w => !w.is_empty() }
+        let .Some(op) = plan.names.find_index({ name => name == words[0] }) else { return .Err("line $line_no: unknown operation '${words[0]}'") }
+        if words.len() != plan.step.args.len() - n { return .Err("line $line_no: expected ${plan.step.args.len() - n - 1} scalar arguments") }
+        let row: Vec<u64> = [op]
+        for j in 1..words.len() {
+            let a = plan.step.args[n + j]
+            let leaf = a.leaves[0]
+            let .Some(t) = mallow.ir.lang_scalar_ty(leaf.prim) else { return .Err("unsupported '${a.ty}'") }
+            let err = "line $line_no: invalid value '${words[j]}' for '${a.name}' (${a.ty})"
+            let .Some(w) = proc_literal(t, words[j]) else { return .Err(err) }
+            if !leaf.domain.is_empty() && !leaf.domain.contains(w) { return .Err(err) }
+            row.push(w)
+        }
+        if trace.rows.len() >= DST_MAX_STEPS { return .Err("more than $DST_MAX_STEPS steps") }
+        trace.rows.push(move row)
+    }
+    if dst_lengths(plan.init, headers, mut trace.lengths) is .Err(e) { return .Err(e) }
+    .Ok(trace)
+}
+
+priv fn dst_text(plan: DstPlan, trace: DstTrace) -> str {
+    let out = "# mallow-dst v1\n"
+    let n = plan.init.args.len()
+    for i in 0..n {
+        let a = plan.init.args[i]
+        if a.many { out.push("# slice ${a.name}=${trace.lengths[i]}\n") }
+    }
+    for row in trace.rows {
+        out.push(plan.names[row[0]])
+        for j in 1..row.len() {
+            let p = plan.step.args[n + j].leaves[0].prim
+            if diff_signed(p) { out.push(" ${diff_extend(p, row[j])}") } else { out.push(" ${row[j]}") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn dst_save(o: DstOptions, body: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(root) = o.save else {
+        say("hint: re-run with --save-cases [dir] to save this shrunk trace")
+        return .Ok(())
+    }
+    let hash = mallow.runtime.sha256_hex(std.bytes.of_str(body))
+    let path = std.path.join(root, "${hash[..16]}.trace")
+    if (try std.sys.Fs.make_dir_all(root)).is_err() { return .Err("cannot create '$root'") }
+    if std.sys.Fs.exists(path) ?? false {
+        let current: Option<str> = try std.sys.Fs.read_text(path)
+        if current != .Some(body.clone()) { return .Err("refusing to overwrite '$path'") }
+    } else if (try std.sys.write_text(path, body)).is_err() { return .Err("cannot save '$path'") }
+    say("saved: $path")
+    .Ok(())
+}
+
+// Pin slice lengths when reusing diff's scalar precondition repair. No state
+// bytes are generated here: every replay starts with zeroed native storage.
+priv fn dst_bound(atom: mallow.ir.PredAtom, plan: DstPlan) -> mallow.ir.PredAtom {
+    if atom is .ParamLen(name) && plan.step.args.find_index({ a => a.name == name && a.many }) is .Some(i) {
+        return .Const(plan.lengths[i].to_i64())
+    }
+    atom.clone()
+}
+
+priv fn dst_generate(plan: DstPlan, steps: u64, mut g: DiffGen) -> Result<DstTrace, str> {
+    let trace = DstTrace { lengths: plan.lengths.clone() }
+    let n = plan.init.args.len()
+    let scalars = DiffPlan { name: plan.step.name.clone() }
+    let trial: Vec<Vec<u8>> = []
+    for j in n..plan.step.args.len() {
+        scalars.args.push(plan.step.args[j].clone())
+        trial.push(diff_zeros(plan.step.args[j].size))
+    }
+    for q in plan.step.pre {
+        scalars.pre.push(mallow.ir.IrPred { lhs: dst_bound(q.lhs, plan), op: q.op, rhs: dst_bound(q.rhs, plan), text: q.text.clone() })
+    }
+    let bound = 0u64
+    for i in 0..n {
+        if plan.init.args[i].many && (bound == 0 || plan.lengths[i] < bound) { bound = plan.lengths[i] }
+    }
+    let attempts = 0u64
+    while trace.rows.len() < steps {
+        if attempts >= steps * 8 + 64 { return .Err("could not generate steps satisfying both contracts, check --slice-len") }
+        let op = mallow.fuzz.splitmix64(mut g.state) % plan.names.len()
+        let row: Vec<u64> = [op]
+        for j in 1..scalars.args.len() {
+            let leaf = scalars.args[j].leaves[0]
+            // Revisit small slot IDs as well as boundaries and full-width inputs.
+            let w = if bound > 0 && leaf.domain.is_empty() && mallow.fuzz.splitmix64(mut g.state) % 2 == 0 {
+                mallow.fuzz.splitmix64(mut g.state) % std.num.min(bound, 8) & diff_mask(leaf.prim)
+            } else { diff_pick(mut g, leaf, plan.step.marks, attempts) }
+            row.push(w)
+        }
+        attempts += 1
+        if !scalars.pre.is_empty() {
+            for j in 0..row.len() {
+                diff_put(mut trial[j], 0, scalars.args[j].leaves[0].prim, if j == 0 { plan.codes[op] } else { row[j] })
+            }
+            if !diff_repair(scalars, mut trial, scalars.args[0].name, mallow.fuzz.splitmix64(mut g.state)) { continue }
+            let valid = true
+            for j in 0..row.len() {
+                let leaf = scalars.args[j].leaves[0]
+                let w = diff_get(trial[j], 0, leaf.prim)
+                if j == 0 { valid = w == plan.codes[op] }
+                else if !leaf.domain.is_empty() && !leaf.domain.contains(w) { valid = false }
+                else { row[j] = w }
+            }
+            if !valid { continue }
+        }
+        trace.rows.push(move row)
+    }
+    .Ok(trace)
+}
+
+priv struct DstVerdict {
+    passed: u64
+    bails: u64
+    kind: str
+    op: Option<u64> = .None
+    detail: str
+}
+
+priv fn dst_replay(plan: DstPlan, trace: DstTrace, mut runner: std.sys.IoChild) -> Result<DstVerdict, str> {
+    let request = ""
+    for i in 0..plan.init.args.len() { request.push("${trace.lengths[i] * plan.init.args[i].size} ") }
+    request.push("${trace.rows.len()}")
+    for row in trace.rows {
+        request.push(" ${plan.codes[row[0]]}")
+        for j in 1..row.len() { request.push(" ${row[j]}") }
+    }
+    request.push("\n")
+    let .Some(reply) = diff_ask(mut runner, request, 5_000_000_000) else { return .Err("native runner stopped or timed out") }
+    let parts = reply.split(" ")
+    let err = "invalid native reply '$reply'"
+    if parts.len() < 3 { return .Err(err) }
+    let done: Option<u64> = try std.num.parse_u64(parts[0])
+    let count: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(passed) = done else { return .Err(err) }
+    let .Some(bails) = count else { return .Err(err) }
+    if bails > passed || passed > trace.rows.len() { return .Err(err) }
+    let verdict = DstVerdict { passed, bails, kind: parts[2].clone(), detail: reply[(parts[0].len() + parts[1].len() + 2)..].clone() }
+    if verdict.kind.starts_with("init.") {
+        verdict.detail = verdict.detail[5..].clone()
+    } else if verdict.kind != "ok" {
+        if passed == trace.rows.len() { return .Err(err) }
+        verdict.op = .Some(trace.rows[passed][0])
+    }
+    .Ok(verdict)
+}
+
+// SameFailure in Core/DstTrace: keep the original kind and operation, even
+// when a shorter candidate fails at an earlier index. Never count these calls.
+priv fn dst_shrink(plan: DstPlan, mut trace: DstTrace, original: DstVerdict, mut runner: std.sys.IoChild) -> Result<(), str> {
+    if original.op.is_none() { trace.rows.truncate(0); return .Ok(()) }
+    trace.rows.truncate(original.passed + 1)
+    let budget = 4000u64
+    let size = std.num.max(1, trace.rows.len() / 2)
+    while size > 0 && budget > 0 {
+        let kept = false
+        for start in 0..trace.rows.len() {
+            if budget == 0 { break }
+            let candidate = DstTrace { lengths: trace.lengths.clone() }
+            for i in 0..trace.rows.len() {
+                if i < start || i >= start + size { candidate.rows.push(trace.rows[i].clone()) }
+            }
+            budget -= 1
+            match dst_replay(plan, candidate, mut runner) {
+                .Err(e) => return .Err(e)
+                .Ok(v) => {
+                    if v.kind == original.kind && v.op == original.op {
+                        candidate.rows.truncate(v.passed + 1)
+                        trace = move candidate
+                        kept = true
+                        break
+                    }
+                }
+            }
+        }
+        size = if kept { std.num.max(1, trace.rows.len() / 2) } else { size / 2 }
+    }
+    // A slot ID can be shared by several operations. Try zeroing a
+    // whole column first so a same-slot failure can simplify as a unit.
+    for j in 1..(plan.step.args.len() - plan.init.args.len()) {
+        if budget == 0 { break }
+        let leaf = plan.step.args[plan.init.args.len() + j].leaves[0]
+        if !leaf.domain.is_empty() && !leaf.domain.contains(0) || !trace.rows.any({ row => row[j] != 0 }) { continue }
+        let candidate = trace.clone()
+        for k in 0..candidate.rows.len() { candidate.rows[k][j] = 0 }
+        budget -= 1
+        match dst_replay(plan, candidate, mut runner) {
+            .Err(e) => return .Err(e)
+            .Ok(v) => {
+                if v.kind == original.kind && v.op == original.op {
+                    candidate.rows.truncate(v.passed + 1)
+                    trace = move candidate
+                }
+            }
+        }
+    }
+    let i = 0u64
+    while i < trace.rows.len() && budget > 0 {
+        for j in 1..trace.rows[i].len() {
+            let leaf = plan.step.args[plan.init.args.len() + j].leaves[0]
+            let old = trace.rows[i][j]
+            let values: Vec<u64> = [0, 1, 2, 3, 4, 8, 16]
+            if !leaf.domain.is_empty() { values = leaf.domain.clone() }
+            for w in values {
+                if w >= old || budget == 0 { break }
+                trace.rows[i][j] = w
+                budget -= 1
+                match dst_replay(plan, trace, mut runner) {
+                    .Err(e) => return .Err(e)
+                    .Ok(v) => {
+                        if v.kind == original.kind && v.op == original.op {
+                            trace.rows.truncate(v.passed + 1)
+                            break
+                        }
+                    }
+                }
+                trace.rows[i][j] = old
+            }
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+priv struct DstCounts {
+    replayed: u64 = 0
+    trials: u64 = 0
+    steps: u64 = 0
+    bails: u64 = 0
+    hits: u64 = 0
+    variants: Vec<u64> = []
+}
+
+priv fn dst_receipt(plan: DstPlan, counts: DstCounts) -> str {
+    let text = "[TESTED, not proved]: replayed=${counts.replayed}, generated trials=${counts.trials}, generated steps=${counts.steps}"
+    for i in 0..plan.names.len() { text.push(", ${plan.names[i]}=${counts.variants[i]}") }
+    if plan.bail.is_some() { text.push(", bails=${counts.bails}, fast_hits=${counts.hits}") }
+    text
+}
+
+priv fn dst_session(o: DstOptions, plan: DstPlan, mut runner: std.sys.IoChild) -> Result<u8, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let root = if o.cases.is_empty() { o.root } else { o.cases }
+    let paths: Vec<str> = []
+    if !o.cases.is_empty() || (std.sys.Fs.exists(root) ?? false) {
+        let entries = std.sys.Fs.list(root) catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot list '$root': $kind")
+        }
+        for e in entries { if e.name.ends_with(".trace") { paths.push(std.path.join(root, e.name)) } }
+        paths.sort()
+    }
+    let counts = DstCounts {}
+    for _ in plan.names { counts.variants.push(0) }
+    let g = DiffGen { state: o.seed }
+    for i in 0..(paths.len() + o.trials) {
+        let corpus = i < paths.len()
+        let origin = if corpus { paths[i].clone() } else { "seed ${o.seed}, trial ${i - paths.len() + 1}" }
+        let input = if corpus { dst_read(origin, plan) } else { dst_generate(plan, o.steps, mut g) }
+        let trace = match input { .Ok(t) => t, .Err(e) => return .Err("$origin: $e") }
+        let v = match dst_replay(plan, trace, mut runner) { .Ok(r) => r, .Err(e) => return .Err("$origin: $e") }
+        let exercised = if v.op.is_some() { v.passed + 1 } else { v.passed }
+        for j in 0..exercised { counts.variants[trace.rows[j][0]] += 1 }
+        counts.bails += v.bails
+        counts.hits += v.passed - v.bails
+        if corpus { counts.replayed += 1 } else { counts.trials += 1; counts.steps += exercised }
+        if v.kind == "ok" { continue }
+        let at = if v.op is .Some(op) { "step ${v.passed} (${plan.names[op]})" } else { "init" }
+        say("failed ${dst_receipt(plan, counts)}\n$origin: $at: ${v.detail}")
+        let old = trace.rows.len()
+        if dst_shrink(plan, mut trace, v, mut runner) is .Err(e) { return .Err(e) }
+        let body = dst_text(plan, trace)
+        say("shrunk trace: $old -> ${trace.rows.len()} steps\n${body.trim()}")
+        if dst_save(o, body) is .Err(e) { return .Err(e) }
+        return .Ok(1)
+    }
+    let missing: Vec<str> = []
+    for i in 0..plan.names.len() { if counts.variants[i] == 0 { missing.push(plan.names[i].clone()) } }
+    if plan.bail.is_some() {
+        if counts.bails == 0 { missing.push("bail path") }
+        if counts.hits == 0 { missing.push("fast path") }
+    }
+    if !missing.is_empty() {
+        say("incomplete ${dst_receipt(plan, counts)}")
+        return .Err("coverage: never exercised ${std.text.join(missing, ", ")}\nhint: use --cases <dir> with .trace inputs exercising the missing paths")
+    }
+    say("ok ${dst_receipt(plan, counts)}")
+    .Ok(0)
+}

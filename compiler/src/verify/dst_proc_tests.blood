@@ -1,0 +1,232 @@
+namespace mallow
+
+priv fn native_dst(dir: str, extra: Vec<str>, expected: u8) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("$dir/mallow")
+    cmd.cwd = dir.clone()
+    cmd.args = ["dst", "ring.mlw", "--trials", "10", "--steps", "100", "--seed", "42"]
+    for a in extra { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => output
+        e => fail e
+    }
+    if out.status != (.Code { code: expected }) {
+        std.sys.Stdio.eprintln("dst $extra: ${out.status}\n${out.stdout}\n${out.stderr}")
+        assert false
+    }
+    out
+}
+
+// Every out-of-bounds call bails. The reference advances the counter even on
+// those calls, so the next hit checks adoption of the reference post-state.
+priv fn dst_ring() -> str {
+    """
+        target x86_64;
+        enum Op : u8 { Finish = 2, Submit = 0, Complete = 1 }
+        layout Ring { count:u64, capacity:u64 }
+        export proc init(s:mut ptr<Ring>, slots:mut slice<u8>) {
+            s.capacity = slots.len;
+        }
+        export readonly proc invariant(s:ptr<Ring>, slots:slice<u8>)->bool {
+            return s.capacity == slots.len;
+        }
+        export proc step(s:mut ptr<Ring>, slots:mut slice<u8>, op:Op, i:u64)->u64 on_bail(0) unchanged {
+            if i >= slots.len { return 0; }
+            s.count = s.count + 1;
+            if op == Op.Submit { slots[i] = 1; }
+            if op == Op.Complete && slots[i] == 1 { slots[i] = 2; }
+            if op == Op.Finish && slots[i] == 2 { slots[i] = 0; }
+            return 1;
+        }
+        """
+}
+
+priv fn dst_slow() -> str {
+    dst_ring().replace(" on_bail(0) unchanged", "").replace("if i >= slots.len { return 0; }",
+        "if i >= slots.len { s.count = s.count + 1; return 1; }")
+}
+
+@timeout(ms: 600000)
+test "CLI dst compares pointer and slice state, checks coverage and rejects hidden state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dst_ring_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/ring.mlw", dst_ring())?
+        std.sys.write_text("$dir/slow.mlw", dst_slow())?
+        let ok = native_dst(dir, ["--ref-file", "slow.mlw", "--slice-len", "slots=8"], 0)?
+        assert ok.stdout.contains("ok [TESTED, not proved]: replayed=0, generated trials=10, generated steps=1000, Submit=")
+        assert ok.stdout.contains("Complete=") && ok.stdout.contains("Finish=")
+        assert ok.stdout.contains("bails=") && ok.stdout.contains("fast_hits=") && !ok.stdout.contains("=0, fast_hits=")
+        std.sys.Fs.make_dir_all("$dir/cases/ring")?
+        let path = "$dir/cases/ring/a.trace"
+        std.sys.write_text(path, "# mallow-dst v1\n# slice slots=8\nSubmit 0x8\n")?
+        let partial = native_dst(dir, ["--ref-file", "slow.mlw", "--trials", "0"], 1)?
+        assert partial.stderr.contains("never exercised Complete, Finish, fast path") && partial.stderr.contains("--cases <dir>")
+        assert partial.stdout.contains("Submit=1, Complete=0, Finish=0, bails=1, fast_hits=0")
+        std.sys.write_text(path, "Submit 0\nComplete 0\nFinish 0\n")?
+        assert native_dst(dir, ["--trials", "0"], 1)?.stderr.contains("never exercised bail path")
+        std.sys.write_text(path, "Unknown 1\n")?
+        assert native_dst(dir, [], 1)?.stderr.contains("a.trace: line 1: unknown operation")
+        std.sys.write_text("$dir/ring.mlw", "${dst_ring()}\nglobal hidden:u64;\n")?
+        assert native_dst(dir, [], 1)?.stderr.contains("mutable global 'hidden'")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI dst shrinks a generated sequence to three steps and deduplicates opt-in trace saves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dst_shrink_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/ring.mlw", dst_ring().replace("slots[i] = 0;", "slots[i] = 3;"))?
+        std.sys.write_text("$dir/slow.mlw", dst_slow())?
+        let bug = native_dst(dir, ["--ref-file", "slow.mlw", "--slice-len", "slots=8"], 1)?
+        assert bug.stdout.contains("stateMismatch slots byte") && bug.stdout.contains("shrunk trace: 100 -> 3 steps")
+        assert bug.stdout.contains("hint: re-run with --save-cases [dir]") && !std.sys.Fs.exists("$dir/cases")?
+        for _ in 0..2 {
+            let saved = native_dst(dir, ["--ref-file", "slow.mlw", "--slice-len", "slots=8", "--save-cases", "saved"], 1)?
+            assert saved.stdout.contains("saved: saved/") && !saved.stdout.contains("hint:")
+        }
+        let files = std.sys.Fs.list("$dir/saved")?
+        assert files.len() == 1 && files[0].name.len() == 22 && files[0].name.ends_with(".trace")
+        let body = std.sys.Fs.read_text("$dir/saved/${files[0].name}")?
+        assert body == "# mallow-dst v1\n# slice slots=8\nSubmit 0\nComplete 0\nFinish 0\n"
+        let replay = native_dst(dir, ["--ref-file", "slow.mlw", "--cases", "saved", "--trials", "0"], 1)?
+        assert replay.stdout.contains("saved/${files[0].name}: step 2 (Finish): stateMismatch")
+        assert replay.stdout.contains("replayed=1, generated trials=0, generated steps=0, Submit=1, Complete=1, Finish=1")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI dst stops on dirty bail, init mismatch or a failed invariant after adoption" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dst_bail_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.Fs.make_dir_all("$dir/inputs")?
+        std.sys.write_text("$dir/inputs/a.trace", "# slice slots=1\nFinish 2\nSubmit 0\n")?
+        let args: Vec<str> = ["--ref-file", "slow.mlw", "--cases", "inputs", "--on-bail", "0"]
+        // A declared dirty on_bail would be rejected statically, so supply the sentinel on the CLI.
+        let dirty = dst_ring().replace(" on_bail(0) unchanged", "").replace("return 0;", "if slots.len > 0 { slots[0] = 9; } return 0;")
+        std.sys.write_text("$dir/ring.mlw", dirty)?
+        std.sys.write_text("$dir/slow.mlw", dst_slow())?
+        let bail = native_dst(dir, args, 1)?
+        assert bail.stdout.contains("step 0 (Finish): dirtyBail slots byte 0") && bail.stdout.contains("2 -> 1 steps")
+        std.sys.write_text("$dir/ring.mlw", dst_ring())?
+        std.sys.write_text("$dir/slow.mlw", dst_slow().replace("s.capacity = slots.len;", "s.capacity = 0;"))?
+        assert native_dst(dir, args, 1)?.stdout.contains("initMismatch s byte")
+        std.sys.write_text("$dir/slow.mlw", dst_slow().replace("s.count = s.count + 1;", "s.capacity = 0;"))?
+        assert native_dst(dir, args, 1)?.stdout.contains("step 0 (Finish): invariantViolated")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI dst runs a trusted C reference with independent symbols and slice lengths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dst_host_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/ring.mlw", dst_ring())?
+        std.sys.write_text("$dir/host.c", """
+            #include <stdint.h>
+            struct ring { uint64_t count, capacity; };
+            void begin(struct ring *s, uint8_t *slots, uint64_t n) { s->capacity = n; }
+            uint64_t run(struct ring *s, uint8_t *slots, uint64_t n, uint8_t op, uint64_t i) {
+                ++s->count;
+                if (i < n) {
+                    if (!op) slots[i] = 1;
+                    if (op == 1 && slots[i] == 1) slots[i] = 2;
+                    if (op == 2 && slots[i] == 2) slots[i] = 0;
+                }
+                return 1;
+            }
+            """)?
+        let cc = std.sys.command("cc")
+        cc.args = ["-shared", "-fPIC", "$dir/host.c", "-o", "$dir/host.so"]
+        let _ = std.sys.Process.run(cc)?
+        let ok = native_dst(dir, ["--ref-so", "host.so", "--ref-init", "begin", "--ref-step", "run"], 0)?
+        assert ok.stdout.contains("ok [TESTED, not proved]") && ok.stdout.contains("fast_hits=")
+        assert native_dst(dir, ["--ref-so", "host.so", "--ref-file", "ref.mlw"], 2)?.stderr.contains("usage: mallow dst")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI dst replays independent buffers, signed discriminants and typed scalar arguments in file order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dst_multi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        let src = """
+            target x86_64;
+            enum Op : i8 { Pop = 17, Push = -2 }
+            enum Kind : u8 { Red = 1, Blue = 5 }
+            layout Head { n:u64 }
+            layout Sqe align(64) { count:u64 }
+            export proc begin(x:mut ptr<Head>, y:mut ptr<Head>, sqes:mut slice<Sqe>, a:mut slice<u8>, b:mut slice<u64>) {
+                x.n = a.len;
+                y.n = b.len;
+            }
+            export proc update(x:mut ptr<Head>, y:mut ptr<Head>, sqes:mut slice<Sqe>, a:mut slice<u8>, b:mut slice<u64>,
+                               op:Op, i:i16, yes:bool, kind:Kind)->u64 {
+                if yes && i == -2 && kind == Kind.Blue { return 17; }
+                return 0;
+            }
+            export readonly proc valid(x:ptr<Head>, y:ptr<Head>, sqes:slice<Sqe>, a:slice<u8>, b:mut slice<u64>)->bool {
+                return x.n == 7 && y.n == 3 && sqes.len == 4;
+            }
+            """
+        std.sys.write_text("$dir/ring.mlw", src)?
+        std.sys.write_text("$dir/ref.mlw", src)?
+        std.sys.Fs.make_dir_all("$dir/cases/ring")?
+        let root = "$dir/cases/ring"
+        std.sys.write_text("$root/b.trace", "Pop 0 false 1\n")?
+        std.sys.write_text("$root/a.trace", "# slice sqes=4\nPush -0x2 true 5\n")?
+        let args: Vec<str> = ["--init", "begin", "--step", "update", "--invariant", "valid", "--ref-file", "ref.mlw",
+                              "--slice-len", "a=7", "--slice-len", "b=3", "--slice-len", "sqes=4", "--trials", "0"]
+        let ok = native_dst(dir, args, 0)?
+        assert ok.stdout.contains("replayed=2, generated trials=0, generated steps=0, Push=1, Pop=1")
+        std.sys.write_text("$dir/ref.mlw", src.replace("return 17;", "return 18;"))?
+        std.sys.write_text("$root/b.trace", "Pop 0 false 2\n")?
+        let mismatch = native_dst(dir, args, 1)?
+        assert mismatch.stdout.contains("a.trace: step 0 (Push): retMismatch fast=17 ref=18")
+        assert mismatch.stdout.contains("Push -2 1 5")
+        std.sys.write_text("$dir/ref.mlw", src)?
+        assert native_dst(dir, args, 1)?.stderr.contains("b.trace: line 1: invalid value '2'")
+        std.sys.write_text("$dir/ref.mlw", src.replace("Pop = 17, Push = -2", "Pop = -2, Push = 17"))?
+        assert native_dst(dir, args, 1)?.stderr.contains("ABI mismatch")
+    }
+}
+
+@timeout(ms: 600000)
+test "CLI dst handles opaque slice elements, void steps with no extra arguments, and traps on replay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dst_raw_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        build_cli("$dir/mallow")?
+        std.sys.write_text("$dir/ring.mlw", """
+            target x86_64;
+            enum Op : u8 { Toggle = 2 }
+            export proc init(states:mut slice<u64>, cells:mut slice<f16>, ids:mut slice<index<u32>>) {}
+            export proc step(states:mut slice<u64>, cells:mut slice<f16>, ids:mut slice<index<u32>>, op:Op)
+                requires states.len > 0 {
+                states[0] = states[0] + 1;
+            }
+            """)?
+        assert native_dst(dir, ["--steps", "1", "--trials", "1", "--slice-len", "cells=0"], 0)?.stdout.contains("Toggle=1")
+        assert native_dst(dir, ["--slice-len", "absent=1"], 1)?.stderr.contains("unknown state slice")
+        std.sys.Fs.make_dir_all("$dir/inputs")?
+        std.sys.write_text("$dir/inputs/a.trace", "# slice states=0\nToggle\nToggle\n")?
+        let trap = native_dst(dir, ["--cases", "inputs", "--save-cases"], 1)?
+        assert trap.stdout.contains("step 0 (Toggle): fastTrap") && trap.stdout.contains("saved: cases/ring/")
+        let replay = native_dst(dir, ["--trials", "0"], 1)?
+        assert replay.stdout.contains("fastTrap") && replay.stdout.contains("shrunk trace: 1 -> 1 steps")
+    }
+}

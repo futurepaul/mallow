@@ -103,6 +103,11 @@ priv fn usage_text() -> str {
           mallow import-wasm <file.wasm> [--export <name>...] [-m <ModuleName>] -o <RefWasm.lean>
           mallow diff <file.mlw> --proc <fast> --ref <slow> [--ref-file <other.mlw> | --ref-so <path.so>] [--on-bail <val>]
                       [--trials N] [--seed S] [--cases <dir>] [--save-cases [<dir>]]
+          mallow dst <file.mlw> [--ref-file <ref.mlw> | --ref-so <libref.so>]
+                     [--init <name>] [--step <name>] [--invariant <name>]
+                     [--ref-init <name>] [--ref-step <name>]
+                     [--slice-len <name>=<N> ...] [--on-bail <val>]
+                     [--steps N] [--trials T] [--seed S] [--cases <dir>] [--save-cases [<dir>]]
           mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def> [--lean-file <Spec.lean>] [--lean-dir <dir>] [--import <Module>] [--trials N] [--seed S] [--emit-types <Types.lean>]
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
           mallow probe-mach
@@ -176,6 +181,16 @@ priv fn usage_text() -> str {
         n = 17, flag = true, buf = [0, 1, 0xff] or x = hex:0000803f for exact memory bytes.
         Lines starting with # are comments. Legacy positional hex files still work.
 
+        dst tests stateful x86_64 exports on Linux. init takes mut pointers to layouts and/or
+        mut slices (16 elements by default). step takes the same state, an enum operation,
+        then integer, bool or enum arguments. An exported readonly invariant returns bool.
+        Reference names and file default to the fast ones. A trusted --ref-so must use the
+        same ABI and keep all mutable state in the supplied buffers. Clean bails adopt the
+        reference state. Every operation and both paths in bail mode must run.
+        Replay sorted .trace files in cases/<module> or --cases first (--trials 0 for replay
+        only). Write one operation per line, e.g. Submit 0 0x1000, with optional # slice
+        slots=8 headers. Only --save-cases writes a shrunk failure.
+
         diff-lean runs a procedure and a Lean definition on the same inputs, and shrinks the first
         input on which they differ. It takes any safe x86_64 procedure that a Lean type can call:
         loops, slices, SIMD, calls and structs. Agreement is evidence from samples, not a proof.
@@ -226,7 +241,7 @@ priv fn usage_text() -> str {
         Unused private procedures are errors (E0208). Calls from exports, GPU kernels and
         inline procedures count across all target and comptime branches, including table dispatch.
         check evaluates law declarations at compile time. False or nonconstant laws fail with E0205.
-        Use trusted sources for diff, diff-check and diff-lean. Differential tests run compiled code.
+        Use trusted sources for dst, diff, diff-check and diff-lean. Differential tests run compiled code.
 
         """
 }
@@ -2315,6 +2330,7 @@ pub fn main() -> u8 {
         }
         if sub == "export-lean" { return cmd_export_lean(args) }
         if sub == "import-wasm" { return mallow.verify.run_import_wasm(args) }
+        if sub == "dst" { return mallow.verify.run_dst_proc(args, if args.len() > 1 { module_stem(args[1]) } else { "" }) }
         if sub == "diff" { return mallow.verify.run_diff_proc(args) }
         if sub == "diff-lean" { return mallow.verify.run_diff_lean(args) }
         if sub == "probe-mach" {

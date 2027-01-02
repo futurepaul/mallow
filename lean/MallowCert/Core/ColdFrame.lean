@@ -92,4 +92,76 @@ theorem restored {n lo hi row entry pc s} (ok : check n lo hi row = true)
   rw [ret] at h
   simpa [before,show ¬ (n+n ≤ n+i) by omega] using h
 
+
+/-- A native path follows the checked local CFG. A call and its return
+    form one edge, so its intermediate stack belongs to the callee. -/
+inductive Path {M : Type} (row : Nat → Row) (next : Nat → M → Nat → M → Prop)
+    (lo : Nat) (entry : M) : Nat → M → Prop where
+  | start : Path row next lo entry lo entry
+  | more {pc s dst t} : Path row next lo entry pc s → dst ∈ (row pc).succ →
+      next pc s dst t → Path row next lo entry dst t
+
+abbrev Slots := Nat → Option (BitVec 64)
+
+/-- Only live qwords participate. In particular the prologue and epilogue
+    are free to change SP, allocate storage and pop saved registers. -/
+def Effect (n : Nat) (r r' : Bank) (m m' : Slots) : Action → Prop
+  | .save j => (∀ i < n, r' i = r i) ∧ m' j = some (r j) ∧ ∀ i < j, m' i = m i
+  | .restore j => (∀ x, m j = some x → ∀ i < n, i ≠ j → r' i = r i) ∧
+      (∀ x, m j = some x → r' j = x) ∧ ∀ i < n, j < i → m' i = m i
+  | .body => ∀ i < n, m' i = m i
+  | _ => ∀ i < n, r' i = r i
+
+def Projects (n phase : Nat) (s : State) (r : Bank) (m : Slots) : Prop :=
+  (∀ i < n, s.reg i = r i) ∧
+  ∀ i < n, i < phase → phase ≤ n+i → m i = some (s.slot i)
+
+theorem project_step {n a s r m r' m'} (h : Projects n (before n a) s r m)
+    (ok : allowed n a = true) (eff : Effect n r r' m m' a) :
+    Projects n (after n a) (step s r' a) r' m' := by
+  obtain ⟨regs,slots⟩ := h
+  cases a <;> simp only [allowed,decide_eq_true_eq,Effect,before,Projects,after,step] at *
+  all_goals grind
+
+theorem refine_path {M : Type} {n lo hi row next entry pc t} (reg : M → Bank) (slot : M → Slots)
+    (ok : check n lo hi row = true) (path : Path row next lo entry pc t)
+    (transfer : ∀ pc s dst t, next pc s dst t → allowed n (row pc).action = true →
+      Effect n (reg s) (reg t) (slot s) (slot t) (row pc).action) :
+    lo ≤ pc ∧ pc < hi ∧ ∃ u, Reach row lo (reg entry) pc u ∧
+      Projects n (before n (row pc).action) u (reg t) (slot t) := by
+  simp only [check,Bool.and_eq_true,decide_eq_true_eq,beq_iff_eq,List.all_eq_true] at ok
+  induction path with
+  | start =>
+    refine ⟨Nat.le_refl _,ok.1.1,_,.start (fun _ => 0),?_⟩
+    rw [ok.1.2]
+    simp [Projects]
+  | @more pc s dst t _ edge run ih =>
+    obtain ⟨lb,ub,u,trace,h⟩ := ih
+    have good := ok.2 pc (List.mem_range'_1.mpr (by omega))
+    obtain ⟨⟨l,r⟩,phase⟩ := good.2 dst edge
+    exact ⟨l,r,_,.next (reg t) trace edge,phase ▸ project_step h good.1 (transfer _ _ _ _ run good.1)⟩
+
+theorem native_restored {M : Type} {n lo hi row next entry pc t} (reg : M → Bank) (slot : M → Slots)
+    (ok : check n lo hi row = true) (path : Path row next lo entry pc t)
+    (transfer : ∀ pc s dst t, next pc s dst t → allowed n (row pc).action = true →
+      Effect n (reg s) (reg t) (slot s) (slot t) (row pc).action)
+    (ret : (row pc).action = .ret) : ∀ i < n, reg t i = reg entry i := by
+  obtain ⟨_,_,_,trace,h⟩ := refine_path reg slot ok path transfer
+  exact fun i hi => (h.1 i hi).symm.trans (restored ok trace ret i hi)
+
+/-- Native execution carries no frame actions, successor lists or abstract
+    slot trace. The ISA lemmas recover the checked path. -/
+inductive Exec {M : Type} (next : Nat → M → Nat → M → Prop)
+    (lo : Nat) (entry : M) : Nat → M → Prop where
+  | start : Exec next lo entry lo entry
+  | more {pc s dst t} : Exec next lo entry pc s → next pc s dst t → Exec next lo entry dst t
+
+theorem Exec.path {M : Type} {row : Nat → Row} {next : Nat → M → Nat → M → Prop} {lo entry pc t}
+    (steps : Exec next lo entry pc t)
+    (edge : ∀ {pc s dst t}, next pc s dst t → dst ∈ (row pc).succ) :
+    Path row next lo entry pc t := by
+  induction steps with
+  | start => exact .start
+  | more _ step ih => exact .more ih (edge step) step
+
 end MallowCert.Core.ColdFrame

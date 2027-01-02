@@ -1,6 +1,8 @@
 import Lean
 import MallowCert.X86.CfgTvFfi
 
+#print axioms MallowCert.X86.Cfg.Agrees.afterCold
+
 namespace MallowCert.X86.Cfg.Audit
 open Core.CfgTv
 

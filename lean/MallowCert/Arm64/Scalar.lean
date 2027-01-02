@@ -322,6 +322,9 @@ theorem below_sound {x k : X} (h : x.toNat ≤ k.toNat) (ρ : Sym → X) : (belo
 
 def aluVal (op : Alu) (w : Arm64Width) (x y : Value) : Value :=
   match op,w with
+  | .mul,.w64 => match x,y with
+    | .ref i,.lit k => if i.isComposite then .top else .ref (.scaled i k.toNat)
+    | _,_ => .top
   | .add,.w64 => sumVal x y 0
   | .sub,.w64 => subVal x y
   | .udiv,.w64 => match x,y with
@@ -421,6 +424,12 @@ theorem alu_sound {v z : Value} {x y : X}
   · cases op <;> try trivial
     · simpa [aluResult,clip,aluVal] using sum_sound hv hz 0
     · exact sub_sound hv hz
+    · simp only [aluVal]
+      split <;> try trivial
+      split <;> try trivial
+      cases hv
+      cases hz
+      simp [Value.den,env,aluResult,clip]
     · simp only [aluVal]
       split
       · cases hz

@@ -29,7 +29,7 @@ test "cold proc is contextual, idempotent and restricted to direct internal safe
     }
 }
 
-test "cold proc x86 checks fresh ELF with wrong GPR, missing XMM restore or ordinary target" {
+test "cold proc x86 checks fresh ELF with wrong GPR, missing XMM save or restore or ordinary target" {
     provide { mallow.verify.MwCert } {
         let x = mallow.ir.compile_to_ir(cold_source(), .Some(.X86_64))
         assert x.diags.is_empty()
@@ -37,7 +37,7 @@ test "cold proc x86 checks fresh ELF with wrong GPR, missing XMM restore or ordi
         let original = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
         let good = certify_with_policy(x.ir, original, policy)?
         assert good.cfg.checked_procs == 3 && good.cfg.skipped_procs == 0
-        for kind in 0..3 {
+        for kind in 0..4 {
             let xm = original.clone()
             let changed = false
             if kind == 2 {
@@ -49,6 +49,8 @@ test "cold proc x86 checks fresh ELF with wrong GPR, missing XMM restore or ordi
                 for i in 0..body.len() {
                     if kind == 0 && body[i] is .StackLoad { reg: .Rdi, is_pop: true, .. } {
                         body[i] = .StackLoad { reg: .Rax, disp: 0, is_pop: true }
+                    } else if kind == 3 && body[i] is .VecStore { op: .Movsd, .. } {
+                        body[i] = .Nop
                     } else if kind == 1 && body[i] is .VecLoad { op: .Movsd, .. } {
                         body[i] = .Nop
                     } else { continue }
@@ -65,7 +67,7 @@ test "cold proc x86 checks fresh ELF with wrong GPR, missing XMM restore or ordi
     }
 }
 
-test "cold proc ARM checks fresh ELF and Mach-O with wrong GPR, missing D restore or ordinary target" {
+test "cold proc ARM checks fresh ELF and Mach-O with wrong GPR, missing D save or restore or ordinary target" {
     provide { mallow.verify.MwCert } {
         let c = mallow.ir.compile_to_ir(cold_source(), .Some(.Arm64))
         assert c.diags.is_empty()
@@ -74,7 +76,7 @@ test "cold proc ARM checks fresh ELF and Mach-O with wrong GPR, missing D restor
             let policy = emit_arm64_policy_from_ir(c.ir, fmt)?
             check_arm64_artifact(policy, arm_certificate(original)?, arm_image(original, fmt)?, original.cfg)?
             assert original.cfg.checked_procs == 3 && original.cfg.skipped_procs == 0
-            for kind in 0..3 {
+            for kind in 0..4 {
                 let bad = original.clone()
                 let changed = false
                 if kind == 2 {
@@ -88,6 +90,9 @@ test "cold proc ARM checks fresh ELF and Mach-O with wrong GPR, missing D restor
                         if !changed && kind == 0 && word & 0xffff83ff == 0xa8c103e1 {
                             // LDP xzr,x2 discards x1 but leaves SP and x2 alone.
                             word |= 31
+                            changed = true
+                        } else if !changed && kind == 3 && word & 0xffc003ff == 0xfd0003e1 {
+                            word = 0xaa0903e9
                             changed = true
                         } else if !changed && kind == 1 && word & 0xffc003ff == 0xfd4003e1 {
                             word = 0xaa0903e9

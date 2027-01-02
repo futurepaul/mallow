@@ -218,15 +218,85 @@ theorem sum_within {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d �
 #guard sumOK [⟨.reg 1,.reg 3,257⟩] (.reg 3) (.trunc .byte (.reg 0)) (.reg 1) 2
 #guard !sumOK [⟨.reg 1,.reg 3,257⟩] (.reg 3) (.trunc .byte (.reg 0)) (.reg 1) 3
 
+/-- Bound a byte cursor by any reachable element product. The other
+    summand can be a masked runtime displacement. -/
+private def bytesOK (es : List SymEdge) (l : Slice) (cursor extra : Sym) (bytes : Nat) : Bool :=
+  (reach es cursor).any fun d =>
+    match d.1 with
+    | .diff (.scaled i k) (.const cut) =>
+      i == l.count.id && k == l.stride && extra == Sym.zero &&
+        decide (cut ≤ lower es i * k) && decide (bytes ≤ d.2 + cut)
+    | .scaled i k =>
+      let add := if extra == Sym.zero then 0 else upper es extra
+      let need := Core.elements (add + bytes - d.2) k
+      0 < k && k == l.stride && (prove es i l.count.id need ||
+        (l.guarded && decide (upper es i + need ≤ 2^32)))
+    | _ => false
+
+private theorem bytes_sound {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν))
+    {l : Slice} {x y bytes span}
+    (nowrap : span < 2^64) (len : (env e ν l.count.id).toNat * l.stride ≤ span)
+    (gd : l.guarded = true → 2^32 * l.stride ≤ span)
+    (ok : bytesOK es l x y bytes = true) :
+    (env e ν x + env e ν y).toNat + bytes ≤ span := by
+  obtain ⟨d,hd,ok⟩ := List.any_eq_true.mp ok
+  have bound := reach_sound h x d hd
+  split at ok <;> try contradiction
+  · rename_i i k cut eq
+    simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+    obtain ⟨⟨⟨⟨rfl,rfl⟩,rfl⟩,fits⟩,enough⟩ := ok
+    have floor := Nat.mul_le_mul_right l.stride (lower_sound h l.count.id)
+    have stride : l.stride < 2^64 ∨ (env e ν l.count.id).toNat = 0 := by
+      by_cases z : (env e ν l.count.id).toNat = 0
+      · exact .inr z
+      have := Nat.le_mul_of_pos_left l.stride (show 0 < (env e ν l.count.id).toNat by omega)
+      omega
+    have prod : (env e ν (.scaled l.count.id l.stride)).toNat = (env e ν l.count.id).toNat * l.stride := by
+      rw [env,BitVec.toNat_mul,BitVec.toNat_ofNat]
+      rcases stride with small | z
+      · rw [Nat.mod_eq_of_lt small,Nat.mod_eq_of_lt (by omega)]
+      simp [z]
+    rw [eq,env_diff,env_const,BitVec.toNat_sub_of_le (by
+      rw [BitVec.le_def,prod,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega)]; omega),
+      prod,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega)] at bound
+    rw [env_zero,BitVec.add_zero]
+    omega
+  rename_i i k eq
+  simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq,Bool.or_eq_true] at ok
+  obtain ⟨⟨pos,rfl⟩,ok⟩ := ok
+  let add := if y = Sym.zero then 0 else upper es y
+  have extra : (env e ν y).toNat ≤ add := by
+    unfold add
+    split
+    · rename_i hy
+      simp [hy,env_zero]
+    exact upper_sound h y
+  let need := Core.elements (add + bytes - d.2) l.stride
+  have fit : ((env e ν i).toNat + need) * l.stride ≤ span := by
+    rcases ok with ok | ⟨guarded,ok⟩
+    · exact Nat.le_trans (Nat.mul_le_mul_right _ (prove_sound h ok)) len
+    · exact Nat.le_trans (Nat.mul_le_mul_right _ (Nat.le_trans
+        (Nat.add_le_add_right (upper_sound h i) _) ok)) (gd guarded)
+  have pad : add + bytes - d.2 ≤ need * l.stride := Core.elements_cover pos
+  have mul := Nat.mul_le_mul_left (env e ν i).toNat (Nat.mod_le l.stride (2^64))
+  rw [eq,env,BitVec.toNat_mul,BitVec.toNat_ofNat] at bound
+  have := Nat.mod_le ((env e ν i).toNat * (l.stride % 2^64)) (2^64)
+  rw [Nat.add_mul] at fit
+  rw [BitVec.toNat_add]
+  have := Nat.mod_le ((env e ν x).toNat + (env e ν y).toNat) (2^64)
+  omega
+
 /-- Index within a slice, or below the constant extent of a pointee. -/
 def elemOK (p : Arm64Policy) (es : List SymEdge) (b low i : Sym) (k d n : Nat) (wr : Bool) : Bool :=
   decide (0 < k ∧ k < 2^64) && ((p.slices.any fun l =>
-    b == l.base.id && k == l.stride && (!wr || l.write) &&
+    b == l.base.id && (!wr || l.write) && (
+    (k == 1 && (bytesOK es l i low (d+n) || bytesOK es l low i (d+n))) ||
+    (k == l.stride &&
     let units := Core.elements (d+n) l.stride
     (if low == Sym.zero then prove es i l.count.id units || splitOK es l.count.id i (Sym.const 0) units ||
         (l.guarded && decide (upper es i + units ≤ 2^32))
      else sumOK es l.count.id low i units ||
-        (l.guarded && decide (upper es low + upper es i + units ≤ 2^32)))) ||
+        (l.guarded && decide (upper es low + upper es i + units ≤ 2^32)))))) ||
    (p.ptrs.any fun l => b == l.base.id && (!wr || l.write) &&
      (upper es low + upper es i)*k + d + n ≤ l.size))
 
@@ -237,9 +307,27 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
       x.toNat = (env e ν b).toNat + (env e ν low + env e ν i).toNat * k + d := by
   simp only [elemOK,Bool.and_eq_true,Bool.or_eq_true,decide_eq_true_eq,List.any_eq_true,beq_iff_eq,Bool.not_eq_true'] at ok
   obtain ⟨⟨kpos,klim⟩,ok⟩ := ok
-  rcases ok with ⟨l,hl,⟨⟨rfl,rfl⟩,write⟩,diff⟩ | ⟨l,hl,⟨rfl,write⟩,fit⟩
+  rcases ok with ⟨l,hl,⟨rfl,write⟩,diff⟩ | ⟨l,hl,⟨rfl,write⟩,fit⟩
   · obtain ⟨hb,hc,_,r,hm,rb,rl,live,free,perm,guardH⟩ := he.slices l hl
     have nowrap := (wf.2.2.2 r hm).1
+    rcases diff with ⟨rfl,ok⟩ | ⟨rfl,diff⟩
+    · have len : (env e ν l.count.id).toNat * l.stride ≤ r.span := by
+        rw [env_loc e ν hc,← rl]
+        exact r.len_le_span
+      have gd := fun g => Nat.le_trans (guardH g).2 r.guardLen_le_span
+      have fit : (env e ν low + env e ν i).toNat + (d+off+n) ≤ r.span := by
+        rcases ok with ok | ok
+        · rw [BitVec.add_comm]; exact bytes_sound h.edges (by omega) len gd ok
+        exact bytes_sound h.edges (by omega) len gd ok
+      rw [env_loc e ν hb,← rb] at hx ⊢
+      have loc : x.toNat = r.base.toNat + (env e ν low + env e ν i).toNat * 1 + d := by
+        rw [hx,BitVec.mul_one,Nat.mul_one,BitVec.toNat_add,BitVec.toNat_add,BitVec.toNat_ofNat]
+        repeat rw [Nat.mod_eq_of_lt (by omega)]
+      refine ⟨?_,loc⟩
+      rw [loc]
+      refine fixed_span_span wf h hm live free ?_ (by omega) (by omega)
+      intro hw
+      exact perm (by simpa [hw] using write)
     have pad := Core.elements_cover (n := d+off+n) kpos
     have fitSpan : (env e ν low + env e ν i).toNat * l.stride + (d+off+n) ≤ r.span := by
       split at diff

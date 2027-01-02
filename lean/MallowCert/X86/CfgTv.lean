@@ -1,5 +1,6 @@
 import MallowCert.Core.CfgTv
 import MallowCert.Object
+import MallowCert.X86.ColdSound
 
 /-! Validate the decoded, symbol-resolved SysV program used by the safety
 checker. A cut is before a block's first instruction, including the entire
@@ -705,7 +706,7 @@ theorem Agrees.after (h : Agrees v r a s) {k}
   · contradiction
 
 def coldBank (s : MachineState) : Core.ColdFrame.Bank :=
-  fun j => (s.vregs (Fin.ofNat 32 (j+1))).truncate 64
+  Cold.bank s
 
 /-- Combine the local callee's return proof with the scalar projection of
     its corresponding ELF instructions. Lane j represents XMM(j+1). -/
@@ -713,15 +714,16 @@ theorem Agrees.afterCold (h : Agrees v r a s) {k m elf plan} {b : WireMachProc}
     (file : ProcCorrespondence m elf plan b) (cold : b.result.cold = true)
     (localProc : b.exported = false) (caller : ProcBundle) (mapping : RegionMap)
     (entry : t.entry = s.regs) (clean : returnsCleanly (b.toBundle m) t)
-    (reply : t.regs.get .rax = r k) {pc size pushes exit slots}
-    (shape : Cold.layout b.insns = some (pc,size,pushes))
-    (run : Core.ColdFrame.Reach (Cold.row b.insns size pc) 0 (coldBank s) exit ⟨coldBank t,slots⟩)
-    (ret : b.insns[exit]? = some .ret) :
+    (reply : t.regs.get .rax = r k) {mem bytes}
+    (cert : certifyProgram (b.toBundle m).prog b.cert = true)
+    (init : AtInvariant (b.toBundle m) (invoke s mem bytes))
+    (run : Cold.Run (b.toBundle m) b.insns (invoke s mem bytes) t)
+    (ret : b.insns[t.pc]? = some .ret) :
     Agrees v r (afterCall a k b.result) (resume caller s mapping t) ∧
     ∀ j < Cold.count, coldBank (resume caller s mapping t) j = coldBank s j := by
   obtain ⟨_,_,_,_,_,_,_,valid,_⟩ := file
-  refine ⟨h.after ?_ (fun _ => rfl) reply,Cold.restores_xmm (valid cold) shape run
-    (by simp [Cold.row,ret,Cold.action])⟩
+  have saved := Cold.run_xmm (b := b.toBundle m) cert (valid cold) init rfl run ret
+  refine ⟨h.after ?_ (fun _ => rfl) reply,saved⟩
   intro n hn
   change (t.regs.set .rsp (s.regs.get .rsp)).get n = _
   rw [resume_regs clean entry]

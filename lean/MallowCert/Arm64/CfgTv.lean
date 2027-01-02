@@ -1,5 +1,6 @@
 import MallowCert.Core.CfgTv
 import MallowCert.Arm64Object
+import MallowCert.Arm64.ColdSound
 
 namespace MallowCert.Arm64
 open Core.CfgTv
@@ -1040,21 +1041,22 @@ def coldBank (s : State) : Core.ColdFrame.Bank :=
     word homes and the extra scalar homes indexed by Cold.lanes. -/
 theorem Agrees.afterCold (h : Agrees im.base v r a s) {name k}
     (run : transitions im cert s (.bl name) t) (reply : t.read .x0 = r k)
-    {p : Arm64Policy} {q : ProcGrant} {cuts pc size exit slots}
+    {p : Arm64Policy} {q : ProcGrant} {cuts child last n}
     (linked : q ∈ cert.targets) (target : q.name = name) (privateProc : q.exported = false)
-    (cold : q.cold = true)
+    (cold : q.cold = true) (wf : MemWF im) (image : Layout im)
     (checked : checkProc (p.forProc q) cuts im.code = true)
-    (shape : Cold.layout (p.forProc q) im.code = some (pc,size))
-    (trace : Core.ColdFrame.Reach (Cold.row (p.forProc q) im.code
-      (fun j => (states (inferGraph (p.forProc q) cuts im.code) j).map Prod.fst) size pc)
-      (p.forProc q).start (coldBank s) exit ⟨coldBank t,slots⟩)
-    (ret : im.code[exit]? = some .ret) :
+    (targets : ∀ x ∈ p.targets, checkProc (p.forProc x) cuts im.code = true)
+    (bl : step im s (.bl name) = some child) (entry : Entry (p.forProc q) im child)
+    (native : RunToRet im child n child last) (back : t = resume last) :
     Agrees im.base v r (afterCall cert a k name) t ∧
-    coldTarget cert.targets name = true ∧ ∀ j < Cold.count, coldBank t j = coldBank s j := by
-  have flag : (p.forProc q).cold = true := cold
-  simp only [checkProc,flag,Bool.not_true,Bool.false_or,Bool.and_eq_true] at checked
-  exact ⟨h.after run reply,List.any_eq_true.mpr ⟨q,linked,by simp [target,cold,privateProc]⟩,
-    Cold.restores_d checked.1.1.2.2 shape trace (by simp [Cold.row,ret,Cold.action])⟩
+    coldTarget cert.targets name = true ∧
+    ∀ d : Arm64VReg, 0 < d.code.toNat → (t.v d).truncate 64 = (s.v d).truncate 64 := by
+  refine ⟨h.after run reply,List.any_eq_true.mpr ⟨q,linked,by simp [target,cold,privateProc]⟩,?_⟩
+  have saved := Cold.concrete_d wf image entry checked cold targets native
+  simp [Arm64.step,guard,Option.bind_eq_some_iff] at bl
+  obtain ⟨_,_,_,rfl⟩ := bl
+  subst t
+  exact saved
 
 theorem jump_ok {k j} (base : s.pc = im.base + 4*pc) (ok : jump pc k = some j)
     {take} (go : branch s take k = some t) :

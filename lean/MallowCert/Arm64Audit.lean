@@ -5,6 +5,8 @@ import MallowCert.Arm64.CfgTvFfi
 
 namespace MallowCert.Arm64
 
+#print axioms Cold.concrete_d
+#print axioms Cfg.Agrees.afterCold
 #print axioms arm64_encode_eq_imp_step_eq
 #print axioms arm64_encodeProc_sound
 #print axioms checkedEncoding_sound

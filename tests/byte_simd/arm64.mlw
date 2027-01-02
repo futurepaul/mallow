@@ -1,0 +1,37 @@
+target arm64;
+
+export proc tx_eq_bytes_u(h: mut slice<u64>, ew: u64, cw: u64, disp: u32, n32: u64) -> bool {
+  if h.len < 6 { return false; }
+  lease blim: u64 = (h.len - 6) * 8;
+  lease pa: u64 = ew * 8;
+  lease pb: u64 = cw * 8 + u64(disp & 7);
+  lease i: u64 = 0;
+  lease a0: v128;
+  lease a1: v128;
+  lease b0: v128;
+  lease b1: v128;
+  while i + 32 <= n32 {
+    if pa > blim { return false; }
+    if pb > blim { return false; }
+    ldr a0, [h.ptr + pa];
+    ldr a1, [h.ptr + pa + 16];
+    ldr b0, [h.ptr + pb];
+    ldr b1, [h.ptr + pb + 16];
+    eor a0.16b, a0.16b, b0.16b;
+    eor a1.16b, a1.16b, b1.16b;
+    orr a0.16b, a0.16b, a1.16b;
+    // Use the two reserved words for the vector-to-scalar transfer.
+    lease tail: u64 = h.len - 2;
+    lease x: u64 = h[tail];
+    lease y: u64 = h[tail + 1];
+    str a0, [h.ptr + tail * 8];
+    lease mismatch: u64 = h[tail] | h[tail + 1];
+    h[tail] = x;
+    h[tail + 1] = y;
+    if mismatch != 0 { return false; }
+    pa += 32;
+    pb += 32;
+    i += 32;
+  }
+  return true;
+}

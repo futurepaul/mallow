@@ -190,6 +190,7 @@ inductive Sym where
   | sxtw (i : Sym)
   | const (n : Nat)
   | diff (hi lo : Sym)
+  | scaled (i : Sym) (stride : Nat)
   | sum (i j : Sym)
   deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Hashable, Repr
 
@@ -211,7 +212,7 @@ def entryReg? : Sym → Option (Fin 31)
 def isFull (i : Sym) : Bool := i matches .full _
 def isSxtw (i : Sym) : Bool := i matches .sxtw _
 def isConst (i : Sym) : Bool := i matches .const _
-def isComposite (i : Sym) : Bool := i matches .diff .. | .sum ..
+def isComposite (i : Sym) : Bool := i matches .diff .. | .sum .. | .scaled ..
 def basic (i : Sym) : Bool := i matches .full _ | .trunc .. | .const _
 
 /-- Retain the checker's original inference budget for right operands.
@@ -220,7 +221,7 @@ def smallOperand : Sym → Bool
   | .full (.ghost g) | .const g => g < 2^29
   | .trunc _ i | .sxtw i => i.smallOperand
   | .full _ => true
-  | .diff .. | .sum .. => false
+  | .diff .. | .sum .. | .scaled .. => false
 
 def canCombine (i j : Sym) : Bool := i.basic && j.basic && j.smallOperand
 
@@ -228,6 +229,7 @@ def canCombine (i j : Sym) : Bool := i.basic && j.basic && j.smallOperand
 def canExclude (i : Sym) : Bool := (i.basic || i.isSxtw) && i.smallOperand
 
 def operands : Sym → List Sym
+  | .scaled i _ => [i]
   | .diff i j | .sum i j => [i,j]
   | _ => []
 
@@ -254,6 +256,7 @@ def env (e : State) (ν : Nat → X) : Sym → X
   | .sxtw i => extend (env e ν i) .sxtw
   | .const n => BitVec.ofNat 64 n
   | .diff hi lo => env e ν hi - env e ν lo
+  | .scaled i k => env e ν i * BitVec.ofNat 64 k
   | .sum i j => clip .w32 (env e ν i + env e ν j)
 
 theorem env_atom (e : State) (ν : Nat → X) (a : Atom) : env e ν (.full a) = atom e ν a := rfl
@@ -314,7 +317,7 @@ def upd (ν : Nat → X) (g : Nat) (x : X) : Nat → X := fun a => if a = g then
 
 def uses (g : Nat) : Sym → Bool
   | .full a => a == .ghost g
-  | .trunc _ i | .sxtw i => uses g i
+  | .trunc _ i | .sxtw i | .scaled i _ => uses g i
   | .const _ => false
   | .diff i j | .sum i j => uses g i || uses g j
 

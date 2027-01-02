@@ -79,7 +79,10 @@ private def prune (a : AbsState) : AbsState := Id.run do
   let live := roots a ++ Reg.all.map Reg.toNat
   let maskPrefixes := a.maskPrefixes.filter fun p => p.k.isSome || live.contains p.vid
   let live := live ++ maskPrefixes.flatMap fun p => [p.vid, p.count]
-  let scaledBy := a.scaledBy.filter fun s => live.contains s.scaled
+  -- A byte limit can overwrite its product register (len*es - bytes).
+  let scaledBy := a.scaledBy.filter fun s => live.contains s.scaled ||
+    (live.contains s.idx && a.diffs.any fun d => d.rhs == s.scaled && live.contains d.lhs)
+  let live := live ++ scaledBy.map (·.scaled)
   let near := (a.diffs.filter fun d => live.contains d.rhs).map (·.lhs)
   let sums := a.sums.filter fun s =>
     live.contains s.a || (live.contains s.b && (live.contains s.sum || near.contains s.sum))

@@ -7,10 +7,13 @@ import MallowCert.Spatial
 import MallowCert.Policy
 import MallowCert.Wire
 import MallowCert.Object
+import MallowCert.X86.ColdSound
 import MallowCert.X86.EncodeSound
 import MallowCert.X86.Infer
 import MallowCert.Ffi
 
+#print axioms MallowCert.X86.Cold.concrete_xmm
+#print axioms MallowCert.X86.Cold.run_xmm
 #print axioms MallowCert.x86_requires_violated_traps
 
 namespace MallowCert.FuelAudit

@@ -1,0 +1,154 @@
+namespace mallow.emit
+
+// Send a fresh certificate and matching machine bytes to Lean even when
+// frontend verification rejects the edit. No stale byte/hash mismatch.
+priv fn check_native_access(src: str, ok: bool) needs { mallow.verify.MwCert } fails { ElfEmitError, X86LowerError, CertError } {
+    let c = mallow.ir.compile_to_ir(src, .None)
+    assert c.diags.is_empty()
+    let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+    assert report.diags.is_empty() == ok
+    if c.ir.target is .Arm64 {
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let obj = arm_object(c.ir, fmt)?
+            let policy = emit_arm64_policy_from_ir(c.ir, fmt)?
+            let cert = arm_certificate(obj)?
+            let file = arm_image(obj, fmt)?
+            if ok {
+                check_arm64_artifact(policy, cert, file, obj.cfg)?
+                assert obj.cfg.skipped_procs == 0
+            } else {
+                assert mallow.verify.check_arm64_object_inproc(policy, cert, file) is .Rejected
+            }
+        }
+    } else {
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        if ok {
+            let good = certify_with_policy(c.ir, xm, policy)?
+            assert good.cfg.skipped_procs == 0
+        } else {
+            let wire = serialize_lean_cert(c.ir, xm)?
+            let file = emit_x86_elf64(xm)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, file) is .Rejected
+        }
+    }
+}
+
+test "byte SIMD scaled index and guarded cursor cover exactly the access width" {
+    provide { mallow.verify.MwCert } {
+        for (target, width, load, store, end) in [
+            ("arm64", "v128", "ldr v,", "str v, [h.ptr + pb];", ""),
+            ("x86_64(+avx2)", "v128", "vmovdqu v,", "vmovdqu [h.ptr + pb], v;", ""),
+            ("x86_64(+avx2)", "v256", "vmovdqu v,", "vmovdqu [h.ptr + pb], v;", "vzeroupper;"),
+            ("x86_64(+avx512f, +avx512bw, +avx2)", "v512", "vmovdqu8 v,", "vmovdqu64 [h.ptr + pb], v;", "vzeroupper;")
+        ] {
+            let n: u64 = if width == "v128" { 16 } else if width == "v256" { 32 } else { 64 }
+            let words = n / 8 + 1
+            let src = """
+                target $target;
+                export proc test_bytes(h:mut slice<u64>, pc:u64, d:u32) {
+                    if h.len < $words { return; }
+                    if pc > h.len - $words { return; }
+                    lease pb:u64 = pc * 8 + u64(d & 7);
+                    lease v:$width;
+                    $load [h.ptr + pb + 1];
+                    $store
+                    $end
+                }
+                """
+            check_native_access(src, true)?
+            check_native_access(src.replace("pb + 1", "pb + 2"), false)?
+            check_native_access(src.replace("mut slice", "slice"), false)?
+            check_native_access(src.replace("mut slice", "slice").replace(store, ""), true)?
+            if width == "v128" {
+                for es in [1u64, 2, 4] {
+                    let index = if es == 1 { "pc" } else { "pc * $es + u64(d & ${es - 1})" }
+                    let small = src.replace("slice<u64>", "slice<u${es * 8}>")
+                        .replace("h.len < 3", "h.len < ${16 / es + 1}")
+                        .replace("h.len - 3", "h.len - ${16 / es + 1}")
+                        .replace("pc * 8 + u64(d & 7)", index)
+                    check_native_access(small, true)?
+                    check_native_access(small.replace("pb + 1", "pb + 2"), false)?
+                }
+                // Three words, including displacement. The last legal
+                // starting word is 2^32 - 3, even for a guarded slice.
+                let guarded = src.replace("mut slice", "guarded_u32 mut slice")
+                    .replace("pc:u64", "raw:u32")
+                    .replace("if h.len < 3 { return; }", "")
+                    .replace("if pc > h.len - 3 { return; }", "lease pc:u64 = u64(raw & 4294967293);")
+                check_native_access(guarded, true)?
+                check_native_access(guarded.replace("4294967293", "4294967294"), false)?
+            }
+            if width == "v256" {
+                check_native_access(src.replace("vmovdqu v,", "vmovdqa v,"), false)?
+            }
+        }
+    }
+}
+
+test "byte SIMD native loops and checked offset sums have full CFG-TV" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for arch in ["arm64", "x86_64"] {
+            let src = std.sys.Fs.read_text("../tests/byte_simd/$arch.mlw")?
+            check_native_access(src, true)?
+            check_native_access(src.replace("(h.len - 6) * 8", "h.len * 8 - 48"), true)?
+            check_native_access(src.replace("(h.len - 6) * 8", "h.len * 8 - 31"), false)?
+            let bounds = std.sys.Fs.read_text("../tests/byte_simd/$arch-bounds.mlw")?
+            check_native_access(bounds, true)?
+            // k < nw gives one further safe element after raw + 1 + k.
+            check_native_access(bounds.replace("raw + 1 + k", "raw + 2 + k"), true)?
+            // Isolate each mutation so the other procedure cannot cause rejection.
+            let parts = bounds.split("export proc repro2")
+            let first = parts[0]
+            let second = "target $arch; export proc repro2${parts[1]}"
+            check_native_access(first.replace("h.len - 64", "h.len").replace("raw + 1 < lim", "raw + 1 <= lim"), false)?
+            let tight = second.replace("h.len - 64", "h.len")
+            check_native_access(tight.replace("raw + 1 + k", "raw + 3 + k"), false)?
+            check_native_access(tight.replace("k < nw", "k <= nw").replace("raw + 1 + k", "raw + 2 + k"), false)?
+            check_native_access(first.replace("r0: u32", "r0: u64"), false)?
+            check_native_access(second.replace("r0: u32", "r0: u64"), false)?
+        }
+    }
+}
+
+test "nested ordinary and cold procedures preserve a live FP argument" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = std.sys.Fs.read_text("../tests/byte_simd/cold.mlw")?
+        for arch in ["arm64", "x86_64"] {
+            check_native_access(src.replace("x86_64, arm64", arch), true)?
+        }
+    }
+}
+
+test "byte SIMD word cursor and loop invariant displacement" {
+    provide { mallow.verify.MwCert } {
+        for (arch, width, load, store, end) in [
+            ("arm64", "v128", "ldr", "str v, [h.ptr + pb + 16];", ""),
+            ("x86_64(+avx2)", "v256", "vmovdqu", "vmovdqu [h.ptr + pb], v;", "vzeroupper;")
+        ] {
+            let src = """
+                target $arch;
+                export proc copy(h:mut slice<u64>, cw:u64, disp:u32, n32:u64) -> bool {
+                    if h.len < 6 { return false; }
+                    lease lim:u64 = h.len - 6;
+                    lease d:u64 = u64(disp & 7);
+                    lease i:u64 = 0;
+                    lease pc:u64 = cw;
+                    lease v:$width;
+                    while i + 32 <= n32 {
+                        if pc > lim { $end return false; }
+                        lease pb:u64 = pc * 8 + d;
+                        $load v, [h.ptr + pb];
+                        $store
+                        pc += 4;
+                        i += 32;
+                    }
+                    $end
+                    return true;
+                }
+                """
+            check_native_access(src, true)?
+            check_native_access(src.replace("h.len - 6", "h.len - 4"), false)?
+        }
+    }
+}

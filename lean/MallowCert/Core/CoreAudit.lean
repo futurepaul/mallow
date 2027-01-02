@@ -7,6 +7,8 @@ import MallowCert.Core.Caps
 import MallowCert.Core.ConstTime
 
 open MallowCert MallowCert.Core
+#print axioms MallowCert.Core.ColdFrame.refine_path
+#print axioms MallowCert.Core.ColdFrame.native_restored
 
 -- Every declaration is complete, and every theorem uses only the three core axioms.
 open Lean in

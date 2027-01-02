@@ -536,6 +536,45 @@ private def slackCase (rule : BoundRule) (edges : List DiffEdge)
 #guard slackCase .fromIndex [⟨0,2,2⟩] [(2, ⟨0, 8⟩), (1, ⟨8, 10⟩)]
 #guard slackCase .toLength [⟨2,1,1⟩] [(0, ⟨0, 7⟩), (2, ⟨8, 10⟩)]
 
+/-- The index can be a scaled value, or a byte cursor bounded by one.
+    Credit slack in bytes before rounding the remainder to elements. -/
+private def byteLimit (a : AbsState) (ix len es bytes : Nat) (guarded : Bool)
+    (p : ScaledBy) (credit : Nat) : Bool :=
+  let need := Core.elements (p.extra + bytes - credit) es
+  p.stride == es && (if ix == p.scaled then credit == 0 else checkSlack a ix p.scaled credit) &&
+    ((p.idx == len && need == 0) || checkSlack a p.idx len need ||
+      (guarded && (decide ((a.getInterval p.idx).hi.toNat + need ≤ 2^32) ||
+        decide (((a.getTnum p.idx).val ||| (a.getTnum p.idx).mask).toNat + need ≤ 2^32))))
+
+private theorem byteLimit_sound {maxRid globals s a env ix len es bytes guarded p credit span}
+    (hs : Satisfies maxRid globals s a env) (pos : 0 < es)
+    (size : (env len).toNat * es ≤ span) (guardSize : guarded = true → 2^32 * es ≤ span)
+    (mem : p ∈ a.scaledBy) (ok : byteLimit a ix len es bytes guarded p credit = true) :
+    (env ix).toNat + bytes ≤ span := by
+  let need := Core.elements (p.extra + bytes - credit) es
+  simp only [byteLimit,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  obtain ⟨⟨stride,cursor⟩,bound⟩ := ok
+  have le : (env ix).toNat + credit ≤ (env p.scaled).toNat := by
+    split at cursor
+    · rename_i eq
+      simp [eq,eq_of_beq cursor]
+    exact checkSlack_sound hs cursor
+  have fit : ((env p.idx).toNat + need) * es ≤ span := by
+    rcases bound with (⟨eq,hz⟩ | h) | ⟨gd,h⟩
+    · simpa [need,eq,hz] using size
+    · exact Nat.le_trans (Nat.mul_le_mul_right es (checkSlack_sound hs h)) size
+    · apply Nat.le_trans _ (guardSize gd)
+      apply Nat.mul_le_mul_right
+      rcases h with h | h
+      · exact Nat.le_trans (Nat.add_le_add_right (BitVec.le_def.mp (hs.getInterval_sound p.idx).2) _) h
+      · exact Nat.le_trans (Nat.add_le_add_right (Tnum.le_val_or_mask (hs.getTnum_sound p.idx)) _) h
+  obtain ⟨k,hk,hval⟩ := hs.scaledBy p mem
+  rw [stride] at hval
+  have mod := Nat.mod_le ((env p.idx).toNat * es + k) (2^64)
+  have pad : p.extra + bytes - credit ≤ need * es := Core.elements_cover pos
+  rw [Nat.add_mul] at fit
+  omega
+
 /-- Check if a `MemOp` access (`isWrite = false` load, `true` store) is provably safe. -/
 def checkAccessBytes (maxRid : Nat) (globals : List GlobalSpec) (abs : AbsState)
     (memOp : MemOp) (isWrite : Bool) (accBytes : Nat) : Bool :=
@@ -577,12 +616,9 @@ def checkAccessBytes (maxRid : Nat) (globals : List GlobalSpec) (abs : AbsState)
                       decide (iv.hi.toNat + needed ≤ 2^32) ||
                       decide ((tn.val ||| tn.mask).toNat + needed ≤ 2^32)
                     (memOp.scale == es && (checkSlack abs ixVal lenVal needed || (guarded && u32Bound))) ||
-                    (memOp.scale == 1 && decide (dispNat + accBytes ≤ es) &&
-                      abs.scaledBy.any (fun p => p.scaled == ixVal &&
-                        p.stride == es && decide (p.extra + dispNat + accBytes ≤ es) &&
-                        (checkSlack abs p.idx lenVal 1 ||
-                          (guarded && (decide ((abs.getInterval p.idx).hi.toNat < 2^32) ||
-                            decide (((abs.getTnum p.idx).val ||| (abs.getTnum p.idx).mask).toNat < 2^32))))))
+                    (memOp.scale == 1 && abs.scaledBy.any (fun p =>
+                      byteLimit abs ixVal lenVal es (dispNat + accBytes) guarded p 0 ||
+                      byteLimit abs ixVal lenVal es (dispNat + accBytes) guarded p (dispNat + accBytes)))
 
 def regionOf : RegCap → Option RegionId
   | .scalar | .rawPtr => none
@@ -688,7 +724,7 @@ theorem checkAccessBytes_region {maxRid globals s abs env memOp isWrite accBytes
                 | some ix =>
                     simp only [hix, Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, decide_eq_true_eq] at hidxChk ⊢
                     rw [hs.regVals ix]
-                    rcases hidxChk with ⟨hscale, slack | ⟨hgd, u32b⟩⟩ | ⟨⟨hscale, fit⟩, scaled⟩
+                    rcases hidxChk with ⟨hscale, slack | ⟨hgd, u32b⟩⟩ | ⟨hscale, scaled⟩
                     · rw [hscale]
                       exact sliceAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hf hr_nw
                         es (env lenVal).toNat memOp.disp.toNat accBytes _ hes1 heslt hr_len
@@ -703,35 +739,18 @@ theorem checkAccessBytes_region {maxRid globals s abs env memOp isWrite accBytes
                           omega
                       exact guardedSliceAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hf hr_nw
                         es memOp.disp.toNat accBytes _ hes1 heslt (hr_guard hgd).2 hbound
-                    · simp only [List.any_eq_true, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at scaled
-                      obtain ⟨p, hp, ⟨⟨hval, hstride⟩, fit⟩, slack | ⟨hgd, u32b⟩⟩ := scaled
-                      · rw [hscale, ← hval]
-                        rw [← hstride] at fit hr_len
-                        have hsp : r.len ≤ r.span := r.len_le_span
-                        have bound := ScaledBy.inBounds (hs.scaledBy p hp) (checkSlack_sound hs slack) fit
-                          (by omega)
-                        exact ptrAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw
-                          memOp.disp.toNat accBytes _ 1 (by omega) (by decide)
-                          (Or.inr (by simp [hf, rawWriteOK]))
-                      · rw [hscale, ← hval]
-                        have hidx_lt : (env p.idx).toNat < 2^32 := by
-                          rcases u32b with hiv | htn
-                          · have hle : (env p.idx).toNat ≤ (abs.getInterval p.idx).hi.toNat :=
-                              BitVec.le_def.mp (hs.getInterval_sound _).2
-                            omega
-                          · have hle := Tnum.le_val_or_mask (hs.getTnum_sound p.idx)
-                            omega
-                        have hsc := hs.scaledBy p hp
-                        unfold ScaledBy.holds at hsc
-                        rw [hstride] at hsc
-                        have hgdLen := (hr_guard hgd).2
-                        have hsp : r.guardLen ≤ r.span := r.guardLen_le_span
-                        have hmul : ((env p.idx).toNat + 1) * es ≤ 2^32 * es :=
-                          Nat.mul_le_mul_right es (by omega)
-                        rw [Nat.add_mul, Nat.one_mul] at hmul
-                        exact ptrAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw
-                          memOp.disp.toNat accBytes _ 1 (by omega) (by decide)
-                          (Or.inr (by simp [hf, rawWriteOK]))
+                    · rw [hscale]
+                      obtain ⟨p,hp,ok⟩ := List.any_eq_true.mp scaled
+                      have sz : (env lenVal).toNat * es ≤ r.span := hr_len ▸ r.len_le_span
+                      have gd : guarded = true → 2^32 * es ≤ r.span := by
+                        intro h
+                        have := (hr_guard h).2
+                        have := r.guardLen_le_span
+                        omega
+                      refine ptrAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw
+                        memOp.disp.toNat accBytes _ 1 ?_ (by decide) (Or.inr (by simp [hf, rawWriteOK]))
+                      rcases Bool.or_eq_true_iff.mp ok with ok | ok <;>
+                        have := byteLimit_sound hs hes1 sz gd hp ok <;> omega
 
 theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
     (hs : Satisfies maxRid globals s abs env)

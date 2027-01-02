@@ -576,6 +576,7 @@ private def compact (a : Abs) : Abs := Id.run do
   let addSym (s : Std.HashSet Sym) (i : Sym) : Std.HashSet Sym :=
     let s := addOne s i
     match i with
+    | .scaled x _ => addOne s x
     | .diff x y | .sum x y => addOne (addOne s x) y
     | _ => s
   for v in tab do

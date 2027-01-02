@@ -48,12 +48,22 @@ pub struct LimitSum {
     pub length: u32
 }
 
+/// Unsigned full-width product, modulo 2^64. Its mathematical product
+/// always bounds the result, including when the machine multiply wraps.
+@derive(Copy, Eq)
+pub struct ByteProduct {
+    pub result: u32
+    pub index: u32
+    pub stride: i64
+}
+
 /// Candidate abstract invariant at basic-block entry.
 /// Synthesized by untrusted `infer.blood` and independently verified in ONE straight-line
 /// pass by the trusted kernel `check_proc_with_invs` (ZERO fixpoint loops, ZERO widening!).
 pub struct BlockInv {
     pub dbm: Dbm
     pub limits: Vec<LimitSum> = []
+    pub products: Vec<ByteProduct> = []
     pub mask_prefixes: Map<u8, (u32, u32)> = Map.new()
     pub tnums: Map<u32, Tnum>
     pub caps: Map<u32, RegCap>
@@ -101,6 +111,9 @@ pub fn BlockInv.subsumed_by(src: BlockInv, tgt: BlockInv) -> bool {
     if !Dbm.subsumed_by(src.dbm, tgt.dbm) { return false }
     for k in tgt.mask_prefixes.keys_view() {
         if src.mask_prefixes.get_cloned(k) != tgt.mask_prefixes.get_cloned(k) { return false }
+    }
+    for product in tgt.products {
+        if !src.products.contains(product) { return false }
     }
     for sum in tgt.limits {
         if !src.limits.contains(sum) { return false }
@@ -589,6 +602,7 @@ priv fn forget_relations(mut st: BlockInv, v: u32) {
     for k in st.mask_prefixes.keys_view().to_vec() {
         if st.mask_prefixes.get_cloned(k) is .Some(p) && p.0 == v { let _ = st.mask_prefixes.remove(k) }
     }
+    if !st.products.is_empty() { st.products = st.products.filter { p => p.result != v && p.index != v } }
     if st.limits.any({ s => s.limit == v || s.offset == v || s.length == v }) {
         st.limits = st.limits.filter { s => s.limit != v && s.offset != v && s.length != v }
     }
@@ -610,7 +624,7 @@ pub fn step_op(
     mut elided_checks: u32,
     mut diags: Vec<mallow.diag.Diag>
 ) {
-    if (!st.mask_prefixes.is_empty() || !st.limits.is_empty() || !st.excluded_divisors.is_empty()) && op.dst_val() is .Some(d) {
+    if (!st.mask_prefixes.is_empty() || !st.limits.is_empty() || !st.products.is_empty() || !st.excluded_divisors.is_empty()) && op.dst_val() is .Some(d) {
         forget_relations(mut st, d)
         if op is .ArithFlags { flag, .. } { forget_relations(mut st, flag.idx) }
     }
@@ -1834,6 +1848,23 @@ priv fn step_binop(
     let rconst = st.dbm.const_i64(r)
     let lconst = st.dbm.const_i64(l)
 
+    if ty is .Prim(.U64) && lty is .Prim(.U64) && (bop is .Mul | .Shl) && rconst is .Some(k) {
+        let stride = if bop is .Shl && k >= 0 && k <= 3 { 1i64 << k } else if bop is .Mul { k } else { 0 }
+        if stride == 2 || stride == 4 || stride == 8 {
+            st.products.push(ByteProduct { result: d, index: l, stride })
+            // A slice length in bytes fits in the address space. Retain
+            // its lower bound so a following byte subtraction cannot borrow.
+            for base in st.caps.keys_view() {
+                if st.caps.get_cloned(base) is .Some(.SlicePtr { len_vid, elem_size, .. })
+                    && elem_size.to_i64() == stride && st.dbm.prove_le(l, len_vid, 0)
+                    && st.dbm.lower_i64(l) is .Some(lo) && lo > 0 && lo <= MAX_LEN_63 / stride {
+                    st.dbm.add(ZERO_NODE, d, 0 - lo * stride)
+                    break
+                }
+            }
+        }
+    }
+
     if check_mode && (pr.target is .X86_64) && (bop is .Shl | .Shr) {
         if mallow.isa.check_x86_var_shift(features, rconst.is_some(), pr.vals[r.to_u64()].name, span) is .Some(dg) {
             diags.push(dg)
@@ -1878,6 +1909,12 @@ priv fn step_binop(
             // operand may also be extended differently across targets.
             if is_u && mallow.ir.is_signed_scalar(rty) && !st.dbm.prove_le(ZERO_NODE, r, 0) { return }
             st.tnums.insert(d, Tnum.add(tl, tr).trunc_bits(bits))
+            // Unsigned addition modulo 2^64 is at most the natural sum.
+            // Only the upper edge is valid without a no-wrap proof.
+            if ty is .Prim(.U64) && lty is .Prim(.U64) && st.products.any({ p => p.result == l })
+                && st.dbm.prove_le(ZERO_NODE, r, 0) && st.dbm.upper_i64(r) is .Some(hi) {
+                st.dbm.add(d, l, hi)
+            }
             if rconst is .Some(k) {
                 if k >= 0 && (!is_u || st.dbm.prove_le(ZERO_NODE, l, 0 - k)) {
                     if st.dbm.upper_i64(l) is .Some(hi) {
@@ -2408,6 +2445,20 @@ priv fn check_masked_mem(st: BlockInv, k: u8, lane: u32, base: u32, index: Optio
     st.dbm.prove_le(count, len_vid, 0) || st.dbm.prove_le(ZERO_NODE, len_vid, 0 - need)
 }
 
+priv fn byte_slice_bound(st: BlockInv, ix: u32, len: u32, es: i64, need: i64, guarded: bool) -> bool {
+    for p in st.products {
+        if p.stride != es { continue }
+        let .Some(diff) = st.dbm.dist(ix, p.result) else { continue }
+        let .Some(total) = checked_add_i64(need, diff) else { continue }
+        let units = if total <= 0 { 0i64 } else { 1 + (total - 1) / es }
+        if st.dbm.prove_le(p.index, len, 0 - units)
+            || (guarded && units > 0 && index_fits_guarded_u32(st, p.index, units.to_u64())) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn check_simd_mem(
     st: BlockInv,
     idx: mallow.ir.ModuleIndex,
@@ -2481,14 +2532,18 @@ priv fn check_simd_mem(
                 return
             }
             let es: i64 = if elem_size == 0 { 1 } else { elem_size.to_i64() }
-            if index.is_some() && eff_scale != es.to_u64() {
+            if index.is_some() && eff_scale != es.to_u64() && eff_scale != 1 {
                 diags.push(mallow.diag.Diag.at("E0341", span, "SIMD indexed slice access scale $eff_scale does not match element size $es"))
                 return
             }
             let needed_elems = (need + es - 1) / es
             let ok = if index is .Some(ix) {
-                (st.dbm.prove_le(ZERO_NODE, ix.idx, 0) && st.dbm.prove_le(ix.idx, len_vid, 0 - needed_elems))
-                    || (is_guarded_u32 && needed_elems > 0 && index_fits_guarded_u32(st, ix.idx, needed_elems.to_u64()))
+                if eff_scale == 1 && es > 1 {
+                    byte_slice_bound(st, ix.idx, len_vid, es, need, is_guarded_u32)
+                } else {
+                    (st.dbm.prove_le(ZERO_NODE, ix.idx, 0) && st.dbm.prove_le(ix.idx, len_vid, 0 - needed_elems))
+                        || (is_guarded_u32 && needed_elems > 0 && index_fits_guarded_u32(st, ix.idx, needed_elems.to_u64()))
+                }
             } else {
                 st.dbm.prove_le(ZERO_NODE, len_vid, 0 - needed_elems)
                     || (is_guarded_u32 && needed_elems > 0 && needed_elems <= 4_294_967_296)

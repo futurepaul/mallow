@@ -71,6 +71,7 @@ theorem project_sound (h : Holds im e ν a s) (v : Value) : Holds im e ν (proje
 
 def displace (v : Value) (k : X) : Value :=
   match v with
+  | .ref (.scaled i stride) => .ref (.diff (.scaled i stride) (.const (-k).toNat))
   | .ref i => .plus i k
   | .plus i j => .plus i (j+k)
   | .lit c => .lit (c+k)
@@ -84,7 +85,7 @@ theorem displace_sound {x : X} {v : Value} (hv : v.den im (env e ν) x) (k : X) 
   have eq (off : Nat) : BitVec.ofNat 64 (off+k.toNat) = BitVec.ofNat 64 off + k := by
     simp [BitVec.ofNat_add]
   unfold displace
-  split <;> simp [Value.den,eq,BitVec.add_assoc] at hv ⊢ <;> grind
+  split <;> simp [Value.den,env_diff,env_const,eq,BitVec.add_assoc] at hv ⊢ <;> grind
 
 /-- A W addition that stays below 2^32 is the X addition. -/
 def displaceW (es : List SymEdge) (v : Value) (k : X) : Value :=
@@ -254,7 +255,10 @@ def facts (g : Nat) (v : Value) (es : List SymEdge) : List SymEdge :=
     span g 0 (upper es i + upper es j) ++
     if i.canCombine j ∧ uses g (Sym.sum i j) = false then
       [⟨Sym.sum i j,Sym.ghost g,0⟩] else []
-  | .addr b l i 1 d => span g 0 (upper es b + upper es l + upper es i + d)
+  | .addr b l i 1 d =>
+    span g 0 (upper es b + upper es l + upper es i + d) ++
+    if l = Sym.zero ∧ upper es b + upper es i + d < 2^64 ∧ uses g b = false then
+      [⟨b,Sym.ghost g,d⟩] else []
   | .derived op i j =>
     (if op = .minimum then span g (min (lower es i) (lower es j)) (2^64-1) else []) ++
       if uses g i || uses g j then [] else op.edges (.ghost g) i j (lower es j)
@@ -305,7 +309,21 @@ theorem facts_sound {es : List SymEdge} (hes : ∀ d ∈ es, d.holds (env e ν))
       exact Nat.and_le_left
     · contradiction
   · rename_i b l i d _
-    apply range (Nat.zero_le _)
+    intro c member
+    rcases List.mem_append.mp member with hc | hc
+    case inr =>
+      split at hc <;> try contradiction
+      rename_i cond
+      obtain ⟨rfl,small,free⟩ := cond
+      cases List.mem_singleton.mp hc
+      simp [Value.den,env_zero] at hv
+      have := upper_sound hes b
+      have := upper_sound hes i
+      simp only [SymEdge.holds,env_ghost,env_upd e ν free,hv]
+      rw [BitVec.toNat_add,BitVec.toNat_add,BitVec.toNat_ofNat]
+      repeat rw [Nat.mod_eq_of_lt (by omega)]
+      omega
+    refine range (Nat.zero_le _) ?_ c hc
     simp [Value.den] at hv
     rw [hv]
     have add (u v : X) : (u+v).toNat ≤ u.toNat + v.toNat := by rw [BitVec.toNat_add]; exact Nat.mod_le ..
@@ -526,6 +544,7 @@ theorem bind_sound (h : Holds im e ν a s) (g : Nat) (l : Loc) :
 def vague : Value → Bool
   | .top | .signedWord | .bits .. | .derived .minimum .. | .derived .mask .. | .derived .remainder .. => true
   | .plus _ k => k.toNat ≥ 2^63
+  | .addr _ (.scaled ..) _ 1 _ => false
   | .addr _ l _ 1 _ => l != Sym.zero
   | _ => false
 

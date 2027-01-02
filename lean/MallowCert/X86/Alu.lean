@@ -107,6 +107,58 @@ theorem addScale_sound {maxRid globals s a env x y p q}
     rw [BitVec.toNat_add, val, Nat.mod_add_mod, Nat.add_assoc]
   · cases h
 
+/-- Include a loop guard such as k < nw when charging the maximum
+    offset against a previously established gap. -/
+private def addUpper (a : AbsState) (y : ValId) : Nat :=
+  match a.diffs.find? (fun e => e.lhs == y) with
+  | none => (a.getInterval y).hi.toNat
+  | some e => min (a.getInterval y).hi.toNat ((a.getInterval e.rhs).hi.toNat - e.offset)
+
+private theorem addUpper_sound {maxRid globals s a env} (hs : Satisfies maxRid globals s a env)
+    (y : ValId) : (env y).toNat ≤ addUpper a y := by
+  have hi := BitVec.le_def.mp (hs.getInterval_sound y).2
+  unfold addUpper
+  split
+  · exact hi
+  rename_i e eq
+  have edge := hs.diffs e (List.mem_of_find?_eq_some eq)
+  have same := List.find?_some eq
+  have eqL : e.lhs = y := eq_of_beq same
+  rw [DiffEdge.holds,eqL] at edge
+  have := BitVec.le_def.mp (hs.getInterval_sound e.rhs).2
+  omega
+
+private def addEdges (a : AbsState) (x y : ValId) : List DiffEdge :=
+  let hi := addUpper a y
+  (if (a.getInterval x).hi.toNat + hi < 2^64 then [⟨x,a.nextVal,0⟩] else []) ++
+  a.diffs.filterMap fun e =>
+    if e.lhs == x && hi ≤ e.offset then some ⟨a.nextVal,e.rhs,e.offset-hi⟩ else none
+
+private theorem addEdges_sound {maxRid globals s a env x y}
+    (hwf : a.wf = true) (hs : Satisfies maxRid globals s a env) (lt : x < a.nextVal)
+    {d : DiffEdge} (hd : d ∈ addEdges a x y) :
+    d.holds (fun k => if k == a.nextVal then env x + env y else env k) := by
+  have high := addUpper_sound hs y
+  rcases List.mem_append.mp hd with hd | hd
+  · split at hd <;> try contradiction
+    cases List.mem_singleton.mp hd
+    have := BitVec.le_def.mp (hs.getInterval_sound x).2
+    simp only [DiffEdge.holds,env_upd_old lt,beq_self_eq_true,↓reduceIte,BitVec.toNat_add]
+    rw [Nat.mod_eq_of_lt (by omega)]
+    omega
+  obtain ⟨e,he,eq⟩ := List.mem_filterMap.mp hd
+  split at eq <;> try contradiction
+  rename_i ok
+  cases eq
+  simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  have edge := hs.diffs e he
+  rw [DiffEdge.holds,ok.1] at edge
+  simp only [AbsState.wf,Bool.and_eq_true,List.all_eq_true,decide_eq_true_eq] at hwf
+  have l := (hwf.1.1.1.2 e he).2
+  simp only [DiffEdge.holds,env_upd_old l,beq_self_eq_true,↓reduceIte,BitVec.toNat_add]
+  have := Nat.mod_le ((env x).toNat + (env y).toNat) (2^64)
+  omega
+
 /-- Compute abstract post-state for an ALU reg-reg op. -/
 def stepAluRegAbs (abs : AbsState) (op : AluOp) (w : Width) (dst src : Reg) : AbsState :=
   let vDst := abs.regVals dst
@@ -125,7 +177,7 @@ def stepAluRegAbs (abs : AbsState) (op : AluOp) (w : Width) (dst src : Reg) : Ab
     else if op == .add && w == .w64 then
       let extra : List DiffEdge := abs.sums.filterMap fun se =>
         if addBelowSum abs vDst vSrc se then some ⟨abs.nextVal, se.sum, 1⟩ else none
-      { base with diffs := extra ++ base.diffs
+      { base with diffs := addEdges abs vDst vSrc ++ extra ++ base.diffs
                   scaledBy := abs.scaledBy.filterMap (addScale abs vDst vSrc) ++ base.scaledBy }
     else if op == .and && w == .w64 then
       { base with diffs := ⟨abs.nextVal, vSrc, 0⟩ :: ⟨abs.nextVal, vDst, 0⟩ :: base.diffs }
@@ -170,6 +222,33 @@ theorem recordScale_sound {maxRid globals s a env s' post v src stride}
     exact ⟨0, Nat.le_refl _, by simpa [hs.regVals src] using hm⟩
   · exact hp.scaledBy p h
 
+/-- For a slice length, the capacity contract rules out overflow of
+    len*stride. A lower guard on len therefore justifies byte subtraction. -/
+private def productFloor (a : AbsState) (v n : Nat) : Bool :=
+  a.scaledBy.any fun p => p.scaled == v && p.extra == 0 &&
+    n ≤ (a.getInterval p.idx).lo.toNat * p.stride && Reg.all.any fun r =>
+      match a.regCaps r with
+      | .sliceRegion _ len es .. => p.idx == len && p.stride == es
+      | _ => false
+
+private theorem productFloor_sound {maxRid globals s a env v n}
+    (hs : Satisfies maxRid globals s a env) (ok : productFloor a v n = true) :
+    n ≤ (env v).toNat := by
+  simp only [productFloor,List.any_eq_true,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  obtain ⟨p,hp,⟨⟨rfl,hz⟩,low⟩,r,_,matchCap⟩ := ok
+  have cap := hs.regCaps r
+  split at matchCap <;> try contradiction
+  rename_i rid len es wr gd eq
+  simp only [Bool.and_eq_true,beq_iff_eq] at matchCap
+  rw [eq,CapValid] at cap
+  obtain ⟨_,_,_,region,_,_,_,size,nowrap,_⟩ := cap
+  rw [← matchCap.1,← matchCap.2] at size
+  have := region.len_le_span
+  obtain ⟨k,hk,val⟩ := hs.scaledBy p hp
+  rw [val,Nat.mod_eq_of_lt (by omega)]
+  have := Nat.mul_le_mul_right p.stride (BitVec.le_def.mp (hs.getInterval_sound p.idx).1)
+  omega
+
 /-- Compute abstract post-state for an ALU reg-imm op. -/
 def stepAluImmAbs (abs : AbsState) (op : AluOp) (w : Width) (dst : Reg) (imm : Int) : AbsState :=
   let vDst := abs.regVals dst
@@ -186,13 +265,13 @@ def stepAluImmAbs (abs : AbsState) (op : AluOp) (w : Width) (dst : Reg) (imm : I
       if e.lhs == vDst && e.offset ≥ kNat then some ⟨abs.nextVal, e.rhs, e.offset - kNat⟩
       else none)
     let post := { base with diffs := newDiffs ++ base.diffs }
-    if abs.diffs.any (fun e => e.lhs == vDst && decide (kNat ≤ e.offset)) then
+    if ivDst.hi.toNat + kNat < 2^64 ∨ abs.diffs.any (fun e => e.lhs == vDst && decide (kNat ≤ e.offset)) = true then
       { post with diffs := ⟨vDst, abs.nextVal, kNat⟩ :: post.diffs
                   intervals := (abs.nextVal, ⟨if ivDst.lo ≤ iv'.lo then iv'.lo else ivDst.lo, iv'.hi⟩) :: post.intervals }
     else post
   else if op == .shl && w == .w64 then
     recordScale abs base dst (2 ^ (k &&& 63#64).toNat)
-  else if op == .sub && w == .w64 && k ≤ ivDst.lo then
+  else if op == .sub && w == .w64 && (decide (k ≤ ivDst.lo) || productFloor abs vDst k.toNat) then
     { base with diffs := ⟨abs.nextVal, vDst, k.toNat⟩ :: base.diffs }
   else
     base
@@ -298,7 +377,14 @@ theorem stepAluRegAbs_sound {maxRid globals s abs env op w dst src}
         rcases hadd with ⟨rfl, rfl⟩
         refine { hbase with scaledBy := fun p hp => ?_, diffs := fun e he => ?_ }
         · rcases List.mem_append.mp he with hnew | hold
-          · obtain ⟨se, hm, heq⟩ := List.mem_filterMap.mp hnew
+          · rcases List.mem_append.mp hnew with hd | hnew
+            · have lt : abs.regVals dst < abs.nextVal := by
+                simp only [AbsState.wf,Bool.and_eq_true,List.all_eq_true,decide_eq_true_eq] at hwf
+                exact (hwf.1.1.1.1.1.1 dst (Reg.mem_all dst)).1
+              dsimp only [env',v',evalAlu,writeBits]
+              rw [readBits_w64,readBits_w64,hs.regVals dst,hs.regVals src]
+              exact addEdges_sound hwf hs lt hd
+            obtain ⟨se, hm, heq⟩ := List.mem_filterMap.mp hnew
             split at heq
             · rename_i h
               cases heq
@@ -423,16 +509,24 @@ theorem stepAluImmAbs_sound {maxRid globals s abs env op w dst imm}
       · exact hbase.diffs e hold
     split
     · rename_i ok
-      obtain ⟨e, hm, h⟩ := List.any_eq_true.mp ok
-      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-      have edge := hs.diffs e hm
-      unfold DiffEdge.holds at edge
-      rw [h.1] at edge
+      have fits : (env (abs.regVals dst)).toNat + k.toNat < 2^64 := by
+        rcases ok with small | ok
+        · have hi := BitVec.le_def.mp (hs.getInterval_sound (abs.regVals dst)).2
+          dsimp only [k]
+          omega
+        obtain ⟨e, hm, h⟩ := List.any_eq_true.mp ok
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+        have edge := hs.diffs e hm
+        unfold DiffEdge.holds at edge
+        rw [h.1] at edge
+        have := (env e.rhs).isLt
+        dsimp only [k]
+        omega
       simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
       have lt := (hwf.1.1.1.1.1.1 dst (Reg.mem_all dst)).1
       have eq : v'.toNat = (env (abs.regVals dst)).toNat + k.toNat := by
         dsimp only [v', evalAlu, writeBits, k]
-        rw [readBits_w64, readBits_w64, hs.regVals dst, BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+        rw [readBits_w64, readBits_w64, hs.regVals dst, BitVec.toNat_add, Nat.mod_eq_of_lt fits]
       refine { hp with diffs := fun d hd => ?_, intervals := fun p hp' => ?_ }
       · rcases List.mem_cons.mp hp' with rfl | hp'
         · simp only [env', beq_self_eq_true, ↓reduceIte]
@@ -456,7 +550,7 @@ theorem stepAluImmAbs_sound {maxRid globals s abs env op w dst imm}
       rw [readBits_w64, readBits_w64, BitVec.shiftLeft_eq', BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
     · split
       · rename_i hsub
-        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hsub
+        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hsub
         rcases hsub with ⟨⟨rfl, rfl⟩, hle⟩
         refine { hbase with diffs := fun e he => ?_ }
         rcases List.mem_cons.mp he with rfl | hold
@@ -464,7 +558,11 @@ theorem stepAluImmAbs_sound {maxRid globals s abs env op w dst imm}
           have lt := (hwf.1.1.1.1.1.1 dst (Reg.mem_all dst)).1
           simp only [DiffEdge.holds, env', beq_self_eq_true, ↓reduceIte, env_upd_old lt]
           dsimp only [v', evalAlu, writeBits]
-          have hk := BitVec.le_trans hle hiv_dst.1
+          have hk : BitVec.ofInt 64 imm ≤ s.regs.get dst := by
+            rcases hle with hle | hle
+            · exact BitVec.le_trans hle hiv_dst.1
+            rw [hs.regVals dst,BitVec.le_def]
+            exact productFloor_sound hs hle
           rw [readBits_w64, readBits_w64, BitVec.toNat_sub_of_le hk, ← hs.regVals dst]
           have := BitVec.le_def.mp hk
           omega

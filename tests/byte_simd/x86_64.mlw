@@ -1,0 +1,43 @@
+target x86_64(+avx2);
+
+export proc tx_eq_bytes_u(
+  h: mut slice<u64>,
+  ew: u64,
+  cw: u64,
+  disp: u32,
+  n32: u64,
+) -> bool {
+  if h.len < 6 {
+    return false;
+  }
+  lease blim: u64 = (h.len - 6) * 8;
+  lease pa: u64 = ew * 8;
+  lease pb: u64 = cw * 8 + u64(disp & 7);
+  lease i: u64 = 0;
+  lease va: v256;
+  lease vb: v256;
+  while i + 32 <= n32 {
+    if pa > blim {
+      vzeroupper;
+      return false;
+    }
+    if pb > blim {
+      vzeroupper;
+      return false;
+    }
+    vmovdqu va, [h.ptr + pa];
+    vmovdqu vb, [h.ptr + pb];
+    vpcmpeqb va, va, vb;
+    lease mask: u32 = 0;
+    vpmovmskb mask, va;
+    if mask != 0xffffffff {
+      vzeroupper;
+      return false;
+    }
+    pa += 32;
+    pb += 32;
+    i += 32;
+  }
+  vzeroupper;
+  return true;
+}

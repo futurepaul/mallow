@@ -1,0 +1,95 @@
+namespace mallow.emit
+
+// The combined Lean check runs MachCheck and compares the source witness
+// with the certified ELF. A successful skip would miss the X6T1 regression.
+priv fn size_cap_certify(ir: mallow.ir.IrModule) needs { mallow.verify.MwCert }
+    fails { X86LowerError, CertError } {
+    let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?
+    let report = certify_with_policy(ir, xm, mallow.verify.public_policy_wire(ir))?
+    assert report.verified_elf.is_some()
+    assert report.cfg.checked_procs == 1 && report.cfg.skipped_procs == 0
+}
+
+test "size_cap x86 CFG-TV compares more than 8192 blocks" {
+    provide { mallow.verify.MwCert } {
+        let branches = "if x == 0 { return x; }\n".repeat(4150)
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc probe(x:u64)->u64 { $branches return x; }", .None)
+        assert c.diags.is_empty()
+        let blocks = c.ir.procs[0].blocks.len()
+        assert blocks > 8192 && blocks <= 65536
+        size_cap_certify(c.ir)?
+    }
+}
+
+test "size_cap x86 CFG-TV compares more than 65536 wire values" {
+    provide { mallow.verify.MwCert } {
+        // Two wire entries per SSA value. Split the work across blocks to
+        // stay below the separate limit of 32768 operations per block.
+        let steps = "y += 1;\n".repeat(8250)
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export proc probe(x:u64)->u64 {
+                lease y:u64 = x;
+                $steps
+                if x == 0 { return y; }
+                $steps
+                return y;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        let values = c.ir.procs[0].vals.len()
+        assert 2 * values > 65536 && values <= 131072
+        size_cap_certify(c.ir)?
+    }
+}
+
+test "size_cap x86 CFG-TV skip guards include the block and SSA limits" {
+    let c = mallow.ir.compile_to_ir("target x86_64; export proc probe(x:u64)->u64 { return x; }", .None)
+    assert c.diags.is_empty()
+    // Only the arena lengths matter here. Avoid allocating registers for
+    // a quarter million synthetic values.
+    let b = x86_flow_fixture(c.ir.index, c.ir.procs[0])?
+    let block = b.pr.blocks[0].clone()
+    b.pr.blocks = Vec.filled(65536, block.clone())
+    assert x86_cfg_reason(b, []).0 == CFG_TV_CHECKED_ROW
+    b.pr.blocks.push(block)
+    let (block_reason, block_why) = x86_cfg_reason(b, [])
+    assert block_reason == CFG_TV_SKIP_EXTENDED && block_why == "over 65536 CFG-TV blocks"
+
+    b.pr.blocks = c.ir.procs[0].blocks.clone()
+    let v = b.pr.vals[0].clone()
+    b.pr.vals = Vec.filled(262144, v.clone())
+    assert x86_cfg_reason(b, []).0 == CFG_TV_CHECKED_ROW
+    b.pr.vals.push(v)
+    let (reason, why) = x86_cfg_reason(b, [])
+    assert reason == CFG_TV_SKIP_EXTENDED && why == "over 262144 CFG-TV values"
+}
+
+test "size_cap ARM64 A6C1 accepts 1048576 words and rejects one more" {
+    provide { mallow.verify.MwCert } {
+        // Lean decodes the entire text section. Pad after RET with ADDS,
+        // which has a fast decoder, to keep the safety traversal short.
+        let obj = arm_matrix(arm_code([.Ret, .Carry { op: .Adds, d: .X0, n: .X0, m: .X0 }]))?
+        let word = arm_text_word(obj.text.view_of(), 1)
+        for _ in 2..1048576 { obj.text.push_u32_le(word) }
+        obj.symbols[0].size = obj.text.len()
+        let policy = emit_arm64_policy(.Elf64, "probe", 0, [], [])?
+        let cert = arm_certificate(obj)?
+        assert mallow.verify.check_arm64_object_inproc(policy, cert, arm_elf(obj)?) is .Ok
+
+        let end = 16 + obj.text.len() // A6C1 header and instruction words
+        obj.text.push_u32_le(word)
+        let oversized: Result<Vec<u8>, ElfEmitError> = try arm_certificate(obj)
+        let .Err(e) = oversized else { assert false; return }
+        assert e.message == "A6C1 module exceeds size limit"
+
+        // Give Lean a complete oversized wire too. Increment the low byte
+        // of the word count and append the extra word before the symbols.
+        cert[4] += 1
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(cert[..end])
+        wire.push_u32_le(word)
+        wire.push_bytes(cert[end..])
+        assert mallow.verify.check_arm64_object_inproc(policy, wire.view_of(), arm_elf(obj)?) is .ParseError
+    }
+}

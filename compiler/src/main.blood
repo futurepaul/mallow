@@ -2110,6 +2110,7 @@ priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.
         let diags = if is_blood { mallow.emit.validate_blood_bindings(res.ir) }
             else if is_rust { mallow.emit.validate_rust_bindings(res.ir) } else { [] }
         if diags.is_empty() { diags = res.diags.clone() }
+        let x86_masks: Map<str, u32> = Map.new()
         if diags.is_empty() && is_rust {
             // A safe wrapper rests on every procedure that `build` links for this root.
             let ws = mallow.verify.check_workspace_paths([path.clone()], mallow.verify.WorkspaceOptions.default())
@@ -2120,6 +2121,13 @@ priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.
             let linked: Vec<mallow.ir.IrModule> = []
             for m in ws.modules { linked.push(m.ir.clone()) }
             let found = mallow.emit.trusted_exports(res.ir, linked)
+            x86_masks = match mallow.emit.rust_x86_masks(ws.modules, found) {
+                .Ok(masks) => masks
+                .Err(message) => {
+                    std.sys.Stdio.eprintln("error[bindgen]: $path: $message")
+                    return 1
+                }
+            }
             for name in found.keys_view() {
                 if found.get_cloned(name) is .Some(callee) { trusted.insert(name.clone(), callee) }
             }
@@ -2130,7 +2138,7 @@ priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.
             std.sys.Stdio.eprintln(mallow.diag.format_diags(diags, path, src))
             return 1
         }
-        modules.push(mallow.emit.BindingModule { path: path.clone(), ir: res.ir.clone() })
+        modules.push(mallow.emit.BindingModule { path: path.clone(), ir: res.ir.clone(), x86_masks })
     }
 
     let code: str = ""

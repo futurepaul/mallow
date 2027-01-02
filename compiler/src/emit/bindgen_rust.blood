@@ -258,6 +258,31 @@ priv fn emit_rust_extern(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.ir
     out.push("        pub fn ${rust_ident(pr.name)}(${std.text.join(params, ", ")})${rust_return(idx, pr)};\n")
 }
 
+/// Use the linked workspace before bindgen discards private procedures.
+/// Raw-only exports do not need a CPU guard. In a mixed workspace, form
+/// a separate object for the safe subset and never publish that object.
+pub fn rust_x86_masks(modules: Vec<mallow.verify.WorkspaceModuleResult>, trusted: Map<str, str>)
+    -> Result<Map<str, u32>, str> needs { mallow.verify.MwCert } {
+    let root = modules[0].ir
+    let guarded = root.procs.filter { pr => abi_export(pr) && rust_safe_wrapper(pr) && !trusted.contains(pr.name) }
+    if !(root.target is .X86_64) || guarded.is_empty() { return .Ok(Map.new()) }
+    let a = if modules.any({ m => m.has_unsafe }) {
+        let safe = modules.clone()
+        for i in 0..safe.len() {
+            safe[i].ir.procs = modules[i].ir.procs.filter { pr =>
+                !(pr.kind is .Unsafe) && !pr.has_unsafe_block && !(pr.is_export && trusted.contains(pr.name))
+            }
+            safe[i].has_unsafe = false
+        }
+        mallow.verify.artifact_inputs(safe, 0, false)?
+    } else { mallow.verify.artifact_inputs(modules, 0, false)? }
+    let masks = certified_x86_cpu_features(a)?
+    for pr in guarded {
+        if !masks.contains(pr.name) { return .Err("missing certified x86 feature mask for '${pr.name}'") }
+    }
+    .Ok(masks)
+}
+
 // References must satisfy every memory precondition of the export.
 priv fn rust_safe_wrapper(pr: mallow.ir.IrProc) -> bool {
     for p in pr.abi_params {
@@ -374,8 +399,8 @@ pub fn emit_rust_bindings(set: BindingSet, trusted: Map<str, str>, opts: RustBin
         body.push("pub const MW_ABI_FINGERPRINT_$label: u64 = 0x${compute_proc_abi_hash(ir, pr)};\n")
         let fault = trusted.get_cloned(pr.name)
         emit_rust_extern(mut calls, idx, pr, fault)
-        if fault.is_none() && rust_safe_wrapper(pr) {
-            emit_rust_wrapper(mut wrappers, idx, pr, set.features.get_cloned(pr.name) ?? [])
+        if fault.is_none() && rust_safe_wrapper(pr) && set.features.get_view(pr.name) is .Some(features) {
+            emit_rust_wrapper(mut wrappers, idx, pr, features)
         }
     }
     if !ir.procs.is_empty() {

@@ -32,6 +32,8 @@ pub struct DispatchEntry {
     pub name: str
     pub ir: mallow.ir.IrModule
     pub target: DispatchTarget
+    /// Transitive requirements from the exact object packed for this tier.
+    pub x86_mask: Option<u32> = .None
     /// Zero-based logical parameter (before flattening). A slice/pool means its length.
     pub len_param: Option<u64> = .None
     /// Use the ABI of the base tier instead of a procedure in `ir`, for a host
@@ -104,7 +106,13 @@ priv fn checked_target(entry: DispatchEntry, mut errors: Vec<str>) -> DispatchTa
         .GpuPtx | .HostScalar => true
     }
     if !arch_ok { errors.push("${entry.name}: ${t.tier} has wrong target ${entry.ir.target.name()}") }
-    t.features = required_cpu_features(entry.ir, t.symbol, t.features)
+    if entry.ir.target is .X86_64 && !entry.adopt_abi && entry.x86_mask.is_none() {
+        errors.push("${entry.name}: missing certified x86 feature mask for '${t.symbol}'")
+    }
+    match required_cpu_features(entry.ir, entry.x86_mask ?? 0, t.features) {
+        .Ok(features) => t.features = features
+        .Err(message) => errors.push("${entry.name}: $message")
+    }
     for f in t.features {
         if !valid_feature(t.tier, f) {
             errors.push("${entry.name}: unsupported feature '$f' for ${t.tier} (${t.symbol})")
@@ -405,7 +413,7 @@ priv const ARM64_GUARD: str = "defined(__aarch64__) || defined(_M_ARM64)"
 // No feature-specific intrinsics in the baseline translation unit. Guard
 // XGETBV itself before executing it, including when running inside a VM.
 priv fn cpu_probe(vbmi: bool) -> str {
-    let ext_enum = if vbmi { ",\n       MW_VBMI = 512, MW_VBMI2 = 1024" } else { "" }
+    let ext_enum = if vbmi { ",\n       MW_VBMI = ${mallow.verify.X86_FEAT_VBMI}, MW_VBMI2 = ${mallow.verify.X86_FEAT_VBMI2}" } else { "" }
     let ext_check = if vbmi { "\n    if (c & (1u << 1)) caps |= MW_VBMI;\n    if (c & (1u << 6)) caps |= MW_VBMI2;" } else { "" }
     """
     #if defined(__x86_64__) || defined(_M_X64)
@@ -432,8 +440,8 @@ priv fn cpu_probe(vbmi: bool) -> str {
         return lo;
     }
     #endif
-    enum { MW_READY = 1, MW_AVX2 = 2, MW_AVX512 = 4, MW_FMA = 8, MW_VL = 16,
-           MW_POPCNT = 32, MW_CRC32 = 64, MW_BMI1 = 128, MW_LZCNT = 256$ext_enum };
+    enum { MW_READY = 1, MW_AVX2 = ${mallow.verify.X86_FEAT_AVX2}, MW_AVX512 = ${mallow.verify.X86_FEAT_AVX512}, MW_FMA = ${mallow.verify.X86_FEAT_FMA}, MW_VL = ${mallow.verify.X86_FEAT_VL},
+           MW_POPCNT = ${mallow.verify.X86_FEAT_POPCNT}, MW_CRC32 = ${mallow.verify.X86_FEAT_CRC32}, MW_BMI1 = ${mallow.verify.X86_FEAT_BMI1}, MW_LZCNT = ${mallow.verify.X86_FEAT_LZCNT}$ext_enum };
     static unsigned mw_detect(void) {
         unsigned b, c, caps = MW_READY;
         if (mw_cpuid(0, &b, &c) < 7) return caps;

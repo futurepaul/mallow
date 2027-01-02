@@ -32,6 +32,7 @@ priv struct PackModule {
     stem: str
     ir: mallow.ir.IrModule
     bytes: Vec<u8>
+    x86_masks: Map<str, u32>
 }
 
 priv fn pack_say(line: str) needs { std.sys.Stdio } {
@@ -126,19 +127,13 @@ priv fn certify_pack_module(path: str, target: mallow.syntax.TargetArch) -> Resu
         return .Err("$path rests on ${trusted.len()} trust assumption(s):\n  ${std.text.join(trusted, "\n  ")}")
     }
     let ir = ws.modules[0].ir.clone()
+    let x86_masks: Map<str, u32> = Map.new()
     let bytes: Vec<u8> = match target {
         .X86_64 => {
-            let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0)) catch {
-                X86LowerError { message } => return .Err("$path: $message")
-            }
-            let done = match mallow.verify.check_build_x86(ws.modules, xm) {
-                .Ok(checked) => checked
-                .Err(e) => return .Err("$path: ${e.message}")
-            }
-            let .Some(elf) = move done.verified_elf else {
-                return .Err("$path: no complete Lean-verified object")
-            }
-            elf
+            let a = mallow.verify.artifact_inputs(ws.modules, 0, false)?
+            mallow.verify.check_artifact(a, a.object)?
+            x86_masks = certified_x86_cpu_features(a)?
+            move a.object
         }
         .Arm64 => {
             certified_arm64_object(ir, .Elf64) catch {
@@ -172,7 +167,7 @@ priv fn certify_pack_module(path: str, target: mallow.syntax.TargetArch) -> Resu
             if sym.section == 0 { return .Err("$path: unresolved call to '${sym.name}'") }
         }
     }
-    .Ok(PackModule { path: path.clone(), stem: pack_stem(path), ir, bytes })
+    .Ok(PackModule { path: path.clone(), stem: pack_stem(path), ir, bytes, x86_masks })
 }
 
 priv struct ObjectSymbol {
@@ -328,6 +323,7 @@ priv fn pack_modules(tiers: Vec<PackTier>, mut entries: Vec<DispatchEntry>) -> R
         }
         let adopt_abi = tier.path == "-"
         let ir = mallow.ir.IrModule.empty(target)
+        let x86_mask: Option<u32> = .None
         if !adopt_abi {
             let key = "${target.name()}:${tier.path}"
             let index = if done.get_cloned(key) is .Some(i) { i } else {
@@ -342,9 +338,10 @@ priv fn pack_modules(tiers: Vec<PackTier>, mut entries: Vec<DispatchEntry>) -> R
                 modules.len() - 1
             }
             ir = modules[index].ir.clone()
+            x86_mask = modules[index].x86_masks.get_cloned(tier.symbol)
         }
         entries.push(DispatchEntry {
-            name: tier.logical.clone(), ir, len_param: tier.len_param, adopt_abi
+            name: tier.logical.clone(), ir, len_param: tier.len_param, adopt_abi, x86_mask
             target: DispatchTarget { tier: tier.kind, symbol: tier.symbol.clone(), min_len: tier.min_len }
         })
     }

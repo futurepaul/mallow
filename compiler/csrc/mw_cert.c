@@ -27,6 +27,7 @@ typedef uint32_t object_check(lean_obj_arg, lean_obj_arg, lean_obj_arg);
 typedef lean_obj_res object_explain(lean_obj_arg, lean_obj_arg, lean_obj_arg);
 extern object_check mw_lean_check_arm64_object, mw_lean_check_wasm_object, mw_lean_check_ptx,
                     mw_cert_check_ptx_launch;
+extern lean_obj_res mw_lean_x86_cpu_features(lean_obj_arg, lean_obj_arg, lean_obj_arg);
 extern object_explain mw_lean_explain_object_with_policy, mw_lean_explain_arm64_object,
                       mw_lean_explain_wasm_object, mw_lean_explain_ptx,
                       mw_lean_explain_ptx_launch;
@@ -173,6 +174,26 @@ uint32_t mw_cert_check_object_with_policy(const uint8_t *pol, size_t pol_len,
                                           const uint8_t *obj, size_t obj_len) {
     return check_object(mw_lean_certify_object_with_policy, mw_lean_explain_object_with_policy,
                         pol, pol_len, cert, cert_len, obj, obj_len);
+}
+
+uint32_t mw_cert_x86_cpu_features(const uint8_t *pol, size_t pol_len,
+                                  const uint8_t *cert, size_t cert_len,
+                                  const uint8_t *elf, size_t elf_len,
+                                  uint8_t *dest, size_t capacity) {
+    error_len = 0;
+    const size_t limit = 128u * 1024u * 1024u;
+    if (!pol || !pol_len || !cert || !cert_len || !elf || !elf_len || !dest ||
+        pol_len > limit || cert_len > limit || elf_len > limit || !checker_ready()) return 0;
+    lean_object *result = mw_lean_x86_cpu_features(copy_bytes(pol, pol_len),
+                                                   copy_bytes(cert, cert_len), copy_bytes(elf, elf_len));
+    size_t n = lean_sarray_size(result);
+    if (!n)
+        save_error(mw_lean_explain_object_with_policy(copy_bytes(pol, pol_len),
+                                                      copy_bytes(cert, cert_len), copy_bytes(elf, elf_len)));
+    if (n > capacity || n > UINT32_MAX) n = 0;
+    if (n) memcpy(dest, lean_sarray_cptr(result), n);
+    lean_dec(result);
+    return (uint32_t)n;
 }
 
 uint32_t mw_cert_check_arm64_object(const uint8_t *pol, size_t pol_len,

@@ -1,15 +1,22 @@
 namespace mallow.emit
 
-priv fn dispatch_entry(name: str, tier: DispatchTierKind, symbol: str, src: str) -> DispatchEntry {
+priv fn dispatch_entry(name: str, tier: DispatchTierKind, symbol: str, src: str) -> DispatchEntry needs { mallow.verify.MwCert } {
     let comp = mallow.ir.compile_to_ir(src, .None)
     assert comp.diags.is_empty()
+    let x86_mask: Option<u32> = .None
+    if comp.ir.target is .X86_64 {
+        let ws = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource { path: "tier.mlw", src: src.clone() }], .None)
+        if mallow.verify.artifact_inputs(ws.modules, 0, false) is .Ok(a) && certified_x86_cpu_features(a) is .Ok(masks) {
+            x86_mask = masks.get_cloned(symbol)
+        }
+    }
     DispatchEntry {
-        name: name.clone(), ir: comp.ir.clone(),
+        name: name.clone(), ir: comp.ir.clone(), x86_mask,
         target: DispatchTarget { tier, symbol: symbol.clone() }
     }
 }
 
-priv fn probe_entry(tier: DispatchTierKind, symbol: str) -> DispatchEntry {
+priv fn probe_entry(tier: DispatchTierKind, symbol: str) -> DispatchEntry needs { mallow.verify.MwCert } {
     let arch = if tier is .Arm64Neon { "arm64" } else if tier is .Wasm32 { "wasm32" } else { "x86_64" }
     dispatch_entry("probe", tier, symbol,
         "target $arch; export proc $symbol(xs:slice<u8>, n:u64)->u64 { return n; }")
@@ -43,98 +50,136 @@ priv const BASELINE_COUNTS: str = """
     export proc hint(xs: slice<u8>) { prefetcht0 [xs.ptr]; }
     """
 
+test "dispatch CPU masks match the certified ELF through a table cycle and reject an inserted POPCNT" {
+    provide { mallow.verify.MwCert } {
+        // Only the last source register forces EVEX. The fallback alone uses LZCNT.
+        let src = TABLE_COUNTS.replace("+avx2", "+avx2,+avx512f,+avx512vl")
+            .replace("popcnt k, n;", "vpaddd ymm0, ymm1, ymm16; popcnt k, n;")
+        src.push("\nexport proc plain(n: u64) -> u64 { return n; }")
+        let ws = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource { path: "tier.mlw", src }], .None)
+        assert ws.diags.is_empty()
+        let .Ok(a) = mallow.verify.artifact_inputs(ws.modules, 0, false) else { assert false; return }
+        let .Ok(masks) = certified_x86_cpu_features(a) else { assert false; return }
+        let expected = mallow.verify.X86_FEAT_POPCNT | mallow.verify.X86_FEAT_LZCNT
+            | mallow.verify.X86_FEAT_AVX512 | mallow.verify.X86_FEAT_VL
+        assert masks.len() == 2 && masks.get_cloned("fast") == .Some(expected)
+        assert masks.get_cloned("plain") == .Some(0)
+        // F3 REX.W 0F BD /r -> F3 REX.W 0F B8 /r, identical length and operands.
+        let .Some(text) = elf_section(a.object, 64, 1) else { assert false; return }
+        let changed = false
+        for i in text.0..(text.1 - 4) {
+            if a.object[i] == 0xf3 && (a.object[i+1] & 0xf8) == 0x48
+                && a.object[i+2] == 0x0f && a.object[i+3] == 0xbd {
+                a.object[i+3] = 0xb8
+                changed = true
+                break
+            }
+        }
+        assert changed
+        assert certified_x86_cpu_features(a) is .Err(message) && message.contains("ELF correspondence")
+    }
+}
+
 test "dispatch CPU features follow calls, cyclic table targets and the default" {
-    let base = dispatch_entry("probe", .X86Base, "basic", BASELINE_COUNTS)
-    let hint = dispatch_entry("hint", .X86Base, "hint", BASELINE_COUNTS)
-    assert build_dispatch_plan("demo", [hint]) is .Ok(_)
-    for row in [(DIRECT_POPCNT, "MW_AVX2 | MW_POPCNT"), (TABLE_COUNTS, "MW_AVX2 | MW_POPCNT | MW_LZCNT")] {
-        let fast = dispatch_entry("probe", .X86Avx2, "fast", row.0)
-        let .Ok(plan) = build_dispatch_plan("demo", [base.clone(), fast]) else { assert false; return }
-        assert plan.procs[0].tiers[1].features.is_empty()
-        assert emit_c_dispatch_source(plan).contains(row.1)
+    provide { mallow.verify.MwCert } {
+        let base = dispatch_entry("probe", .X86Base, "basic", BASELINE_COUNTS)
+        let hint = dispatch_entry("hint", .X86Base, "hint", BASELINE_COUNTS)
+        assert build_dispatch_plan("demo", [hint]) is .Ok(_)
+        for row in [(DIRECT_POPCNT, "MW_AVX2 | MW_POPCNT"), (TABLE_COUNTS, "MW_AVX2 | MW_POPCNT | MW_LZCNT")] {
+            let fast = dispatch_entry("probe", .X86Avx2, "fast", row.0)
+            let .Ok(plan) = build_dispatch_plan("demo", [base.clone(), fast]) else { assert false; return }
+            assert plan.procs[0].tiers[1].features.is_empty()
+            assert emit_c_dispatch_source(plan).contains(row.1)
+        }
     }
 }
 
 test "dispatch validates types, mutability, arity, return types, definitions and baselines" {
-    let base = probe_entry(.X86Base, "basic")
-    rejects([base.clone(), probe_entry(.X86Base, "again")], "duplicate tier")
-    rejects([probe_entry(.X86Avx2, "fast")], "baseline")
-    rejects([probe_entry(.X86Base, "basic"), probe_entry(.X86Avx512, "basic")], "cannot share")
-    rejects([dispatch_entry("probe", .X86Base, "unmarked",
-        "target x86_64; proc helper() { vzeroupper; } export proc unmarked() { helper(); }")], "unsupported feature")
-    rejects([dispatch_entry("probe", .X86Base, "unmarked",
-        "target x86_64; export proc unmarked(n:u64)->u64 { lease k:u64 = 0; popcnt k, n; return k; }")], "popcnt")
-    for param in ["mut slice<u8>", "slice<i8>", "ptr<u8>"] {
-        let other = dispatch_entry("probe", .X86Avx2, "fast",
-            "target x86_64; export proc fast(xs:$param,n:u64)->u64 { return n; }")
-        rejects([base.clone(), other], "parameter 0")
+    provide { mallow.verify.MwCert } {
+        let base = probe_entry(.X86Base, "basic")
+        rejects([base.clone(), probe_entry(.X86Base, "again")], "duplicate tier")
+        rejects([probe_entry(.X86Avx2, "fast")], "baseline")
+        rejects([probe_entry(.X86Base, "basic"), probe_entry(.X86Avx512, "basic")], "cannot share")
+        rejects([dispatch_entry("probe", .X86Base, "unmarked",
+            "target x86_64; proc helper() { vzeroupper; } export proc unmarked() { helper(); }")], "unsupported feature")
+        rejects([dispatch_entry("probe", .X86Base, "unmarked",
+            "target x86_64; export proc unmarked(n:u64)->u64 { lease k:u64 = 0; popcnt k, n; return k; }")], "popcnt")
+        for param in ["mut slice<u8>", "slice<i8>", "ptr<u8>"] {
+            let other = dispatch_entry("probe", .X86Avx2, "fast",
+                "target x86_64; export proc fast(xs:$param,n:u64)->u64 { return n; }")
+            rejects([base.clone(), other], "parameter 0")
+        }
+        for param in ["pool<Item>", "ptr<Item>"] {
+            let src = "target x86_64; layout Item { x:u64 } export proc read_item(xs:$param) {}"
+            let ref = dispatch_entry("item", .X86Base, "read_item", src)
+            let other = src.replace("read_item", "other")
+            rejects([ref.clone(), dispatch_entry("item", .X86Avx2, "other", other.replace("xs:", "xs:mut "))], "parameter 0")
+            rejects([ref.clone(), dispatch_entry("item", .X86Avx2, "other", other.replace("x:u64", "x:i64"))], "transitive ABI")
+        }
+        rejects([base.clone(), dispatch_entry("probe", .X86Avx2, "wrong",
+            "target x86_64; export proc wrong(xs:slice<u8>)->u64 { return 0; }")], "parameters")
+        rejects([base.clone(), dispatch_entry("probe", .X86Avx2, "wrong",
+            "target x86_64; export proc wrong(xs:slice<u8>, n:u64)->u32 { return 0; }")], "return type")
+        rejects([dispatch_entry("probe", .X86Base, "unsafe_base",
+            "target x86_64(+avx2); export proc unsafe_base() {}")], "unsupported feature")
     }
-    for param in ["pool<Item>", "ptr<Item>"] {
-        let src = "target x86_64; layout Item { x:u64 } export proc read_item(xs:$param) {}"
-        let ref = dispatch_entry("item", .X86Base, "read_item", src)
-        let other = src.replace("read_item", "other")
-        rejects([ref.clone(), dispatch_entry("item", .X86Avx2, "other", other.replace("xs:", "xs:mut "))], "parameter 0")
-        rejects([ref.clone(), dispatch_entry("item", .X86Avx2, "other", other.replace("x:u64", "x:i64"))], "transitive ABI")
-    }
-    rejects([base.clone(), dispatch_entry("probe", .X86Avx2, "wrong",
-        "target x86_64; export proc wrong(xs:slice<u8>)->u64 { return 0; }")], "parameters")
-    rejects([base.clone(), dispatch_entry("probe", .X86Avx2, "wrong",
-        "target x86_64; export proc wrong(xs:slice<u8>, n:u64)->u32 { return 0; }")], "return type")
-    rejects([dispatch_entry("probe", .X86Base, "unsafe_base",
-        "target x86_64(+avx2); export proc unsafe_base() {}")], "unsupported feature")
 }
 
 test "dispatch GPU length validation, priority and shared ABI manifest" {
-    let gpu = probe_entry(.GpuPtx, "cuda_runner")
-    let base = probe_entry(.X86Base, "basic")
-    gpu.target.min_len = 64
-    rejects([base.clone(), gpu.clone()], "requires a len_param")
-    gpu.len_param = .Some(2)
-    rejects([base.clone(), gpu.clone()], "out of range")
-    gpu.len_param = .Some(1)
-    let wrong = dispatch_entry("probe", .GpuPtx, "cuda_runner",
-        "target x86_64; export proc cuda_runner(n:i64) {}")
-    wrong.len_param = .Some(0)
-    wrong.target.min_len = 42
-    rejects([wrong, dispatch_entry("probe", .HostScalar, "scalar",
-        "target x86_64; export proc scalar(n:i64) {}")], "unsigned length")
-    let avx = dispatch_entry("probe", .X86Avx2, "medium",
-        "target x86_64(+avx2,+bmi2,+fma); export proc medium(data:slice<u8>, k:u64)->u64 { return k; }")
-    let .Ok(plan) = build_dispatch_plan("demo", [
-        probe_entry(.HostScalar, "host"), base.clone(), probe_entry(.Wasm32, "web"),
-        avx, gpu.clone(), probe_entry(.Arm64Neon, "arm"), probe_entry(.X86Avx512, "wide")
-    ]) else { assert false; return }
-    let expected: Vec<DispatchTierKind> = [.GpuPtx, .X86Avx512, .X86Avx2, .X86Base, .Arm64Neon, .Wasm32, .HostScalar]
-    for i in 0..expected.len() { assert plan.procs[0].tiers[i].tier == expected[i] }
-    let canonical = probe_entry(.X86Base, "probe")
-    let hash = compute_proc_abi_hash(canonical.ir, canonical.ir.procs[0])
-    assert plan.procs[0].fingerprint == hash
-    assert emit_c_dispatch_header(plan).contains("0x$hash")
-    let opts = BloodBindgenOpts.default()
-    assert emit_blood_dispatch_service(plan, opts, "fallback").contains("0x$hash")
-    assert emit_blood_dispatch_workspace_manifest(plan, opts).contains(".Some { value: Ffi {")
-    let source = emit_c_dispatch_source(plan)
-    assert source.contains("MW_AVX2 | MW_FMA")
-    assert source.contains("arg_n >= UINT64_C(64)")
-    assert source.contains("defined(__aarch64__)") && source.contains("defined(__wasm32__)")
+    provide { mallow.verify.MwCert } {
+        let gpu = probe_entry(.GpuPtx, "cuda_runner")
+        let base = probe_entry(.X86Base, "basic")
+        gpu.target.min_len = 64
+        rejects([base.clone(), gpu.clone()], "requires a len_param")
+        gpu.len_param = .Some(2)
+        rejects([base.clone(), gpu.clone()], "out of range")
+        gpu.len_param = .Some(1)
+        let wrong = dispatch_entry("probe", .GpuPtx, "cuda_runner",
+            "target x86_64; export proc cuda_runner(n:i64) {}")
+        wrong.len_param = .Some(0)
+        wrong.target.min_len = 42
+        rejects([wrong, dispatch_entry("probe", .HostScalar, "scalar",
+            "target x86_64; export proc scalar(n:i64) {}")], "unsigned length")
+        let avx = dispatch_entry("probe", .X86Avx2, "medium",
+            "target x86_64(+avx2,+bmi2,+fma); export proc medium(data:slice<u8>, k:u64)->u64 { return k; }")
+        let .Ok(plan) = build_dispatch_plan("demo", [
+            probe_entry(.HostScalar, "host"), base.clone(), probe_entry(.Wasm32, "web"),
+            avx, gpu.clone(), probe_entry(.Arm64Neon, "arm"), probe_entry(.X86Avx512, "wide")
+        ]) else { assert false; return }
+        let expected: Vec<DispatchTierKind> = [.GpuPtx, .X86Avx512, .X86Avx2, .X86Base, .Arm64Neon, .Wasm32, .HostScalar]
+        for i in 0..expected.len() { assert plan.procs[0].tiers[i].tier == expected[i] }
+        let canonical = probe_entry(.X86Base, "probe")
+        let hash = compute_proc_abi_hash(canonical.ir, canonical.ir.procs[0])
+        assert plan.procs[0].fingerprint == hash
+        assert emit_c_dispatch_header(plan).contains("0x$hash")
+        let opts = BloodBindgenOpts.default()
+        assert emit_blood_dispatch_service(plan, opts, "fallback").contains("0x$hash")
+        assert emit_blood_dispatch_workspace_manifest(plan, opts).contains(".Some { value: Ffi {")
+        let source = emit_c_dispatch_source(plan)
+        assert source.contains("MW_AVX2 | MW_FMA")
+        assert source.contains("arg_n >= UINT64_C(64)")
+        assert source.contains("defined(__aarch64__)") && source.contains("defined(__wasm32__)")
+    }
 }
 
 test "dispatch validates and emits CPUID probes for +avx512vbmi and +avx512vbmi2" {
-    let base = probe_entry(.X86Base, "basic")
-    let vbmi_bad_base = dispatch_entry("probe", .X86Base, "b_vbmi",
-        "target x86_64(+avx512vbmi); export proc b_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
-    let vbmi_bad_avx2 = dispatch_entry("probe", .X86Avx2, "a_vbmi",
-        "target x86_64(+avx2,+avx512vbmi2); export proc a_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
-    rejects([vbmi_bad_base], "unsupported feature")
-    rejects([base.clone(), vbmi_bad_avx2], "unsupported feature")
-    let vbmi_ok = dispatch_entry("probe", .X86Avx512, "wide_vbmi",
-        "target x86_64(+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+avx512vbmi2); export proc wide_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
-    let .Ok(plan) = build_dispatch_plan("vbmi_demo", [base, vbmi_ok]) else { assert false; return }
-    let src = emit_c_dispatch_source(plan)
-    assert src.contains("MW_VBMI = 512, MW_VBMI2 = 1024")
-    assert src.contains("if (c & (1u << 1)) caps |= MW_VBMI;")
-    assert src.contains("if (c & (1u << 6)) caps |= MW_VBMI2;")
-    assert src.contains("MW_AVX512 | MW_VL | MW_VBMI | MW_VBMI2")
+    provide { mallow.verify.MwCert } {
+        let base = probe_entry(.X86Base, "basic")
+        let vbmi_bad_base = dispatch_entry("probe", .X86Base, "b_vbmi",
+            "target x86_64(+avx512vbmi); export proc b_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
+        let vbmi_bad_avx2 = dispatch_entry("probe", .X86Avx2, "a_vbmi",
+            "target x86_64(+avx2,+avx512vbmi2); export proc a_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
+        rejects([vbmi_bad_base], "unsupported feature")
+        rejects([base.clone(), vbmi_bad_avx2], "unsupported feature")
+        let vbmi_ok = dispatch_entry("probe", .X86Avx512, "wide_vbmi",
+            "target x86_64(+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+avx512vbmi2); export proc wide_vbmi(xs:slice<u8>, n:u64)->u64 { return n; }")
+        let .Ok(plan) = build_dispatch_plan("vbmi_demo", [base, vbmi_ok]) else { assert false; return }
+        let src = emit_c_dispatch_source(plan)
+        assert src.contains("MW_VBMI = 512, MW_VBMI2 = 1024")
+        assert src.contains("if (c & (1u << 1)) caps |= MW_VBMI;")
+        assert src.contains("if (c & (1u << 6)) caps |= MW_VBMI2;")
+        assert src.contains("MW_AVX512 | MW_VL | MW_VBMI | MW_VBMI2")
+    }
 }
 
 priv fn dispatch_run(dir: str, tool: str, move args: Vec<str>) -> str
@@ -378,7 +423,7 @@ test "packed base, AVX2, AVX512 and GPU tiers run bit-exactly and misaligned buf
 }
 
 test "dispatch cross-compiles freestanding ARM64, Wasm32 and scalar fallback without x86 references" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_cross_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
@@ -412,7 +457,7 @@ test "dispatch cross-compiles freestanding ARM64, Wasm32 and scalar fallback wit
 }
 
 test "dispatch host scalar and GPU runner preserve return values and integer threshold" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_scalar_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
@@ -488,16 +533,18 @@ test "pack pairs multiple logical exports, layouts and both manifests" {
 }
 
 test "dispatch scalar double signature and fingerprint agree on SSE2 and AVX2" {
-    let src = "target x86_64; export proc basic(x:f64, xs:slice<f64>)->f64 { return sqrt(x); }"
-    let base = dispatch_entry("basic", .X86Base, "basic", src)
-    let fast = dispatch_entry("basic", .X86Avx2, "fast", src.replace("basic", "fast").replace("x86_64", "x86_64(+avx2)"))
-    let hash = compute_proc_abi_hash(base.ir, base.ir.procs[0])
-    let .Ok(plan) = build_dispatch_plan("demo", [base, fast]) else { assert false; return }
-    assert plan.procs[0].fingerprint == hash
-    let header = emit_c_dispatch_header(plan)
-    let blood = emit_blood_dispatch_service(plan, BloodBindgenOpts.default(), "scalar")
-    assert header.contains("double") && header.contains("0x$hash")
-    assert blood.contains("x: f64") && blood.contains("xs: [f64]") && blood.contains("0x$hash")
+    provide { mallow.verify.MwCert } {
+        let src = "target x86_64; export proc basic(x:f64, xs:slice<f64>)->f64 { return sqrt(x); }"
+        let base = dispatch_entry("basic", .X86Base, "basic", src)
+        let fast = dispatch_entry("basic", .X86Avx2, "fast", src.replace("basic", "fast").replace("x86_64", "x86_64(+avx2)"))
+        let hash = compute_proc_abi_hash(base.ir, base.ir.procs[0])
+        let .Ok(plan) = build_dispatch_plan("demo", [base, fast]) else { assert false; return }
+        assert plan.procs[0].fingerprint == hash
+        let header = emit_c_dispatch_header(plan)
+        let blood = emit_blood_dispatch_service(plan, BloodBindgenOpts.default(), "scalar")
+        assert header.contains("double") && header.contains("0x$hash")
+        assert blood.contains("x: f64") && blood.contains("xs: [f64]") && blood.contains("0x$hash")
+    }
 }
 
 priv fn kernel_entry(src: str) -> DispatchEntry {
@@ -510,34 +557,36 @@ priv fn kernel_entry(src: str) -> DispatchEntry {
 }
 
 test "GPU alignment is inferred from vector accesses and checked before the callback" {
-    let base = dispatch_entry("add", .X86Base, "basic", add_source("basic", "", 0))
-    let .Ok(plan) = build_dispatch_plan("demo", [kernel_entry(add_kernel()), base.clone()]) else { assert false; return }
-    let gpu = plan.procs[0].tiers[0]
-    assert gpu.tier is .GpuPtx && gpu.align16_params == [0, 1] && gpu.runner_align16.is_empty()
-    let source = emit_c_dispatch_source(plan)
-    assert source.contains("if (((uintptr_t)ptr_dst & 15u) == 0 && ((uintptr_t)ptr_src & 15u) == 0 && run")
+    provide { mallow.verify.MwCert } {
+        let base = dispatch_entry("add", .X86Base, "basic", add_source("basic", "", 0))
+        let .Ok(plan) = build_dispatch_plan("demo", [kernel_entry(add_kernel()), base.clone()]) else { assert false; return }
+        let gpu = plan.procs[0].tiers[0]
+        assert gpu.tier is .GpuPtx && gpu.align16_params == [0, 1] && gpu.runner_align16.is_empty()
+        let source = emit_c_dispatch_source(plan)
+        assert source.contains("if (((uintptr_t)ptr_dst & 15u) == 0 && ((uintptr_t)ptr_src & 15u) == 0 && run")
 
-    // A scalar kernel has no such requirement.
-    let scalar = "target ptx; gpu proc add_gpu(dst: mut buffer<u32>, src: buffer<u32>) workgroup(64) { lease i: u32 = global_id.x; if u64(i) < dst.len { dst[i] = 1; } }"
-    let .Ok(plain) = build_dispatch_plan("demo", [kernel_entry(scalar), base.clone()]) else { assert false; return }
-    assert !emit_c_dispatch_source(plain).contains("& 15u")
+        // A scalar kernel has no such requirement.
+        let scalar = "target ptx; gpu proc add_gpu(dst: mut buffer<u32>, src: buffer<u32>) workgroup(64) { lease i: u32 = global_id.x; if u64(i) < dst.len { dst[i] = 1; } }"
+        let .Ok(plain) = build_dispatch_plan("demo", [kernel_entry(scalar), base.clone()]) else { assert false; return }
+        assert !emit_c_dispatch_source(plain).contains("& 15u")
 
-    // A host-ABI entry can state the requirement, on GPU pointers only.
-    let host = dispatch_entry("add", .GpuPtx, "runner", add_source("runner", "", 0))
-    host.target.align16_params = [1]
-    let .Ok(stated) = build_dispatch_plan("demo", [host.clone(), base.clone()]) else { assert false; return }
-    assert emit_c_dispatch_source(stated).contains("if (((uintptr_t)ptr_src & 15u) == 0 && run")
-    host.target.align16_params = [2]
-    rejects([host, base.clone()], "out of range")
-    let probe = probe_entry(.GpuPtx, "runner")
-    probe.target.align16_params = [1]
-    rejects([probe, probe_entry(.X86Base, "basic")], "must be a pointer")
-    base.target.align16_params = [0]
-    rejects([base.clone()], "only supported on the GPU tier")
-    rejects([kernel_entry(add_kernel())], "needs a base tier")
-    let renamed = kernel_entry(add_kernel())
-    renamed.target.symbol = "other"
-    rejects([renamed, dispatch_entry("add", .X86Base, "basic", add_source("basic", "", 0))], "missing GPU kernel")
+        // A host-ABI entry can state the requirement, on GPU pointers only.
+        let host = dispatch_entry("add", .GpuPtx, "runner", add_source("runner", "", 0))
+        host.target.align16_params = [1]
+        let .Ok(stated) = build_dispatch_plan("demo", [host.clone(), base.clone()]) else { assert false; return }
+        assert emit_c_dispatch_source(stated).contains("if (((uintptr_t)ptr_src & 15u) == 0 && run")
+        host.target.align16_params = [2]
+        rejects([host, base.clone()], "out of range")
+        let probe = probe_entry(.GpuPtx, "runner")
+        probe.target.align16_params = [1]
+        rejects([probe, probe_entry(.X86Base, "basic")], "must be a pointer")
+        base.target.align16_params = [0]
+        rejects([base.clone()], "only supported on the GPU tier")
+        rejects([kernel_entry(add_kernel())], "needs a base tier")
+        let renamed = kernel_entry(add_kernel())
+        renamed.target.symbol = "other"
+        rejects([renamed, dispatch_entry("add", .X86Base, "basic", add_source("basic", "", 0))], "missing GPU kernel")
+    }
 }
 
 @timeout(ms: 60000)

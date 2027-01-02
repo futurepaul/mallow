@@ -12,6 +12,7 @@ pub struct BloodBindgenOpts {
 pub struct BindingModule {
     pub path: str
     pub ir: mallow.ir.IrModule
+    pub x86_masks: Map<str, u32> = Map.new()
 }
 
 /// Every export of the input modules with one definition of each shared type.
@@ -88,7 +89,14 @@ pub fn merge_binding_modules(modules: Vec<BindingModule>) -> Result<BindingSet, 
                 index.proc_by_name.insert(pr.name.clone(), index.procs.len())
                 index.procs.push(idx.procs[pi].clone())
             }
-            features.insert(pr.name.clone(), required_cpu_features(m.ir, pr.name))
+            // Blood bindings and raw-only Rust exports may have no x86 object.
+            let mask: Option<u32> = if m.ir.target is .X86_64 { m.x86_masks.get_cloned(pr.name) } else { .Some(0u32) }
+            if mask is .Some(bits) {
+                match required_cpu_features(m.ir, bits) {
+                    .Ok(names) => features.insert(pr.name.clone(), names)
+                    .Err(message) => errors.push("${m.path}: $message")
+                }
+            }
             procs.push(pr.clone())
         }
     }
@@ -165,6 +173,10 @@ priv fn trusted_callee(modules: Vec<mallow.ir.IrModule>, homes: Map<str, u64>, r
             if pr.has_unsafe_block { return .Some(name) }
             for op in pr.ops {
                 if op is .Call { callee, .. } { pending.push((mi, callee.clone())) }
+                if op is .TailCallTable { default_proc, targets, .. } {
+                    pending.push((mi, default_proc.clone()))
+                    for target in targets { pending.push((mi, target.clone())) }
+                }
             }
         }
     }

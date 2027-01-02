@@ -79,8 +79,8 @@ private def ternary (op : Mach.VecRRROp) (v : Mach.VecOperand) :=
 #guard insnFeatures (.vecAluMem .vpaddd y high ⟨addr, 32⟩) == (featAvx512 ||| featVl)
 #guard ternary .vfmadd231ps x == featFma
 #guard ternary .vfmadd231ps y == (featFma ||| featAvx2)
-#guard ternary .vfmadd231ps high == (featFma ||| featAvx512 ||| featVl)
-#guard insnFeatures (.vecAluMem .vfmadd231ps z z ⟨addr, 64⟩) == (featFma ||| featAvx512)
+#guard ternary .vfmadd231ps high == (featAvx512 ||| featVl)
+#guard insnFeatures (.vecAluMem .vfmadd231ps z z ⟨addr, 64⟩) == featAvx512
 #guard insnFeatures (.vecPure (.rr .vpmovdb x z)) == featAvx512
 #guard insnFeatures (.vecPure (.rri .vextracti64x4 y z 1)) == featAvx512
 #guard insnFeatures (.vecLoad .vbroadcastss false y ⟨addr, 4⟩) == featAvx

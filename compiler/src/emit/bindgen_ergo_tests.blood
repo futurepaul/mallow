@@ -21,40 +21,45 @@ priv fn ergo_errors(modules: Vec<BindingModule>) -> str {
     }
 }
 
-priv fn ergo_rust(src: str) -> str {
+priv fn ergo_rust(src: str) -> str needs { mallow.verify.MwCert } {
     let m = ergo_module("one.mlw", src)
     assert validate_rust_bindings(m.ir).is_empty()
     let trusted = trusted_exports(m.ir, [m.ir.clone()])
+    let ws = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource { path: m.path.clone(), src: src.clone() }], .Some(.X86_64))
+    let .Ok(masks) = rust_x86_masks(ws.modules, trusted) else { assert false; return "" }
+    m.x86_masks = masks
     emit_rust_bindings(ergo_merge([m]), trusted, RustBindgenOpts {})
 }
 
 test "guarded_u32 exports have only raw Rust bindings and no Blood slice service" {
-    let guarded = """
-        export proc read_at(i: u32, h: guarded_u32 slice<u64>) -> u64 { return h[i]; }
-        export proc write_at(h: guarded_u32 mut slice<u64>, i: u32) requires h.len > 0 { h[i] = 1; }
-        """
-    let plain = "export proc copy_words(src: slice<u64>, dst: mut slice<u64>) requires src.len >= dst.len { }"
-    let rust = ergo_rust("$guarded\n$plain")
-    assert rust.contains("unsafe extern \"C\"")
-    assert rust.contains("pub fn read_at(arg_i: u32, ptr_h: *const u64, len_h: u64) -> u64;")
-    assert rust.contains("pub fn write_at(ptr_h: *mut u64, len_h: u64, arg_i: u32);")
-    assert rust.split("pub fn read_at(").len() == 2 && rust.split("pub fn write_at(").len() == 2
-    assert rust.contains("/// For guarded_u32 slice 'h', the caller must reserve at least elem_size * 2^32 bytes (32 GiB)")
-    assert rust.contains("pub fn copy_words(src: &[u64], dst: &mut [u64]) {")
+    provide { mallow.verify.MwCert } {
+        let guarded = """
+            export proc read_at(i: u32, h: guarded_u32 slice<u64>) -> u64 { return h[i]; }
+            export proc write_at(h: guarded_u32 mut slice<u64>, i: u32) requires h.len > 0 { h[i] = 1; }
+            """
+        let plain = "export proc copy_words(src: slice<u64>, dst: mut slice<u64>) requires src.len >= dst.len { }"
+        let rust = ergo_rust("$guarded\n$plain")
+        assert rust.contains("unsafe extern \"C\"")
+        assert rust.contains("pub fn read_at(arg_i: u32, ptr_h: *const u64, len_h: u64) -> u64;")
+        assert rust.contains("pub fn write_at(ptr_h: *mut u64, len_h: u64, arg_i: u32);")
+        assert rust.split("pub fn read_at(").len() == 2 && rust.split("pub fn write_at(").len() == 2
+        assert rust.contains("/// For guarded_u32 slice 'h', the caller must reserve at least elem_size * 2^32 bytes (32 GiB)")
+        assert rust.contains("pub fn copy_words(src: &[u64], dst: &mut [u64]) {")
 
-    let opts = BloodBindgenOpts.default()
-    for target in ["x86_64", "arm64"] {
-        let comp = mallow.ir.compile_to_ir("target $target; $guarded", .None)
-        assert comp.diags.is_empty()
-        let .Err(diags) = try_emit_blood_bindings(comp.ir, opts) else { assert false; return }
-        assert diags.len() == 2 && diags.all { d => d.code == "E0513" && d.message.contains("guarded_u32") }
-        let code = emit_blood_bindings(comp.ir, opts)
-        assert !code.contains("extern service") && !code.contains("fn checked_write_at(")
+        let opts = BloodBindgenOpts.default()
+        for target in ["x86_64", "arm64"] {
+            let comp = mallow.ir.compile_to_ir("target $target; $guarded", .None)
+            assert comp.diags.is_empty()
+            let .Err(diags) = try_emit_blood_bindings(comp.ir, opts) else { assert false; return }
+            assert diags.len() == 2 && diags.all { d => d.code == "E0513" && d.message.contains("guarded_u32") }
+            let code = emit_blood_bindings(comp.ir, opts)
+            assert !code.contains("extern service") && !code.contains("fn checked_write_at(")
+        }
+        let blood = emit_blood_bindings(c_test_ir(plain), opts)
+        assert blood.contains("fn copy_words(src: [u64], mut dst: [u64])")
+        assert blood.contains("pub fn checked_copy_words(")
+        rejects([dispatch_entry("read_at", .X86Base, "read_at", "target x86_64; $guarded")], "cannot implement a shareable service")
     }
-    let blood = emit_blood_bindings(c_test_ir(plain), opts)
-    assert blood.contains("fn copy_words(src: [u64], mut dst: [u64])")
-    assert blood.contains("pub fn checked_copy_words(")
-    rejects([dispatch_entry("read_at", .X86Base, "read_at", "target x86_64; $guarded")], "cannot implement a shareable service")
 }
 
 // The kernels in mallow-browser's `duplicate-structs` report.
@@ -122,15 +127,17 @@ priv const CONSTANTS: str = """
     """
 
 test "constants print in the range of their own type in Blood and Rust" {
-    let blood = emit_blood_bindings(c_test_ir(CONSTANTS), BloodBindgenOpts.default())
-    let rust = ergo_rust(CONSTANTS)
-    for item in ["MIX: u64 = 11400714819323198485", "UNTYPED: u64 = 18446744073709551615",
-        "LOWEST: i64 = -9223372036854775808", "NARROW: i32 = -5", "FLAG: bool = true", "WRAPPED: u32 = 4294967295"] {
-        assert blood.contains("pub const $item\n")
-        assert rust.contains("pub const $item;\n")
+    provide { mallow.verify.MwCert } {
+        let blood = emit_blood_bindings(c_test_ir(CONSTANTS), BloodBindgenOpts.default())
+        let rust = ergo_rust(CONSTANTS)
+        for item in ["MIX: u64 = 11400714819323198485", "UNTYPED: u64 = 18446744073709551615",
+            "LOWEST: i64 = -9223372036854775808", "NARROW: i32 = -5", "FLAG: bool = true", "WRAPPED: u32 = 4294967295"] {
+            assert blood.contains("pub const $item\n")
+            assert rust.contains("pub const $item;\n")
+        }
+        assert blood.contains("Wide { raw: 18446744073709551615u64 }") && blood.contains("Err { raw: -7i32 }")
+        assert rust.contains("Top = 18446744073709551615,") && rust.contains("Bad = -7,")
     }
-    assert blood.contains("Wide { raw: 18446744073709551615u64 }") && blood.contains("Err { raw: -7i32 }")
-    assert rust.contains("Top = 18446744073709551615,") && rust.contains("Bad = -7,")
 }
 
 priv const SHAPES: str = """
@@ -219,7 +226,7 @@ test "bindgen --c defines only the primitive handles its exports name" {
 }
 
 test "bindgen --rust builds without warnings as a module, an include and a crate" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let code = ergo_rust("$SHAPES$CONSTANTS export proc BYTES(MIX: slice<u8>, crate: mut slice<u64>) -> bool { return true; } export proc bytes() { }")
         assert code.contains("pub fn shape(ptr_rows: *mut Row, len_rows: u64, arg_wire: *const Wire, ")
         assert code.contains("pub fn shape(rows: &mut [Row], wire: &Wire, mixed: &mut Mixed, ids: &[u32], lanes: &[MwF32x4], r#type: u32, self_: u32) -> Kind {")
@@ -271,7 +278,7 @@ priv const GUARDED: str = """
 
 @timeout(ms: 180000)
 test "bindings check requires clauses in C, Rust and Blood before the kernel traps" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let ir = c_test_ir(GUARDED)
         assert mallow.verify.verify_module(ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
         let tmp = std.r#test.TempDir.with_prefix("mw_ergo_guard_")?
@@ -477,51 +484,57 @@ test "verify_abi_layouts covers every layout and traps on a size or alignment th
 }
 
 test "Rust CPU features follow calls, cyclic table targets and the default" {
-    let direct = ergo_rust(DIRECT_POPCNT)
-    let table = ergo_rust(TABLE_COUNTS)
-    for f in ["avx2", "bmi2", "popcnt"] {
-        let check = "is_x86_feature_detected!(\"$f\")"
-        assert direct.split(check).len() == 2
-        assert table.split(check).len() == 2
+    provide { mallow.verify.MwCert } {
+        let direct = ergo_rust(DIRECT_POPCNT)
+        let table = ergo_rust(TABLE_COUNTS)
+        for f in ["avx2", "bmi2", "popcnt"] {
+            let check = "is_x86_feature_detected!(\"$f\")"
+            assert direct.split(check).len() == 2
+            assert table.split(check).len() == 2
+        }
+        assert table.contains("is_x86_feature_detected!(\"lzcnt\")")
+        let base = ergo_rust(BASELINE_COUNTS)
+        assert base.contains("pub fn basic(n: u64) -> u64 {")
+        assert !base.contains("is_x86_feature_detected!")
     }
-    assert table.contains("is_x86_feature_detected!(\"lzcnt\")")
-    let base = ergo_rust(BASELINE_COUNTS)
-    assert base.contains("pub fn basic(n: u64) -> u64 {")
-    assert !base.contains("is_x86_feature_detected!")
 }
 
 test "Rust CPU features distinguish VEX and 512-bit FMA" {
-    let vex = ergo_rust("target x86_64(+avx2); export proc narrow() { vfmadd231ps ymm0, ymm1, ymm2; vzeroupper; }")
-    assert vex.contains("is_x86_feature_detected!(\"fma\")")
-    let evex = ergo_rust("target x86_64(+avx512f); export proc wide() { vfmadd231ps zmm0, zmm1, zmm2; vzeroupper; }")
-    assert evex.contains("is_x86_feature_detected!(\"avx512f\")")
-    for f in ["avx2", "fma", "avx512vl"] { assert !evex.contains("is_x86_feature_detected!(\"$f\")") }
+    provide { mallow.verify.MwCert } {
+        let vex = ergo_rust("target x86_64(+avx2); export proc narrow() { vfmadd231ps ymm0, ymm1, ymm2; vzeroupper; }")
+        assert vex.contains("is_x86_feature_detected!(\"fma\")")
+        let evex = ergo_rust("target x86_64(+avx512f); export proc wide() { vfmadd231ps zmm0, zmm1, zmm2; vzeroupper; }")
+        assert evex.contains("is_x86_feature_detected!(\"avx512f\")")
+        for f in ["avx2", "fma", "avx512vl"] { assert !evex.contains("is_x86_feature_detected!(\"$f\")") }
+    }
 }
 
 test "bindgen --rust offers safe wrappers only for kernels that Lean covers" {
-    let src = """
-        target x86_64;
-        extern proc host(x: u64) -> bool;
-        unsafe proc raw() { nop; }
-        proc middle() { unsafe { raw(); } }
-        proc clean(x: u64) -> u64 { return x; }
-        export proc deep() { middle(); }
-        export proc calls_host(x: u64) -> bool { return host(x); }
-        export io proc device(p: mut slice<u8>) { }
-        export unsafe proc bare(p: ptr) { nop; }
-        export proc fine(x: u64) -> u64 { return clean(x); }
-        """
-    let code = ergo_rust(src)
-    assert code.split("/// Safe wrapper").len() == 2 && code.contains("    pub fn fine(x: u64) -> u64 {")
-    assert code.contains("`deep`. It has no safe wrapper: it reaches `middle`")
-    assert code.contains("`calls_host`. It has no safe wrapper: it reaches `host`")
-    assert code.contains("`device`. It has no safe wrapper: its own body")
-    assert code.contains("pub fn bare(arg_p: *const ::core::ffi::c_void);")
+    provide { mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            extern proc host(x: u64) -> bool;
+            unsafe proc raw() { nop; }
+            proc middle() { unsafe { raw(); } }
+            proc clean(x: u64) -> u64 { return x; }
+            export proc deep() { middle(); }
+            export proc calls_host(x: u64) -> bool { return host(x); }
+            export io proc device(p: mut slice<u8>) { }
+            export unsafe proc bare(p: ptr) { nop; }
+            export proc fine(x: u64) -> u64 { return clean(x); }
+            """
+        let code = ergo_rust(src)
+        assert code.split("/// Safe wrapper").len() == 2 && code.contains("    pub fn fine(x: u64) -> u64 {")
+        assert code.contains("`deep`. It has no safe wrapper: it reaches `middle`")
+        assert code.contains("`calls_host`. It has no safe wrapper: it reaches `host`")
+        assert code.contains("`device`. It has no safe wrapper: its own body")
+        assert code.contains("pub fn bare(arg_p: *const ::core::ffi::c_void);")
 
-    let avx = ergo_rust("target x86_64(+avx2); export proc f() { }")
-    for f in ["avx2", "bmi2"] { assert avx.contains("is_x86_feature_detected!(\"$f\")") }
-    for bad in ["layout P { a: u32 } export proc f(p: P) { }", "export proc f(x: f16) { }", "target wasm32; export proc f() { }"] {
-        assert !validate_rust_bindings(mallow.ir.compile_to_ir(bad, .None).ir).is_empty()
+        let avx = ergo_rust("target x86_64(+avx2); export proc f() { }")
+        for f in ["avx2", "bmi2"] { assert avx.contains("is_x86_feature_detected!(\"$f\")") }
+        for bad in ["layout P { a: u32 } export proc f(p: P) { }", "export proc f(x: f16) { }", "target wasm32; export proc f() { }"] {
+            assert !validate_rust_bindings(mallow.ir.compile_to_ir(bad, .None).ir).is_empty()
+        }
     }
 }
 
@@ -534,6 +547,17 @@ test "CLI static libraries link into C, Rust and Blood through shared bindings" 
         let root = tmp.path()
         let bin = "$root/mallow"
         let _ = ar_tool(".", "env", ["BLOOD_JOBS=2", "blood", "build", "--dev", "-o", bin.clone()])?
+        // The root IR contains only a signature for leaf. Both front ends
+        // must guard the instruction in the linked dependency.
+        std.sys.write_text("$root/leaf.mlw", "target x86_64; export proc leaf(n:u64)->u64 { lease k:u64 = 0; popcnt k,n; return k; }")?
+        std.sys.write_text("$root/fast.mlw", "target x86_64(+avx2); import \"leaf.mlw\"; export proc fast(n:u64)->u64 { return leaf(n); }")?
+        std.sys.write_text("$root/base.mlw", "target x86_64; export proc base(n:u64)->u64 { return n; }")?
+        let guarded = ar_tool(root, bin, ["bindgen", "--rust", "fast.mlw"])?
+        assert guarded.contains("is_x86_feature_detected!(\"popcnt\")")
+        let _ = ar_tool(root, bin, ["pack", "--name", "cpu", "--scalar-ns", "fallback", "--out-dir", "cpu",
+            "--tier", "f:base:base:base.mlw", "--tier", "f:avx2:fast:fast.mlw"])?
+        assert std.sys.Fs.read_text("$root/cpu/cpu_dispatch.c")?.contains("MW_AVX2 | MW_POPCNT")
+
         std.sys.write_text("$root/abi.mlw", PAIR)?
         std.sys.write_text("$root/a.mlw", "target x86_64;\nimport \"abi.mlw\";\n$PAIR_MAKE\n")?
         std.sys.write_text("$root/b.mlw", """
@@ -656,7 +680,7 @@ test "CLI static libraries link into C, Rust and Blood through shared bindings" 
 }
 
 test "foreign enum discriminants stay integers in Rust FFI and memory until checked" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let src = """
             enum Flag: u8 { Off, On }
             enum Code: u32 { Good = 4, Bad = 23 }

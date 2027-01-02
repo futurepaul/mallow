@@ -1,5 +1,6 @@
 import MallowCert.Wire
 import MallowCert.Object
+import MallowCert.X86.CpuFeatures
 
 namespace MallowCert
 
@@ -13,6 +14,42 @@ def certifyWireWithPolicyStatus (policy cert : ByteArray) : UInt32 :=
 @[export mw_lean_certify_object_with_policy]
 def certifyObjectWithPolicyStatus (policy wire elf : ByteArray) : UInt32 :=
   checkObjectWithPolicy policy wire elf
+
+private def encodeCpuFeatures (m : WireMachModule) : ByteArray := Id.run do
+  -- MWC1 symbols are unique. Calls index this array, not the procedure list.
+  let mut procs := []
+  let mut exports := #[]
+  for b in m.procs do
+    let some id := m.names.idxOf? b.name | return .empty
+    if b.exported then exports := exports.push (b.name, id.toUInt32)
+    procs := (⟨id.toUInt32, b.insns.toList⟩ : X86.CpuFeatures.Proc) :: procs
+  let table := X86.CpuFeatures.moduleTable procs
+  let mut out := ByteArray.empty.push 1
+  for (name, id) in exports do
+    for word in [name.utf8ByteSize.toUInt32, X86.CpuFeatures.lookup table id] do
+      for i in [:4] do out := out.push (word >>> (8*i).toUInt32).toUInt8
+    out := out ++ name.toUTF8
+  return out
+
+/-- A successful reply starts with 1, then (UTF-8 byte length, mask, name)
+    for each export. Both words are u32 LE. An empty reply means rejection. -/
+@[export mw_lean_x86_cpu_features]
+def x86CpuFeatures (policy wire elf : ByteArray) : ByteArray :=
+  match decodeX86Policy policy, decodeWireMachModule wire with
+  | some p, some m =>
+    if validateElfAgainstModule p.base.toPublicPolicy m elf && checkX86Module p m then
+      encodeCpuFeatures m
+    else .empty
+  | _, _ => .empty
+
+theorem x86CpuFeatures_accepted {policy wire elf : ByteArray}
+    (ok : x86CpuFeatures policy wire elf ≠ .empty) :
+    checkObjectWithPolicy policy wire elf = 0 := by
+  unfold x86CpuFeatures at ok
+  unfold checkObjectWithPolicy
+  cases hp : decodeX86Policy policy <;> cases hm : decodeWireMachModule wire <;>
+    simp [hp, hm, validateElfAgainstModule] at ok ⊢
+  split <;> simp_all
 
 @[export mw_lean_schema_fingerprint]
 def schemaFingerprint (_ : UInt8) : UInt64 := machSchemaFingerprint

@@ -22,7 +22,7 @@ def featLzcnt : FeatureMask := 256
 def featVbmi : FeatureMask := 512
 def featVbmi2 : FeatureMask := 1024
 
--- Lean-only extensions. The current dispatcher gates both vector tiers on
+-- The C dispatcher gates both vector tiers on
 -- AVX state and BMI2, and has no independent flags for these requirements.
 def featBmi2 : FeatureMask := 2048
 def featVnni : FeatureMask := 4096
@@ -83,9 +83,8 @@ private def rrrFeatures (d : VecOperand) (othersVex : Bool) : VecRRROp → Featu
   | .vpermb | .vpermi2b => evex d.w ||| featVbmi
   | .vpdpbusd => evex d.w ||| featVnni
   | .vpandd | .vpord | .vpxord => evex d.w
-  -- This mask includes FMA even for EVEX (where F suffices), and
-  -- selects the AVX2 tier for VEX.256 FMA. The FMA flag implies AVX state.
-  | .vfmadd231ps => featFma ||| vector d othersVex (if d.w == .w256 then featAvx2 else 0)
+  -- Only VEX FMA requires the independent FMA bit. EVEX uses AVX-512F.
+  | .vfmadd231ps => vector d othersVex (if d.w == .w256 then featFma ||| featAvx2 else featFma)
   | .vaesenc | .vaesenclast => featAvx ||| featAes
   | .vaddss | .vsubss | .vmulss | .vminss | .vmaxss | .vdivss | .vmovss | .vmovsd
   | .vaddps | .vsubps | .vmulps | .vminps | .vmaxps | .vdivps | .vaddpd =>
@@ -198,8 +197,12 @@ def rounds (graph : List Summary) : Nat → Table
   | 0 => []
   | n+1 => stepClosure graph (rounds graph n)
 
+/-- Share the fixed point across all exported roots. -/
+def moduleTable (ps : List Proc) : Table :=
+  rounds (ps.map summarize) ps.length
+
 def moduleFeatures (ps : List Proc) : UInt32 → FeatureMask :=
-  lookup (rounds (ps.map summarize) ps.length)
+  lookup (moduleTable ps)
 
 /-! ### Bit containment -/
 

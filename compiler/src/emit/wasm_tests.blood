@@ -335,3 +335,70 @@ test "wasm32 bounded rejects a transitive helper with a trapping division guard 
         std.sys.Stdio.eprintln("WASM_TRAPPING_HELPER_REJECTED")
     }
 }
+
+test "wasm32 secret protects flattened scalar arguments, addresses and all integer divisions" {
+    provide { mallow.verify.MwCert } {
+        for body in [
+            "return x / 3;", "return x % 3;", "return u64(i64(x) / 3);", "return u64(i64(x) % 3);",
+            "if x != 0 { return 1; } return 0;", "return u64(table[x & 3]);"
+        ] {
+            let src = "target wasm32; rodata table:[u8;4] = [1,2,3,4]; export proc f(p:slice<u8>, secret x:u64)->u64 { $body }"
+            let c = mallow.ir.compile_to_ir(src, .None)
+            let plain = mallow.ir.compile_to_ir(src.replace("secret ", ""), .None)
+            assert c.diags.is_empty() && plain.diags.is_empty()
+            let .Ok(a) = emit_wasm_artifact(c.ir) else { assert false; return }
+            let .Ok(b) = emit_wasm_artifact(plain.ir) else { assert false; return }
+            assert a.wasm == b.wasm && a.cert == b.cert && a.policy != b.policy
+            assert mallow.verify.check_wasm_object_inproc(b.policy, b.cert, b.wasm) is .Ok
+            assert mallow.verify.check_wasm_object_inproc(a.policy, b.cert, b.wasm) is .Rejected
+            assert mallow.verify.check_wasm_object_inproc(a.policy[0..a.policy.len()-1], a.cert, a.wasm) is .ParseError
+        }
+        let good = mallow.ir.compile_to_ir("""
+            target wasm32;
+            layout Box { code:u64 }
+            export proc public_branch(secret x:u64, y:u64)->u64 {
+                if y != 0 { return x ^ y; }
+                return x;
+            }
+            export proc f(secret p:ptr<Box>, secret x:u64, y:u64)->u64 {
+                return select(x != 0, p.code ^ x, y / 3);
+            }
+            """, .None)
+        assert good.diags.is_empty()
+        let .Ok(a) = emit_wasm_artifact(good.ir) else { assert false; return }
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+        let bad = a.policy.clone()
+        bad[bad.len()-1] = 0
+        assert mallow.verify.check_wasm_object_inproc(bad, a.cert, a.wasm) is .ParseError
+        bad[bad.len()-1] = 3
+        assert mallow.verify.check_wasm_object_inproc(bad, a.cert, a.wasm) is .ParseError
+    }
+}
+
+// Rebind both streams to use the private dividend. The mutation leaves
+// a well-typed, guarded division accepted under the public policy.
+priv fn wasm_private_dividend(mut bytes: Vec<u8>) {
+    for i in 0..bytes.len()-4 {
+        if bytes[i] == 0x20 && bytes[i+1] == 1 && bytes[i+2] == 0x20 && bytes[i+3] == 2 {
+            bytes[i+1] = 0
+            return
+        }
+    }
+    assert false
+}
+
+test "wasm32 secret rejects repinned private dividend in the actual body" {
+    provide { mallow.verify.MwCert } {
+        let src = "target wasm32; export proc f(secret x:u64, y:u64)->u64 { return y / 3; }"
+        let c = mallow.ir.compile_to_ir(src, .None)
+        let plain = mallow.ir.compile_to_ir(src.replace("secret ", ""), .None)
+        let .Ok(a) = emit_wasm_artifact(c.ir) else { assert false; return }
+        let .Ok(b) = emit_wasm_artifact(plain.ir) else { assert false; return }
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+        wasm_private_dividend(mut a.cert)
+        wasm_private_dividend(mut a.wasm)
+        assert mallow.verify.check_wasm_object_inproc(b.policy, a.cert, a.wasm) is .Ok
+        let status = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+        assert status is .Rejected && mallow.verify.mach_check_error(status).contains("constant-time")
+    }
+}

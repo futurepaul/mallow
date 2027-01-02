@@ -1182,7 +1182,7 @@ test "CLI proves secret parameters constant-time and runs volatile readers witho
         build_cli(bin)?
         let file = "$dir/ct.mlw"
         let demo = std.sys.Fs.read_text("../examples/lean_spec_demo/demo.mlw")?
-        let add = demo.replace("add256(a:ptr<U256>, b:ptr<U256>", "add256(secret a:ptr<U256>, secret b:ptr<U256>")
+        let add = demo.replace("add256(a: ptr<U256>, b: ptr<U256>", "add256(secret a: ptr<U256>, secret b: ptr<U256>")
         assert add != demo
         let aes = """
             target x86_64(+avx2,+aes);
@@ -1303,9 +1303,19 @@ test "CLI proves secret parameters constant-time and runs volatile readers witho
         let wasm_vol = isolated_build(bin, ["--deny-unsafe", "--target", "wasm32", "--emit", "wasm", "-o", "$dir/wasm_vol.wasm", file.clone()], 0)?
         assert wasm_vol.stdout.contains("Lean-verified")
 
-        std.sys.write_text(file, "target wasm32; export proc f(secret a: u64) -> u64 { return a; }")?
-        let refused = isolated_build(bin, ["--deny-unsafe", "--target", "wasm32", "--emit", "wasm", "-o", "$dir/other.wasm", file.clone()], 1)?
-        assert refused.stderr.contains("`secret` parameter 'a' of 'f' is not checked on target wasm32")
+        let wasm = "$dir/other.wasm"
+        std.sys.write_text(file, "target wasm32; export proc f(secret a:u64)->u64 { return select(a != 0, a ^ 2, 1); }")?
+        let _ = isolated_build(bin, ["--deny-unsafe", "-o", wasm.clone(), file.clone()], 0)?
+        let _ = run_cli(bin, ["verify", wasm.clone(), "--against", file.clone()], 0)?
+        for body in ["if a != 0 { return 1; } return 0;", "return a / 3;", "return u64(t[a & 3]);"] {
+            let src = "target wasm32; rodata t:[u8;4] = [1,2,3,4]; export proc f(secret a:u64)->u64 { $body }"
+            std.sys.write_text(file, src.replace("secret ", ""))?
+            let _ = isolated_build(bin, ["-o", wasm.clone(), file.clone()], 0)?
+            std.sys.write_text(file, src)?
+            let refused = isolated_build(bin, ["-o", "$dir/refused.wasm", file.clone()], 1)?
+            assert refused.stderr.contains("constant-time") && !std.sys.Fs.exists("$dir/refused.wasm")?
+            assert run_cli(bin, ["verify", wasm.clone(), "--against", file.clone()], 1)?.stderr.contains("constant-time")
+        }
     }
 }
 
@@ -1471,5 +1481,41 @@ test "CLI diff-lean compares native code with Lean and shrinks the first differe
         assert run_diff(bin, dir, "quiet", "Spec.odd", [], 1)?.stderr.contains("no result to compare")
         assert run_diff(bin, dir, "nope", "Spec.odd", [], 1)?.stderr.contains("no procedure 'nope'")
         assert run_diff(bin, dir, "over", "Spec.double", ["--trials", "0"], 2)?.stderr.starts_with("usage: mallow diff-lean")
+    }
+}
+
+@timeout(ms: 120000)
+test "CLI hermetic and export-lean cover arm64 ELF, Mach-O and wasm32" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_guest_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let file = "$dir/f.mlw"
+        let obj = "$dir/out"
+        let out = "$dir/Guest.lean"
+        for (arch, emit, ns) in [("arm64", "elf", "Arm64Impl"), ("arm64", "macho", "Arm64MachOImpl"), ("wasm32", "wasm", "WasmImpl")] {
+            let src = "target $arch; export proc f(x:u64)->u64 { return x ^ 1; }"
+            std.sys.write_text(file, src)?
+            let _ = run_cli(bin, ["check", "--hermetic", file.clone()], 0)?
+            let _ = isolated_build(bin, ["--hermetic", "--emit", emit.clone(), "-o", obj.clone(), file.clone()], 0)?
+            let _ = run_cli(bin, ["verify", "--hermetic", obj.clone(), "--against", file.clone()], 0)?
+            let args: Vec<str> = ["export-lean", file.clone(), "-o", out.clone()]
+            if emit == "macho" { args.push("--emit"); args.push(emit.clone()) }
+            let _ = run_cli(bin, args, 0)?
+            assert std.sys.Fs.read_text(out)?.contains("namespace $ns")
+            for bad in ["global state:[u8;1];", "extern proc host();", "io proc edge() {}", "unsafe proc raw() { syscall; }"] {
+                std.sys.write_text(file, "$src $bad")?
+                let _ = run_cli(bin, ["check", "--hermetic", file.clone()], 1)?
+                let _ = isolated_build(bin, ["--hermetic", "--emit", emit.clone(), "-o", "$dir/refused", file.clone()], 1)?
+                assert !std.sys.Fs.exists("$dir/refused")?
+                let _ = run_cli(bin, ["verify", "--hermetic", obj.clone(), "--against", file.clone()], 1)?
+            }
+        }
+        std.sys.write_text(file, "target x86_64; export proc f(x:u64)->u64 { return x; }")?
+        let _ = run_cli(bin, ["export-lean", "--target", "wasm32", file.clone(), "-o", out.clone()], 0)?
+        assert std.sys.Fs.read_text(out)?.contains("WasmProc.sound")
+        let _ = run_cli(bin, ["export-lean", "--target", "wasm32", "--emit", "macho", file.clone(), "-o", out.clone()], 2)?
     }
 }

@@ -33,11 +33,12 @@ def x86MaxName : UInt32 := 4096
 def x86MaxArgs : UInt32 := 256
 def x86MaxRegions : UInt32 := x86ArgRegs + x86MaxArgs
 
--- A6P1. The low five bits select one of six formats. The upper bits
--- independently add volatile, fuel and constant-time trailers.
+-- A6P1. The low three bits select one of six formats. The remaining
+-- flags request hermetic checks, requires, volatile, fuel and constant time.
 def armMagic : UInt32 := 0x31503641
 def armFormatOffset : UInt32 := 4
-def armFormatMask : UInt8 := 0x1f
+def armFormatMask : UInt8 := 0x07
+def armHermetic : UInt8 := 0x08
 @[match_pattern] def armLeafElf : UInt8 := 0
 @[match_pattern] def armLeafMachO : UInt8 := 1
 def armModuleElf : UInt8 := 2
@@ -68,6 +69,8 @@ def armStackBudget : UInt32 := 4096
 def wasmMagic : String := "MWP"
 def wasmVersion : UInt8 := 1
 def wasmProtectedVersion : UInt8 := 2
+def wasmHermetic : UInt8 := 8
+def wasmConstTime : UInt8 := 16
 @[match_pattern] def wasmSlice : UInt8 := 0
 @[match_pattern] def wasmPtr : UInt8 := 1
 @[match_pattern] def wasmStatic : UInt8 := 2

@@ -99,7 +99,7 @@ priv fn usage_text() -> str {
           mallow --version | -V
           mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--require-ptx-race-static] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
           mallow verify [--hermetic] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--assumptions] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
-          mallow export-lean <file.mlw> [--only <name>] -o <Impl.lean>
+          mallow export-lean [--target x86_64|arm64|wasm32] [--emit elf|macho|wasm] <file.mlw> [--only <name>] -o <Impl.lean>
           mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def> [--lean-file <Spec.lean>] [--lean-dir <dir>] [--import <Module>] [--trials N] [--seed S] [--emit-types <Types.lean>]
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
           mallow probe-mach
@@ -118,9 +118,13 @@ priv fn usage_text() -> str {
           mallow dump-ir <file.mlw> [--target ${mallow.syntax.TARGET_NAMES}]
           mallow doc-test <file.md>
 
-        --hermetic implies --deny-unsafe and checks x86_64 guests with no writable globals,
+        --hermetic implies --deny-unsafe and checks x86_64, arm64 and wasm32 guests with no writable globals,
         externs or I/O. Immutable rodata is allowed. Use bounded(fuel) on a leaf proc
         to charge a u64 argument once per loop iteration and return zero on exhaustion.
+
+        On wasm32, secret exports must be unmetered leaves without stack frames.
+        Branches, addresses and integer division operands must stay public.
+        Use select for private conditions. Loaded values are treated as private.
 
         Safe x86_64 and arm64 builds default to Lean-verified ELF64 at <input-stem>.o.
         For certified ELF and Mach-O objects, --assumptions prints workspace totals and
@@ -156,7 +160,7 @@ priv fn usage_text() -> str {
         project, and Mod its module. --emit-types writes the structures and the signature to use.
 
         export-lean writes a Lean module for the proof. It embeds the object and proves CFG trace
-        refinement for each compared x86_64 export. Exports that it cannot represent are listed
+        refinement for each compared x86_64, arm64 or wasm32 export. Exports that it cannot represent are listed
         with the line and the construct. --only takes one procedure, exported or not.
 
         On x86_64, arm64, wasm32 and PTX, Lean compares procedures with their source where it
@@ -843,8 +847,8 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
         std.sys.Stdio.eprintln("error: verify TV reporting and --assumptions require a PTX artifact")
         return 2
     }
-    if hermetic && !(target is .X86_64) {
-        std.sys.Stdio.eprintln("error: --hermetic requires x86_64 ELF64")
+    if hermetic && target.is_gpu() {
+        std.sys.Stdio.eprintln("error: --hermetic requires x86_64, arm64 or wasm32")
         return 2
     }
     if !launch_path.is_empty() && (!(target is .Ptx) || !cert_path.is_empty()) {
@@ -890,7 +894,7 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
         return 1
     }
     ws.modules[0].ir.target = target
-    let inputs = if hermetic { mallow.verify.hermetic_inputs(ws.modules, 0) }
+    let inputs = if hermetic { mallow.verify.guest_inputs(ws.modules, 0, format == "arm64 Mach-O") }
         else { mallow.verify.artifact_inputs(ws.modules, 0, format == "arm64 Mach-O") }
     let verdict: Result<(), str> = match inputs {
         .Ok(inputs) => {
@@ -1093,7 +1097,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         let valid = true
         let coverage: Vec<mallow.verify.TvCoverageReport> = []
         let uncompared: Vec<str> = []
-        let max_stack = if hermetic { 0u32 } else { ws.max_stack_bytes }
+        let max_stack = if hermetic && ws.modules[0].ir.target is .X86_64 { 0u32 } else { ws.max_stack_bytes }
         for m in ws.modules {
             let done: Option<mallow.verify.TvCoverageReport> = .None
             if certify {
@@ -1117,6 +1121,18 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                             std.sys.Stdio.eprintln("error[E0701]: ${m.path}: $message")
                             valid = false
                         }
+                    }
+                } else if hermetic && !m.ir.procs.is_empty() {
+                    let result = mallow.verify.guest_inputs(ws.modules, m.module_id.to_u64(), false)
+                    match result {
+                        .Ok(a) => match mallow.verify.check_artifact(a, a.object) {
+                            .Ok(_) => {
+                                write_stdout("LEAN CERTIFIED (hermetic ${a.target.name()}): ${m.path}\n")
+                                done = .Some(a.coverage.clone())
+                            }
+                            .Err(e) => { std.sys.Stdio.eprintln("error[E0701]: ${m.path}: $e"); valid = false }
+                        }
+                        .Err(e) => { std.sys.Stdio.eprintln("error[E0701]: ${m.path}: $e"); valid = false }
                     }
                 } else if m.ir.target.is_gpu() && !paths.contains(m.path) && !m.ir.procs.any({ pr => pr.kind is .Gpu }) {
                     // Import-only helper module: its inline procs are certified inside each importing GPU kernel.
@@ -1681,14 +1697,18 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     }
 
     let backend = std.time.Timer.start()
+    if hermetic && is_text && ir.target is .Arm64 {
+        std.sys.Stdio.eprintln("error: --hermetic requires an ARM64 object")
+        return 2
+    }
     if !cert_path.is_empty() || hermetic {
-        let dest = if out_path.is_empty() { object_path(path) } else { out_path }
+        let dest = if !out_path.is_empty() { out_path } else if ir.target is .Wasm32 { "out.wasm" } else { object_path(path) }
         if !cert_path.is_empty() && std.path.normalize(dest) == std.path.normalize(cert_path) {
             std.sys.Stdio.eprintln("error: --emit-cert and -o name the same file")
             return 2
         }
         // Lean checks the exact object and certificate written below.
-        let inputs = if hermetic { mallow.verify.hermetic_inputs(ws.modules, 0) }
+        let inputs = if hermetic { mallow.verify.guest_inputs(ws.modules, 0, eff_emit == "macho") }
             else { mallow.verify.artifact_inputs(ws.modules, 0, false) }
         let checked: Result<mallow.verify.ArtifactInputs, str> = match inputs {
             .Ok(inputs) => match mallow.verify.check_artifact(inputs, inputs.object) {
@@ -1697,7 +1717,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             }
             .Err(message) => .Err(message)
         }
-        phases.split_backend(backend.elapsed_ns(), ws.modules, 0, false)
+        phases.split_backend(backend.elapsed_ns(), ws.modules, 0, eff_emit == "macho")
         let made = match checked {
             .Ok(inputs) => inputs
             .Err(message) => {
@@ -1710,7 +1730,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             std.sys.Stdio.eprintln("error[E0701]: no complete Lean-verified ELF64 object for '$path' (safe procedures required)")
             return 1
         }
-        std.sys.Stdio.eprintln("MachCheck OK: $count safe x86_64 proc(s) in '$path'")
+        std.sys.Stdio.eprintln("MachCheck OK: $count safe ${ir.target.name()} proc(s) in '$path'")
         if !tv.allow_build(path, ir.target, made.coverage) { return 1 }
         if is_text {
             let .Some(xm) = lower_cli_x86(ir, mallow.verify.analyze_callgraph(ir, 0)) else { return 1 }
@@ -1722,9 +1742,10 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move made.object, "Lean-verified") }
         if !cert_path.is_empty() && !write_binary(cert_path, made.cert) { return 1 }
         if !write_binary(dest, made.object) { return 1 }
-        write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${made.object.len()} bytes)\n")
+        let format = if ir.target is .X86_64 { "x86_64 ELF64" } else { "${ir.target.name()} ($eff_emit)" }
+        write_stdout("ok: emitted Lean-verified $format -> $dest (${made.object.len()} bytes)\n")
         if !cert_path.is_empty() { write_stdout("ok: emitted MWC1 certificate -> $cert_path (${made.cert.len()} bytes)\n") }
-        return extra.finish(ws, path, made.coverage, if hermetic { made.x86_stack_bound } else { ws.max_stack_bytes })
+        return extra.finish(ws, path, made.coverage, if hermetic && ir.target is .X86_64 { made.x86_stack_bound } else { ws.max_stack_bytes })
     }
     let text: str = if !(ir.target is .X86_64) && !is_text {
         let linked = mallow.verify.link_order(ws.modules, 0)
@@ -2069,10 +2090,24 @@ priv fn cmd_fuzz(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
 priv fn cmd_export_lean(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Fs, std.sys.Stdio } {
     let path = ""
     let only = ""
+    let emit = ""
+    let wanted: Option<mallow.syntax.TargetArch> = .None
     let out_path = ""
     let i = 1u64
     while i < args.len() {
         let a = args[i]
+        if (a == "--target" && i + 1 < args.len()) || a.starts_with("--target=") {
+            let name = if a == "--target" { args[i + 1].clone() } else { a.replace("--target=", "") }
+            wanted = mallow.syntax.TargetArch.parse(name)
+            if wanted.is_none() { std.sys.Stdio.eprintln("error: unknown target '$name'"); return 2 }
+            i += if a == "--target" { 2u64 } else { 1u64 }
+            continue
+        }
+        if a == "--emit" && i + 1 < args.len() {
+            emit = args[i + 1].clone()
+            i += 2
+            continue
+        }
         if (a == "--only" || a == "-o") && i + 1 < args.len() {
             if a == "-o" { out_path = args[i + 1].clone() } else { only = args[i + 1].clone() }
             i += 2
@@ -2083,16 +2118,31 @@ priv fn cmd_export_lean(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.
         i += 1
     }
     if path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow export-lean <file.mlw> [--only <name>] -o <Impl.lean>")
+        std.sys.Stdio.eprintln("usage: mallow export-lean [--target x86_64|arm64|wasm32] [--emit elf|macho|wasm] <file.mlw> [--only <name>] -o <Impl.lean>")
         return 2
     }
-    let target = match mallow.verify.load_lean_target(path, only) {
+    if wanted.is_none() {
+        if emit == "macho" { wanted = .Some(.Arm64) }
+        if emit == "wasm" { wanted = .Some(.Wasm32) }
+    }
+    let target = match mallow.verify.load_lean_target(path, only, wanted) {
         .Ok(t) => t
         .Err(e) => { std.sys.Stdio.eprintln(e); return 1 }
     }
-    let inputs = match mallow.verify.artifact_inputs(target.modules, 0, false) {
+    let arch = target.modules[0].ir.target
+    let compatible = match arch {
+        .X86_64 => emit.is_empty() || emit == "elf"
+        .Arm64 => emit.is_empty() || emit == "elf" || emit == "macho"
+        .Wasm32 => emit.is_empty() || emit == "wasm"
+        _ => false
+    }
+    if !compatible {
+        std.sys.Stdio.eprintln("error: export-lean requires x86_64 ELF, arm64 ELF/Mach-O or wasm32")
+        return 2
+    }
+    let inputs = match mallow.verify.artifact_inputs(target.modules, 0, emit == "macho") {
         .Ok(a) => a
-        .Err(e) => { std.sys.Stdio.eprintln("error: $path: could not construct the ELF64 artifact: $e"); return 1 }
+        .Err(e) => { std.sys.Stdio.eprintln("error: $path: could not construct the artifact: $e"); return 1 }
     }
     let made = match mallow.verify.export_lean_spec(target.modules, 0, inputs, only) {
         .Ok(m) => m

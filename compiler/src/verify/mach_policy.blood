@@ -694,6 +694,26 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
     .Ok(out)
 }
 
+/// The source gate checks even erased declarations. Independently require
+/// the embedded checker to enforce closure on the final linked artifact.
+pub fn guest_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, macho: bool)
+    -> Result<ArtifactInputs, str> needs { MwCert } {
+    if modules[root].ir.target is .X86_64 { return hermetic_inputs(modules, root) }
+    if check_hermetic(modules) is .Err(message) { return .Err(message) }
+    let a = match artifact_inputs(modules, root, macho) {
+        .Ok(inputs) => inputs
+        .Err(e) => return .Err(e)
+    }
+    let (offset, flag) = match a.target {
+        .Arm64 => (A6P1_FORMAT_OFFSET.to_u64(), A6P1_HERMETIC)
+        .Wasm32 => (WASM_POLICY_MAGIC.len(), WASM_POLICY_HERMETIC)
+        _ => return .Err("unsupported hermetic target")
+    }
+    if offset >= a.policy.len() { return .Err("missing guest policy") }
+    a.policy[offset] |= flag
+    .Ok(move a)
+}
+
 // ---- Wasm32: MWP version 1 ----
 
 /// One linked function: a source procedure and its visibility.

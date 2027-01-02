@@ -1,4 +1,5 @@
 import MallowCert.Wasm.Requires
+import MallowCert.Wasm.Ct
 import MallowCert.WasmCertify
 import MallowCert.Wasm.EncodeSound
 
@@ -123,12 +124,36 @@ def metersMatch (p : WasmPolicy) (m : WasmModule) : Bool :=
   (!bounded || acyclicCalls m) &&
     (p.funcs.zip m.funcs).zipIdx.all fun ((c,f),k) => checkMeter costs c f (p.mode k).fuel
 
+/-- The canonical codec has no import section, syscall, table or host-call
+    form. Check all calls, including unreachable code, and all static grants. -/
+def checkHermetic (p : WasmPolicy) (m : WasmModule) : Bool :=
+  (p.funcs.all fun c => c.grants.all fun g => match g.region with
+    | .static .. => !g.writable
+    | _ => true) &&
+  m.funcs.all fun f => f.code.all fun
+    | .call k => k < m.funcs.length
+    | _ => true
+
+def secretsMatch (p : WasmPolicy) (m : WasmModule) : Bool :=
+  (List.range m.funcs.length).all fun k =>
+    match p.funcs[k]?, m.funcs[k]? with
+    | some c, some f => Ct.accepts c (p.mode k) f
+    | _, _ => false
+
 /-- Neither a syntactically valid replacement nor an alternative encoding
     of the same instructions is accepted. The caller supplies both the
     source policy and the independently pinned module. -/
 def checkWasmObject (p : WasmPolicy) (m : WasmModule) : ByteArray → Bool :=
   let canonical := encode m p.shared
-  fun bytes => decide (bytes = canonical) && decide (parse p bytes = some m) && certify p.toPolicy m && (metersMatch p m && requiresMatch p m)
+  fun bytes => decide (bytes = canonical) && decide (parse p bytes = some m) && certify p.toPolicy m &&
+    (((!p.hermetic || checkHermetic p m) && secretsMatch p m) && (metersMatch p m && requiresMatch p m))
+
+private theorem protection_checks {p m bytes} (ok : checkWasmObject p m bytes = true) :
+    (p.hermetic = true → checkHermetic p m = true) ∧ secretsMatch p m = true ∧
+    metersMatch p m = true ∧ requiresMatch p m = true := by
+  simp only [checkWasmObject,Bool.and_eq_true] at ok
+  obtain ⟨_,⟨guest,ct⟩,meter,guards⟩ := ok
+  exact ⟨fun h => by simpa [h] using guest,ct,meter,guards⟩
 
 theorem checkWasmObject_sound {p m bytes} (h : checkWasmObject p m bytes = true) :
     bytes = encode m p.shared ∧ parse p bytes = some m ∧ SafeWasmModule p.toPolicy m := by
@@ -285,6 +310,24 @@ theorem wasm_checkObject_sound {p m bytes} (ok : checkWasmObject p m bytes = tru
   obtain ⟨canonical,parsed,_⟩ := checkWasmObject_sound ok
   exact ⟨canonical,parsed,fun _ _ _ _ => wasm_export_safe ok⟩
 
+theorem wasm_hermetic_policy_sound {p m bytes} (ok : checkWasmObject p m bytes = true)
+    (guest : p.hermetic = true) :
+    bytes = encode m p.shared ∧ parse p bytes = some m ∧ SafeWasmModule p.toPolicy m ∧
+    (∀ c ∈ p.funcs, ∀ g ∈ c.grants, ∀ b n, g.region = .static b n → g.writable = false) ∧
+    (∀ f ∈ m.funcs, ∀ k, WasmInsn.call k ∈ f.code → k < m.funcs.length) ∧
+    ∀ name args mem c, WasmPolicyEntry p.toPolicy name args mem c →
+      ∃ s, start m mem name args = .ok s ∧ MemWF p.toPolicy c.external s ∧ ∀ n,
+        WasmSafeExec p.toPolicy m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
+        SafeResult p.toPolicy mem.sp c.sig.result.toList (run m s n) := by
+  obtain ⟨file,parsed,safe⟩ := checkWasmObject_sound ok
+  have h := (protection_checks ok).1 guest
+  simp only [checkHermetic,Bool.and_eq_true,List.all_eq_true] at h
+  refine ⟨file,parsed,safe,?_,?_,(wasm_checkObject_sound ok).2.2⟩
+  · intro c hc g hg b n eq
+    simpa [eq] using h.1 c hc g hg
+  · intro f hf k hk
+    simpa using h.2 f hf _ hk
+
 theorem reject_changed_bytes {p m bytes other}
     (ok : checkWasmObject p m bytes = true) (diff : other ≠ bytes) :
     checkWasmObject p m other = false := by
@@ -314,6 +357,29 @@ private theorem export_start {p : WasmPolicy} {m name args mem c k s}
       entryState,eq_comm] using started
   exact ⟨f,target,found,safe,types,pin⟩
 
+/-- For each pair of successful starts of a protected export, all
+    architectural trace prefixes agree. Public arguments include handle
+    addresses and sizes. Memory contents and return values may differ. -/
+theorem wasm_const_time_noninterference {p m bytes name args args' mem mem' c k s t}
+    (ok : checkWasmObject p m bytes = true)
+    (entry : WasmPolicyEntry p.toPolicy name args mem c)
+    (entry' : WasmPolicyEntry p.toPolicy name args' mem' c)
+    (exported : p.exports.lookup name = some k) (secret : (p.mode k).secret ≠ [])
+    (left : start m mem name args = .ok s) (right : start m mem' name args' = .ok t)
+    (agree : Ct.Locals (Ct.initial c (p.mode k)) args args') (n : Nat) :
+    Ct.trace m n s = Ct.trace m n t := by
+  have safe := (checkWasmObject_sound ok).2.2
+  obtain ⟨f,idx,found,sf,_,rfl⟩ := export_start safe entry exported left
+  obtain ⟨g,_,found',_,_,rfl⟩ := export_start safe entry' exported right
+  rw [found] at found'
+  cases found'
+  have checks := (protection_checks ok).2.1
+  have h := List.all_eq_true.mp checks k (List.mem_range.mpr (List.getElem?_eq_some_iff.mp found).choose)
+  simp [idx,found,Ct.accepts,secret] at h
+  apply Ct.noninterference
+  exact .live h.1 (Ct.check_sound h.2) (agree.append _) .nil
+    ((entry.layout f sf.abi).size.trans (entry'.layout f sf.abi).size.symm)
+
 /-- A failed export contract reaches literal unreachable through only
     operand reads, integer operations and structured control. -/
 theorem wasm_requires_violated_traps {p m bytes name args mem c k s}
@@ -322,7 +388,7 @@ theorem wasm_requires_violated_traps {p m bytes name args mem c k s}
     (bad : Core.evalRequires (fun a => (Guards.value s a).bits) (p.predicates[k]?.getD []) = false) :
     Guards.Traps m s := by
   obtain ⟨f,_,found,_,types,rfl⟩ := export_start (checkWasmObject_sound ok).2.2 entry exported started
-  have checks := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2).2
+  have checks := (protection_checks ok).2.2.2
   have h := List.all_eq_true.mp checks k (List.mem_range.mpr (List.getElem?_eq_some_iff.mp found).choose)
   simp only [found] at h
   exact Guards.checked h (by simp [entryState,← types]) rfl rfl rfl bad
@@ -338,7 +404,7 @@ private theorem bounded_checks {p m bytes k r}
     | some a =>
       simp only [h,Option.getD_some] at tag
       exact List.any_eq_true.mpr ⟨a,List.mem_of_getElem? h,by simp [tag]⟩
-  have meters := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2).1
+  have meters := (protection_checks ok).2.2.1
   simpa only [metersMatch,bounded,↓reduceIte,Bool.not_true,Bool.false_or,Bool.and_eq_true] using meters
 
 theorem wasm_bounded_calls_acyclic {p m bytes k r}

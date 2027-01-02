@@ -1,3 +1,5 @@
+import MallowCert.Arm64.CfgTvFfi
+import MallowCert.Wasm.CfgTvFfi
 import MallowCert.X86.CfgTvFfi
 
 /-! Executable CFG specifications for exact ELF objects. Every observation is
@@ -89,12 +91,14 @@ inductive Trace where
 
 abbrev Replies := Nat → Values
 
-def blockTrace (v r : Values) (next : Nat → Values → Trace) : Plan Op → Trace
-  | .record _ _ _ p => blockTrace v r next p
-  | .effect e xs k p => .effect e (xs.map (Term.eval eval v r)) (r k) (blockTrace v r next p)
-  | .test c y n => if c.eval eval v r != 0 then blockTrace v r next y else blockTrace v r next n
+def blockTraceWith {O : Type} (eval : Algebra O) (v r : Values) (next : Nat → Values → Trace) : Plan O → Trace
+  | .record _ _ _ p => blockTraceWith eval v r next p
+  | .effect e xs k p => .effect e (xs.map (Term.eval eval v r)) (r k) (blockTraceWith eval v r next p)
+  | .test c y n => if c.eval eval v r != 0 then blockTraceWith eval v r next y else blockTraceWith eval v r next n
   | .ret x => .ret (x.map (Term.eval eval v r))
   | .jump d env => next d (fun id => ((env id).map (Term.eval eval v r)).getD 0)
+
+abbrev blockTrace := blockTraceWith eval
 
 /-- Fuel counts block visits. Exhaustion yields a prefix, never a return. -/
 def run (w : Witness) : Nat → Nat → Values → Replies → Trace
@@ -143,7 +147,7 @@ private theorem block_sound {code rid h v r post s p next}
     intro t ht
     have h := rec t ht
     simp only [model] at h
-    rw [blockTrace]
+    rw [blockTrace,blockTraceWith]
     split <;> rename_i cond <;> simp only [cond, ↓reduceIte] at h <;> exact h
   | ret pc fetch ret val =>
     refine .ret (pc.symm ▸ fetch) ret ?_
@@ -258,5 +262,193 @@ theorem byteSlice_chunks {S : Type} (bytes : ByteSlice) (step : S → UInt8 → 
         Array.toList_extract, List.extract, Nat.succ_mul, Nat.add_sub_cancel_left,
         List.take_add, List.foldl_append]
   rw [bytes_toList, prefixEq _ (Nat.le_refl _), List.take_of_length_le (by simpa using cover)]
+
+
+/-! A shared trace projection for A6T1 and W3T1. Only the executable
+    graph and its input bindings are quoted. The complete witness (including
+    call targets) is recovered independently from the checked bytes. -/
+variable {O R S A I : Type}
+
+structure Graph (O R : Type) where
+  ir : CfgIrProc O
+  cuts : Array (Cut R)
+  deriving DecidableEq, Repr
+
+def Graph.args (g : Graph O R) (xs : List Word64) : Values := fun id =>
+  ((g.ir.params.zip xs).lookup id).getD 0
+
+def Graph.run (g : Graph O R) (lang : Language O) (seed : Bindings R → Terms O) :
+    Nat → Nat → Values → Replies → Trace
+  | 0, _, _, _ => .stop
+  | n+1, b, v, r =>
+    match g.ir.blocks[b]?, g.cuts[b]? with
+    | some block, some cut =>
+      match summary lang g.ir block (seed cut.live) with
+      | some p => blockTraceWith lang.eval v (r 0)
+          (fun d u => g.run lang seed n d u (fun i => r (i+1))) p
+      | none => .stop
+    | _, _ => .stop
+
+inductive ImplementsTrace (m : MachineModel O R S A I) (code : Array I) : S → Trace → Prop where
+  | stop {s} : ImplementsTrace m code s .stop
+  | silent {s pc i p} : m.atPC s pc → code[pc]? = some i →
+      (∀ t, m.step s i t → m.silent i) →
+      (∀ t, m.step s i t → ImplementsTrace m code t p) → ImplementsTrace m code s p
+  | effect {s pc i e xs x p} : m.atPC s pc → code[pc]? = some i →
+      (∀ t, m.step s i t → m.observe s i e xs) →
+      (∀ t, m.step s i t → m.response s i t = x → ImplementsTrace m code t p) →
+      ImplementsTrace m code s (.effect e xs x p)
+  | ret {s pc i x} : m.atPC s pc → code[pc]? = some i →
+      (∀ t, m.step s i t → m.returning i) →
+      (∀ a, x = some a → m.value s m.result = a) → ImplementsTrace m code s (.ret x)
+
+private theorem plan_sound {m : MachineModel O R S A I} {code h v r post s p next}
+    (ok : Implements m code h v r post s p)
+    (ih : ∀ d u t, post d u t → ImplementsTrace m code t (next d u)) :
+    ImplementsTrace m code s (blockTraceWith m.lang.eval v r next p) := by
+  induction ok with
+  | record _ _ _ _ rec => exact rec
+  | edge h => exact ih _ _ _ h
+  | silent pc fetch obs _ rec => exact .silent pc fetch obs rec
+  | effect pc fetch obs _ rec => exact .effect pc fetch obs rec
+  | test pc fetch obs _ rec =>
+    apply ImplementsTrace.silent pc fetch obs
+    intro t ht
+    have h := rec t ht
+    rw [blockTraceWith]
+    split <;> rename_i cond <;> simp only [cond, ↓reduceIte] at h <;> exact h
+  | ret pc fetch ret val =>
+    refine .ret pc fetch ret ?_
+    intro x hx
+    obtain ⟨e,he,rfl⟩ := Option.map_eq_some_iff.mp hx
+    exact val e he
+
+private theorem graph_sound {m : MachineModel O R S A I} {ir code h n b v s}
+    (sim : Simulates m ir code h n b v s) (r : Replies) :
+    ImplementsTrace m code s ((Graph.mk ir h.cuts).run m.lang (inputs m) n b v r) := by
+  induction n generalizing b v s r with
+  | zero => exact .stop
+  | succ n ih =>
+    rw [Simulates] at sim
+    obtain ⟨_,_,block,cut,p,hb,hc,hp,ok⟩ := sim
+    simp only [Graph.run,hb,hc,hp]
+    exact plan_sound (ok _) (fun _ _ _ h => ih h _)
+
+structure Binary where
+  policy : ByteArray
+  cert : ByteArray
+  cfg : ByteArray
+  bytes : ByteArray
+
+abbrev Arm64Graph := Graph Arm64.Cfg.Op Arm64.Arm64Reg
+abbrev WasmGraph := Graph Wasm.Cfg.Op Nat
+
+structure Arm64Proc where
+  artifact : Binary
+  name : String
+  graph : Arm64Graph
+
+structure WasmProc where
+  artifact : Binary
+  name : String
+  graph : WasmGraph
+
+namespace Arm64Proc
+open Arm64
+
+def publicRow (o : ObjectSpec) (name : String) (w : Arm64.Cfg.Witness) : Bool :=
+  w.name == name && o.symbols.any fun s =>
+    s.exported && s.shndx == 1 && s.name == name && s.value == 4*w.cert.start
+
+def lookup (b : Binary) (name : String) : Option Arm64Graph := do
+  let (f,p) ← decodeArm64Policy b.policy
+  let (o,_) ← decodeArm64Cert b.cert
+  let w ← (← Arm64.Cfg.decode b.cfg f p o).find? (publicRow o name)
+  return ⟨w.ir,w.cert.cuts⟩
+
+def accepted (a : Arm64Proc) : Bool :=
+  let b := a.artifact
+  Arm64.Cfg.status b.cfg b.policy b.cert b.bytes == 0 && decide (lookup b a.name = some a.graph)
+
+def trace (a : Arm64Proc) (fuel : Nat) (args : List Word64) (r : Replies) : Trace :=
+  let m := Arm64.Cfg.model Arm64.Cfg.emptyImage ⟨⟨0,0,#[],#[]⟩,[],[]⟩
+  a.graph.run m.lang (inputs m) fuel 0 (a.graph.args args) r
+
+def Matches (a : Arm64Proc) (args : List Word64) (out : Trace) : Prop :=
+  let b := a.artifact
+  ∃ f p o c w, decodeArm64Policy b.policy = some (f,p) ∧ decodeArm64Cert b.cert = some (o,c) ∧
+    arm64_checkObject f p c o b.bytes ∧ canonical f o = some b.bytes ∧
+    (∃ parsed, Arm64.parse f b.bytes = some parsed ∧ WordMatch b.bytes parsed o) ∧
+    publicRow o a.name w ∧ a.graph = ⟨w.ir,w.cert.cuts⟩ ∧
+    ∀ im : Image, im.code = o.code → ∀ s : State, s.pc = im.base + 4*w.cert.start →
+      (∀ arg ∈ w.ir.params.zip (Arm64.Cfg.passed w.cert.incoming w.ir.params.length),
+        Arm64.Cfg.value s arg.2 = a.graph.args args arg.1) →
+      ImplementsTrace (Arm64.Cfg.model im w.cert) im.code s out
+
+theorem sound {a : Arm64Proc} (ok : a.accepted) (fuel : Nat) (args : List Word64) (r : Replies) :
+    a.Matches args (a.trace fuel args r) := by
+  simp only [accepted,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  obtain ⟨f,p,o,c,ws,hp,hc,hw,file,valid⟩ := Arm64.Cfg.status_sound ok.1
+  have found := ok.2
+  simp [lookup,hp,hc,hw] at found
+  obtain ⟨w,mem,eq⟩ := Option.bind_eq_some_iff.mp found
+  have eq := Option.some.inj eq
+  obtain ⟨canon,parsed,sim⟩ := arm64_checkObject_cfg_tv_sound file (valid w (List.mem_of_find?_eq_some mem))
+  refine ⟨f,p,o,c,w,hp,hc,file,canon,parsed,List.find?_some mem,eq.symm,?_⟩
+  intro im code s pc live
+  unfold trace
+  rw [← eq] at live ⊢
+  exact graph_sound (sim im code fuel _ s pc live) r
+
+end Arm64Proc
+
+namespace WasmProc
+open Wasm
+
+def publicRow (m : WasmModule) (name : String) (w : Wasm.Cfg.Witness) : Bool :=
+  w.name == name && m.exports.lookup name == some w.index
+
+def lookup (b : Binary) (name : String) : Option WasmGraph := do
+  let p ← decodeWasmPolicy b.policy
+  let m ← decodeWasmCert p b.cert
+  let w ← (← Wasm.Cfg.decode b.cfg p m).find? (publicRow m name)
+  return ⟨w.ir,w.cert.cuts⟩
+
+def accepted (a : WasmProc) : Bool :=
+  let b := a.artifact
+  Wasm.Cfg.status b.cfg b.policy b.cert b.bytes == 0 && decide (lookup b a.name = some a.graph)
+
+def trace (a : WasmProc) (fuel : Nat) (args : List Word64) (r : Replies) : Trace :=
+  let m := Wasm.Cfg.model ⟨0,[],[],[]⟩ ⟨[],#[]⟩
+  a.graph.run m.lang (inputs m) fuel 0 (a.graph.args args) r
+
+def Matches (a : WasmProc) (args : List Word64) (out : Trace) : Prop :=
+  let b := a.artifact
+  ∃ p m w f, decodeWasmPolicy b.policy = some p ∧ decodeWasmCert p b.cert = some m ∧
+    checkWasmObjectWithPolicy b.policy b.cert b.bytes = 0 ∧ Wasm.parse p b.bytes = some m ∧
+    publicRow m a.name w ∧ m.funcs[w.index]? = some f ∧ a.graph = ⟨w.ir,w.cert.cuts⟩ ∧
+    ∀ s : WasmMachine, s.todo = f.code → s.labels = [] →
+      (∀ arg ∈ Wasm.Cfg.abi w.ir.params, Wasm.Cfg.value s arg.2 = a.graph.args args arg.1) →
+      ImplementsTrace (Wasm.Cfg.model m (Wasm.Cfg.context f)) f.code.toArray s out
+
+theorem sound {a : WasmProc} (ok : a.accepted) (fuel : Nat) (args : List Word64) (r : Replies) :
+    a.Matches args (a.trace fuel args r) := by
+  simp only [accepted,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  obtain ⟨file,p,m,ws,hp,hm,parsed,hw,valid⟩ := wasm_checkObject_cfg_tv_sound ok.1
+  have found := ok.2
+  simp [lookup,hp,hm,hw] at found
+  obtain ⟨w,mem,eq⟩ := Option.bind_eq_some_iff.mp found
+  have eq := Option.some.inj eq
+  obtain ⟨f,hf,sim⟩ := valid w (List.mem_of_find?_eq_some mem)
+  refine ⟨p,m,w,f,hp,hm,file,parsed,List.find?_some mem,hf,eq.symm,?_⟩
+  intro s pc labels live
+  unfold trace
+  rw [← eq] at live ⊢
+  exact graph_sound (sim fuel _ s pc labels live) r
+
+end WasmProc
+
+#print axioms Arm64Proc.sound
+#print axioms WasmProc.sound
 
 end MallowCert.Spec

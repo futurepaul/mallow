@@ -8,6 +8,7 @@ namespace MallowCert.Arm64
    counts except where indicated. The policy and certificate are separate.
    A6P1: format:u8, entry, stack:u32, slices:[base,count,stride,write],
          bounds:[id,lo:u64,hi:u64,value:u64,mask:u64].
+   Bit 3 requests hermetic checks. Bit 4 adds requires predicates.
    Format bits 6, 5 and 7 add independent trailers, in that order.
    Bit 6: one fuel argument register per procedure (0..7, or 255 for none).
    Bit 5: one strict boolean per memory grant, slices then pointers in
@@ -163,8 +164,8 @@ private def volatileFields (slices : List Slice) (ptrs : List PtrGrant) :
 private def policyFields : WireDecode (Format × Arm64Policy) := do
   guard ((← u32) == armMagic)
   let raw ← byte
-  let (f,base) ← policyBody (raw &&& armFormatMask &&& ~~~armRequires)
-  let mut p := base
+  let (f,base) ← policyBody (raw &&& armFormatMask)
+  let mut p := {base with hermetic := raw &&& armHermetic != 0}
   if raw &&& armRequires != 0 then
     let targets ← p.targets.mapM fun q => do
       let predicates ← readRequires

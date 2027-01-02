@@ -30,8 +30,10 @@ private def readContract : Reader Contract := do
 
 /-- MWP v2 keeps the v1 payload and follows it with exactly one extension
     per body. Zero means unbounded, otherwise the tag is 1 + parameter.
-    Volatile bases are sorted, unique ABI indices of exported handles. -/
-private def readProtection (c : Contract) (visible : Bool) : Reader Protection := do
+    Volatile bases are sorted, unique ABI indices of exported handles.
+    With the CT flag each row also carries a vector of secret ABI indices.
+    Hermetic checking is independent of the version and has no trailer. -/
+private def readProtection (c : Contract) (visible ct : Bool) : Reader Protection := do
   let tag ← readU
   let fuel := if tag == wasmNoFuel.toNat then none else some (tag - wasmFuelBias.toNat)
   if let some k := fuel then guard (c.sig.args[k]? == some .i64)
@@ -40,12 +42,18 @@ private def readProtection (c : Contract) (visible : Bool) : Reader Protection :
   guard (decide (shared.Pairwise (· < ·)))
   for b in shared do
     guard (c.grants.any fun g => g.region.param == some b)
-  return { fuel, shared }
+  let secret ← if ct then readVec readU else pure []
+  guard (secret.isEmpty || visible)
+  guard (decide (secret.Pairwise (· < ·)) && secret.all (· < c.sig.args.length))
+  return { fuel, shared, secret }
 
 private def readPolicy : Reader WasmPolicy := do
   expect wasmMagic.toUTF8.toList
   let raw ← byte
-  let version := raw &&& ~~~wasmRequires
+  let hermetic := raw &&& wasmHermetic != 0
+  let ct := raw &&& wasmConstTime != 0
+  let version := raw &&& ~~~(wasmRequires ||| wasmHermetic ||| wasmConstTime)
+  guard (!ct || version == wasmProtectedVersion)
   guard (version == wasmVersion || version == wasmProtectedVersion)
   let pages ← readU
   let floor ← readU
@@ -63,10 +71,10 @@ private def readPolicy : Reader WasmPolicy := do
     guard (rows.any fun ps => !ps.isEmpty)
     pure rows
   let protection ← if version == wasmVersion then pure [] else do
-    let rows ← funcs.zipIdx.mapM fun (c,k) => readProtection c (exports.any (·.2 == k))
-    guard (rows.any fun a => a.fuel.isSome || !a.shared.isEmpty)
+    let rows ← funcs.zipIdx.mapM fun (c,k) => readProtection c (exports.any (·.2 == k)) ct
+    guard (if ct then rows.any fun a => !a.secret.isEmpty else rows.any fun a => a.fuel.isSome || !a.shared.isEmpty)
     pure rows
-  return { pages, floor, funcs, exports, segments, protection, predicates }
+  return { hermetic, pages, floor, funcs, exports, segments, protection, predicates }
 
 def decodeWasmPolicy (wire : ByteArray) : Option WasmPolicy := full readPolicy wire.toList
 
@@ -160,6 +168,8 @@ def explainWasmObject (policy cert wasm : ByteArray) : String := Id.run do
   let costs := if bounded then helperCosts m else #[]
   for c in p.funcs, f in m.funcs, k in [:m.funcs.length] do
     let name := funcName p k
+    if !Ct.accepts c (p.mode k) f then
+      return s!"wasm32 proc '{name}': constant-time check failed (private address, division or unsupported control flow)"
     if !Guards.check (p.predicates[k]?.getD []) f then
       return s!"wasm32 proc '{name}': invalid requires guard"
     if (p.mode k).fuel.isSome && !callsReady costs f then

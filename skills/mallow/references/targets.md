@@ -12,7 +12,7 @@
 | x86-64 or ARM64 static library `.a` | `--emit staticlib` | The object inside | no |
 | ARM64 ELF64 `.o` | `--target arm64 --emit elf` | Machine code, stack, saved registers, CFG-TV (incl. SIMD scalar), `bounded(fuel)`, `volatile`, `secret` | yes |
 | ARM64 Mach-O `.o` | `--target arm64 --emit macho` | The same, for macOS | yes |
-| Wasm32 `.wasm` | `--emit wasm` | Module bytes, bounds guards, CFG-TV, `bounded(fuel)`, `volatile` | yes |
+| Wasm32 `.wasm` | `--emit wasm` | Module bytes, bounds guards, CFG-TV, `bounded(fuel)`, `volatile`, `secret` | yes |
 | NVIDIA `.ptx` | `--emit ptx` | PTX text: bounds, termination, barriers, global WW/RW & shared-epoch races | yes |
 | Vulkan SPIR-V `.spv` | `--emit spv` | SPIR-V binary: bounds, termination, barriers, global WW/RW & shared-epoch races | no |
 | Metal `.metal`, WebGPU `.wgsl` | `--emit metal`, `--emit wgsl` | Shader text: bounds, termination, barriers, global WW/RW & shared-epoch races | no |
@@ -38,7 +38,7 @@ The two words of a slice are placed one by one, so a slice can be split between 
 ## x86-64
 
 - `target x86_64;` alone is the SSE2 baseline and runs on every x86-64 CPU. Each feature you add is a promise about the caller's CPU. Use `mallow pack` to dispatch at run time.
-- `--hermetic`, `--emit-cert`, `verify --cert` and `export-lean` exist only here. `bounded(fuel)` and `volatile` work on x86-64, ARM64 and Wasm32; `secret` (constant-time) works on x86-64 and ARM64.
+- Only x86-64 supports `--emit-cert` and `verify --cert`. All three CPU and Wasm targets support `--hermetic`, `export-lean`, `bounded(fuel)`, `volatile` and `secret`.
 - `v256` and `v512` code ends with `vzeroupper;`.
 
 ## ARM64

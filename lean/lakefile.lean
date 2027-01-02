@@ -79,7 +79,7 @@ lean_exe «mw-gen-blood» where
 @[default_target]
 lean_lib LeanSpecDemo where
   srcDir := "../examples/lean_spec_demo"
-  roots := #[`Impl, `BumperCars]
+  roots := #[`Impl, `BumperCars, `Arm64Impl, `Arm64MachOImpl, `WasmImpl, `CrossTarget]
 
 @[default_target]
 lean_lib Ieee754Audit where

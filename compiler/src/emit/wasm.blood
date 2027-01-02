@@ -271,9 +271,12 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
     // MWP v2 appends a row per body. Change the version up front so
     // truncation can never silently remove fuel or volatile permissions.
     let share_memory = false
-    if !shared.is_empty() || link.funcs.any({ f => f.pr.fuel_reg().is_some() }) {
+    let secret = modules[0].index.secret_masks()
+    if !secret.is_empty() || !shared.is_empty() || link.funcs.any({ f => f.pr.fuel_reg().is_some() }) {
         policy[mallow.verify.WASM_POLICY_MAGIC.len()] = mallow.verify.WASM_POLICY_PROTECTED_VERSION
             | (policy[mallow.verify.WASM_POLICY_MAGIC.len()] & mallow.verify.WASM_POLICY_REQUIRES)
+        if !secret.is_empty() { policy[mallow.verify.WASM_POLICY_MAGIC.len()] |= mallow.verify.WASM_POLICY_CONST_TIME }
+        let protected_count = 0u64
         let used = 0u64
         for f in link.funcs {
             let fuel = if f.pr.fuel_reg() is .Some(k) {
@@ -303,7 +306,23 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
             }
             write_uleb128(mut policy, bases.len().to_u32())
             for base in bases { write_uleb128(mut policy, base) }
+            if !secret.is_empty() {
+                let indices: Vec<u32> = []
+                if f.visible && secret.get_cloned(f.pr.name) is .Some(mask) {
+                    protected_count += 1
+                    let args = f.pr.abi_params
+                    let base = 0u32
+                    for j in 0..args.len() {
+                        if mask & (1u64 << j) != 0 { indices.push(base) }
+                        base += mallow.isa.wasm_param_types(args[j].ty).len().to_u32()
+                    }
+                    if indices.is_empty() { return .Err("invalid wasm32 secret mask for '${f.pr.name}'") }
+                }
+                write_uleb128(mut policy, indices.len().to_u32())
+                for index in indices { write_uleb128(mut policy, index) }
+            }
         }
+        if protected_count != secret.len() { return .Err("unknown wasm32 secret export") }
         if used != shared.len() { return .Err("unknown wasm32 volatile export") }
     }
     let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]

@@ -203,6 +203,11 @@ theorem blend_correct (src dst sa : UInt8) :
     show (255 : Word64).toNat = 255 from rfl, show (128 : Word64).toNat = 128 from rfl,
     rounded _ product _ srcBound] at * <;> omega
 
+theorem blend_trace (src dst sa : UInt8) (r : Replies) :
+    blend_spec 2 [byte src,byte dst,byte sa] r =
+      .ret (some (BitVec.ofNat 64 (srcOver src dst sa))) := by
+  rw [← blend_correct, BitVec.ofNat_toNat, BitVec.setWidth_eq, blend_graph_eq]
+
 theorem blend_machine (ok : blend_proc.accepted) (src dst sa : UInt8) :
     Matches blend_proc [byte src,byte dst,byte sa]
       (.ret (some (BitVec.ofNat 64 (srcOver src dst sa)))) := by

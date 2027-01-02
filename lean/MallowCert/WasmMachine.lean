@@ -12,9 +12,11 @@ structure WasmGrant extends Grant where
 structure Protection where
   fuel : Option Nat := none
   shared : List Nat := []
+  secret : List Nat := []
   deriving Repr, DecidableEq, BEq
 
 structure WasmPolicy extends Policy where
+  hermetic : Bool := false
   protection : List Protection := []
   predicates : List (List Core.RequiresPred) := []
   deriving Repr, DecidableEq, BEq

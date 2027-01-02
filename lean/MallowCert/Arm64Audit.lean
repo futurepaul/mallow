@@ -13,6 +13,16 @@ namespace MallowCert.Arm64
 #print axioms arm64_const_time_sound
 #print axioms arm64_checkObject_const_time_sound
 #print axioms arm64_checkObject_sound
+#print axioms arm64_hermetic_policy_sound
+
+private def guest : Arm64Policy := { stackBytes := 0, hermetic := true }
+private def closedGuest : ObjectSpec := { code := #[.bl "f", .ret], symbols := [⟨"f",true,1,0,8⟩] }
+#guard checkHermetic guest closedGuest
+#guard (decodeArm64Word 0xd4000001).isNone -- svc #0
+#guard !checkHermetic guest {closedGuest with bss := 8}
+#guard !checkHermetic guest {closedGuest with code := #[.bl "host"]}
+#guard !checkHermetic guest {closedGuest with symbols := [⟨"host",true,0,0,0⟩]}
+#guard !checkHermetic {guest with globals := [⟨"state",8,true⟩]} closedGuest
 #print axioms arm64_requires_violated_traps
 #print axioms positiveCap_sound
 #print axioms sum_within

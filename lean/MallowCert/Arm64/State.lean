@@ -402,6 +402,7 @@ structure ProcGrant where
   deriving DecidableEq
 
 structure Arm64Policy where
+  hermetic : Bool := false
   targets : List ProcGrant := []
   start : Nat := 0
   stop : Nat := 0
@@ -419,7 +420,7 @@ structure Arm64Policy where
   bounds : Nat → Interval × Tnum := fun _ => (.full, .unknown)
 
 def Arm64Policy.forProc (p : Arm64Policy) (q : ProcGrant) : Arm64Policy :=
-  {name := q.name, predicates := q.predicates, start := q.start, stop := q.stop, stackBytes := q.stackBytes,
+  {hermetic := p.hermetic, name := q.name, predicates := q.predicates, start := q.start, stop := q.stop, stackBytes := q.stackBytes,
    privMask := q.privMask, constTime := q.constTime, fuelReg := q.fuelReg,
    slices := q.slices, ptrs := q.ptrs, args := q.args, arrays := q.arrays, globals := p.globals, targets := p.targets}
 

@@ -4,6 +4,8 @@ import MallowCert.Wasm.EncodeSound
 
 namespace MallowCert.Wasm
 
+#print axioms wasm_const_time_noninterference
+#print axioms wasm_hermetic_policy_sound
 #print axioms wasm_encode_eq_imp_step_eq
 #print axioms wasm_checked_step_eq
 #print axioms wasm_requires_violated_traps
@@ -45,6 +47,29 @@ private def simdPolicy := simple "twice"
 
 private def sample (code : List WasmInsn) : WasmModule :=
   ⟨16, [⟨⟨[],some .i32⟩, [.i32,.i32,.i32,.i64,.f32,.i64,.f64,.i64,.i64], code ++ [.end]⟩], [("sample",0)], []⟩
+
+private def privateArg (code : List WasmInsn) : Bool :=
+  let c := scalar [.i32] .i32
+  let p := { simple "sample" c with protection := [{secret := [0]}], hermetic := true }
+  let m := sample code
+  let m := {m with funcs := m.funcs.map fun f => {f with sig := c.sig}}
+  checkWasmObject p m (encode m)
+
+#guard privateArg [.get 0,.iconst .w32 1,.bin .w32 .xor]
+#guard privateArg [.get 0,.iconst .w32 1,.get 0,.select]
+#guard !privateArg [.get 0,.ifThen,.end,.get 0]
+#guard !privateArg [.get 0,.divConst .w32 .divU 3]
+#guard !privateArg [.get 0,.call 0]
+#guard Ct.check [.get 1,.ifThen,.get 0,.drop,.end,.end] ⟨[0]⟩
+#guard Ct.check [.loop,.get 1,.brIf 0,.end,.end] ⟨[0]⟩
+#guard !Ct.check [.loop,.get 0,.brIf 0,.end,.end] ⟨[0]⟩
+#guard !Ct.check [.loop,.get 1,.brIf 0,.get 0,.set 1,.br 0,.end,.end] ⟨[0]⟩
+#guard !Ct.check [.get 0,.mem .load8U 0 none,.end] ⟨[0]⟩
+#guard !Ct.check [.get 0,.get 0,.mem .store8 0 none,.end] ⟨[0]⟩
+#guard checkHermetic testPolicy (sample [])
+#guard !checkHermetic testPolicy (sample [.call 1])
+#guard !checkHermetic {testPolicy with funcs := [{scalar [] .i32 with
+    grants := [⟨.static 0 8,true⟩]}]} (sample [])
 
 private def sampleOK (code : List WasmInsn) :=
   let p := simple "sample" (scalar [] .i32)
@@ -224,6 +249,9 @@ private def unusedStatus (body : List WasmInsn) :=
         let bs := (encode m).toList
         let offset := 10 + (bs[9]?.getD 0).toNat
         let imported := bs.take offset ++ [2,7,1,1,109,1,103,0,0] ++ bs.drop offset
+        let guest := callsWire.set! 3 (PolicyWire.wasmProtectedVersion ||| PolicyWire.wasmHermetic)
+        checkWasmObjectStatus guest (certWire m) (encode m) == 0 &&
+        checkWasmObjectStatus guest (certWire m) ⟨imported.toArray⟩ == 1 &&
         checkWasmObjectStatus callsWire (certWire m) ⟨imported.toArray⟩ == 1)
 
 private def sharedWire (row : Bytes) :=
@@ -477,7 +505,7 @@ def main (args : List String) : IO Unit := do
 open Lean in
 run_cmd do
   let env ← getEnv
-  let modules := [`MallowCert.Wasm.Requires, `MallowCert.WasmMach, `MallowCert.WasmMachine, `MallowCert.WasmCertify,
+  let modules := [`MallowCert.Wasm.Ct, `MallowCert.Wasm.Requires, `MallowCert.WasmMach, `MallowCert.WasmMachine, `MallowCert.WasmCertify,
                   `MallowCert.WasmObject, `MallowCert.WasmFfi, `MallowCert.Wasm.EncodeSound]
   let mut count : Nat := 0
   for (name, ci) in env.constants do

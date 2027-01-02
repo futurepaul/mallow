@@ -77,13 +77,13 @@ mallow build --deny-unsafe --emit staticlib f.mlw -o libf.a
 mallow build --deny-unsafe --target arm64 --emit macho f.mlw -o f.o
 mallow build --deny-unsafe --emit wasm f.mlw -o f.wasm
 mallow build --deny-unsafe --emit ptx f.mlw -o f.ptx      # GPU: ptx, spv, metal or wgsl
-mallow build --hermetic f.mlw -o f.o                      # x86-64 guest: no globals, externs, I/O or unsafe
+mallow build --hermetic f.mlw -o f.o                      # x86-64, ARM64 or Wasm32 guest with no writable globals or host calls
 mallow build --allow-unsafe f.mlw -o f.o                  # safe and unsafe procs together, unsafe ones listed
 mallow build --timings f.mlw -o f.o                       # where the milliseconds went
 
 mallow verify f.o --against f.mlw                         # check a file on disk again
 mallow verify f.ptx --against f.mlw --launch grid.ptl1    # one exact GPU launch is free of write races
-mallow export-lean f.mlw -o Impl.lean                     # export certified x86-64 ELF + Lean theorem hooks
+mallow export-lean f.mlw -o Impl.lean                     # embed an x86-64 ELF, ARM64 ELF/Mach-O or Wasm32 artifact in Lean
 mallow diff-lean f.mlw --proc f --lean Spec.f --lean-file Spec.lean  # test against Lean spec before proving
 
 mallow bindgen --c f.mlw -o f.h --c-abi-asm f_abi.s       # also --rust and --blood
@@ -100,6 +100,7 @@ mallow pack --name NAME --out-dir DIR --scalar-ns NS --vendor --tier SPEC [...]
 | `proc` | Private. The compiler proves `requires` at every call. |
 | `inline proc` | A typed macro: expands at the call, has no symbol, may take `const n: u32`, `mut acc: v256`, `[T; N]` / `mut [T; N]` arrays, and a trailing `body: block(...)` parameter. |
 | `export bounded(fuel) proc` | Lean proves it halts. Costs one unit of the `fuel: u64` parameter per loop iteration and returns 0 when that runs out. Works on x86-64 (incl. non-recursive calls), ARM64 (leaf) and Wasm32 (leaf). |
+| `secret x: u64` | In an export, Lean checks that branches, memory addresses and integer division operands stay public. On Wasm32 use unmetered leaves without stack frames. Use `select` for secret conditions. |
 | `gpu proc … workgroup(64)` | A GPU kernel. |
 | `unsafe proc` | Raw instructions, not certified. Needs `--allow-unsafe`. |
 

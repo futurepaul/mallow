@@ -657,3 +657,26 @@ test "TV checks seven ORed pairs of comparisons with repeated predicates" {
             """, 1)?
     }
 }
+
+test "TV export-lean regenerates ARM64 ELF Mach-O and wasm32 graphs and rejects substitutions" {
+    provide { std.sys.Host, MwCert } {
+        for (target, macho, name) in [(mallow.syntax.TargetArch.Arm64, false, "Arm64Impl"), (mallow.syntax.TargetArch.Arm64, true, "Arm64MachOImpl"), (mallow.syntax.TargetArch.Wasm32, false, "WasmImpl")] {
+            let ws = check_workspace_paths(["../examples/lean_spec_demo/demo.mlw"], WorkspaceOptions {
+                target_override: .Some(target), certify: .None, deny_unsafe: true
+            })
+            assert ws.diags.is_empty()
+            let .Ok(a) = artifact_inputs(ws.modules, 0, macho) else { assert false; return }
+            let .Ok(out) = export_lean_spec(ws.modules, 0, a, "blend") else { assert false; return }
+            assert out.exported == ["blend"] && out.text == std.sys.Fs.read_text("../examples/lean_spec_demo/$name.lean")?
+            let bad = a.clone()
+            bad.cfg_tv.clear()
+            assert export_lean_spec(ws.modules, 0, bad, "blend") is .Err(_)
+            bad = a.clone()
+            bad.policy[0] ^= 1
+            assert export_lean_spec(ws.modules, 0, bad, "blend") is .Err(_)
+            bad = a.clone()
+            bad.object[0] ^= 1
+            assert export_lean_spec(ws.modules, 0, bad, "blend") is .Err(_)
+        }
+    }
+}

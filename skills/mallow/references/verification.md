@@ -20,7 +20,7 @@ The certificate and the back end are not trusted. A codegen bug causes a rejecte
 | | |
 | --- | --- |
 | **Proved by Lean** about the artifact | Accesses in bounds, no writes to read-only memory, no division fault, stack and saved registers intact, x86-64 encoding determinism (`encode_eq_imp_step_eq`). On all four GPU formats also termination, matching barriers, and static global WW/RW + shared-epoch race freedom. |
-| **Proved when it applies** | IR-to-machine CFG correspondence across x86-64, ARM64 and Wasm32 (incl. scalar control/bounds/addresses inside SIMD procs on x86-64 & ARM64), x86-64 return values & struct stores (`MWT2` / `export-lean`), termination with `bounded(fuel)`, `volatile` concurrent safety, `secret` constant-time noninterference |
+| **Proved when it applies** | IR-to-machine CFG correspondence across x86-64, ARM64 and Wasm32 (incl. scalar control/bounds/addresses inside SIMD procs on x86-64 & ARM64), compiled traces with `export-lean`, x86-64 return values & struct stores with `MWT2`, termination with `bounded(fuel)`, `volatile` concurrent safety, `secret` constant-time noninterference |
 | **Tested only** | SIMD lane arithmetic, float arithmetic and GPU numeric results, which means every kernel you write for speed |
 | **Assumed** | Callers pass valid, separate memory and true lengths. The CPU has the declared features. The front end understood your source. Lean's machine models match the hardware. |
 
@@ -50,11 +50,14 @@ All three CPU/Wasm targets (`x86-64`, `ARM64`, and `Wasm32`) run lockstep CFG-le
 - It compares scalar control flow, bounds, memory addresses, calls, spills, globals, and return values across loops, calls, and slices — including scalar control flow, bounds, and addresses inside x86-64 and ARM64 SIMD procedures (vector payloads remain opaque).
 - **No silent skipping:** every certified build prints `tv: compared N/M procs` with skip reasons. Use `--tv-report` to inspect every proc, or `--require-tv <proc>` / `--require-tv-all` to fail closed if a proc was not compared.
 - On x86-64, `--emit elf` also runs `Tv.lean` (`MWT2`) for pure and struct-mutating integer, `bool`, `rodata` LUT, `mulhi`, and constant-loop procs, proving return values, struct stores, and exact `requires` trapping, and connects to external Lean 4 specs via `mallow export-lean` and `mallow diff-lean`.
+- `export-lean` embeds the artifact and compares the quoted graph with the decoded witness on all three targets. Use `--target arm64`, `--emit macho` or `--emit wasm` to select another output. The generated `#guard` checks acceptance. The machine theorem takes that judgment as a premise.
 - For SIMD and floating-point arithmetic, test the kernel against an independent scalar reference.
 
 ## Hermetic guests
 
-`--hermetic` is for code you did not write. It implies `--deny-unsafe` and refuses writable globals, externs and I/O. `rodata` is allowed. Lean's `hermetic_policy_sound` proves the ELF has no imports, and that its writes stay in its writable arguments and its own stack. x86-64 only.
+`--hermetic` is for code you did not write. It implies `--deny-unsafe` and refuses writable globals, externs and I/O. `rodata` is allowed. Lean checks the x86-64 ELF, ARM64 ELF or Mach-O, or Wasm32 module for a closed set of calls and no writable static grants. The source gate also checks discarded declarations.
+
+For Wasm32 `secret`, handle addresses and lengths stay public. All loaded data is private, even through aliases. Lean compares architectural trace prefixes for unmetered, frame-free leaves. Public branches and loops are allowed. Calls and unsupported instructions fail certification. The guarantee does not cover JIT optimizations or elapsed time.
 
 It does not limit time. Add `bounded(fuel)` for that. To run such a guest in a sandboxed process, see [`pkg/jit`](../../../pkg/jit/README.md), and read its warning: **a tab that holds any writable file descriptor can get around that sandbox.**
 

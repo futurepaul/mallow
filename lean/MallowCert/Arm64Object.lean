@@ -298,9 +298,18 @@ def checkEntry (q : Arm64Policy) (code : Array Arm64Insn) : Bool :=
 def checkModuleProc (q : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
   checkArm64ModuleFuel q code && checkEntry q code && checkProc (safetyPolicy q) cert code
 
+/-- No undefined symbols, writable sections or calls out of the checked
+    text. The decoded ISA has no supervisor call or indirect call opcode. -/
+def checkHermetic (p : Arm64Policy) (o : ObjectSpec) : Bool :=
+  o.bss == 0 && p.globals.all (!·.write) &&
+  o.symbols.all (fun s => s.shndx == 1 || s.shndx == 2) &&
+  o.code.all fun
+    | .bl name => o.symbols.any fun s => s.name == name && s.shndx == 1
+    | _ => true
+
 def arm64_checkObject (f : Format) (p : Arm64Policy) (cert : Arm64Cert)
     (o : ObjectSpec) (bytes : ByteArray) : Bool :=
-  entrySymbol p o && verifyObject f o bytes && o.code.all checkedEncoding &&
+  (!p.hermetic || checkHermetic p o) && entrySymbol p o && verifyObject f o bytes && o.code.all checkedEncoding &&
     (policies p o).all (fun q => checkModuleProc q cert o.code)
 
 theorem module_checked {p o cert} (ok : (policies p o).all (fun q => checkModuleProc q cert o.code) = true)
@@ -329,11 +338,27 @@ theorem arm64_checkObject_sound {f p cert o bytes}
       bytes.extract parsed.ro (parsed.ro + o.ro.size) = o.ro ∧ WordMatch bytes parsed o) ∧
     ∀ q ∈ policies p o, ∀ im e, im.code = o.code → MemWF im → Layout im → Entry q im e → Safe im e := by
   simp only [arm64_checkObject,Bool.and_eq_true] at ok
-  obtain ⟨⟨⟨entry,file⟩,_⟩,safety⟩ := ok
+  obtain ⟨⟨⟨⟨_,entry⟩,file⟩,_⟩,safety⟩ := ok
   obtain ⟨canonicalFile,parsed⟩ := verifyObject_sound file
   refine ⟨entry,canonicalFile,parsed,?_⟩
   intro q hq im e code wf layout he
   exact arm64_certify_sound (cert := cert) (code ▸ module_checked safety hq) wf layout he.safetyPolicy
+
+theorem arm64_hermetic_policy_sound {f p cert o bytes}
+    (ok : arm64_checkObject f p cert o bytes = true) (guest : p.hermetic = true) :
+    canonical f o = some bytes ∧ o.bss = 0 ∧ (∀ g ∈ p.globals, g.write = false) ∧
+    (∀ s ∈ o.symbols, s.shndx = 1 ∨ s.shndx = 2) ∧
+    (∀ name, Arm64Insn.bl name ∈ o.code → ∃ s ∈ o.symbols, s.name = name ∧ s.shndx = 1) ∧
+    ∀ q ∈ policies p o, ∀ im e, im.code = o.code → MemWF im → Layout im → Entry q im e → Safe im e := by
+  obtain ⟨_,file,_,safe⟩ := arm64_checkObject_sound ok
+  simp only [arm64_checkObject,guest,Bool.not_true,Bool.false_or,checkHermetic,
+    Bool.and_eq_true,beq_iff_eq,List.all_eq_true,Bool.not_eq_true',Bool.or_eq_true,
+    Array.all_eq_true] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨bss,globals⟩,syms⟩,calls⟩,_⟩,_⟩,_⟩,_⟩ := ok
+  refine ⟨file,bss,globals,syms,?_,safe⟩
+  intro name member
+  obtain ⟨i,hi,eq⟩ := Array.mem_iff_getElem.mp member
+  simpa [eq] using calls i hi
 
 /-- Both container formats authenticate the same decoded instructions.
     Only register operations, caller-stack reads and conditional branches

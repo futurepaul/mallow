@@ -38,6 +38,18 @@ cc -O2 -Wall -Wextra -Werror tests/csrc/masked_guard_test.c \
     "$tmp/hello_add_bytes.o" "$tmp/vector_clipf.o" -o "$tmp/guard"
 "$tmp/guard"
 
+# The ledger covers CPU and Wasm. Both PTX regressions require full CFG-TV.
+for file in tests/corpus/{arm64_inline_neon_alias,arm64_jump_widen,arm64_mul_const_bound,arm64_rodata_slice_len}.mlw \
+            tests/corpus/{cold_shared_epilogue,inline_short_circuit,raw_byte_rodata,x86_fp_conv_store}.mlw; do
+    "$bin" fmt --check "$file"
+done
+python3 scripts/corpus_ledger.py --check --mallow "$bin"
+for file in tests/corpus/{ptx_dp4a_signed_cast,ptx_tile_signed_cast}.mlw; do
+    "$bin" fmt --check "$file"
+    offline build --deny-unsafe --require-tv-all --emit ptx -o "$tmp/cast.ptx" "$file"
+    grep -Fq 'cvt.s32.u64' "$tmp/cast.ptx" || { echo "smoke: $file lost cvt.s32.u64" >&2; exit 1; }
+done
+
 # Every package kernel must build as a Lean-checked artifact, and the text that
 # packages ship must be exactly what the compiler emits for the same source.
 kernels=0 objects=0 vendored=0

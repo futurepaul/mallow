@@ -1,0 +1,518 @@
+// Mallow Stdlib (`pkg/utf8` — ARM64 NEON + SWAR tier):
+// Lean-certified RFC 3629 UTF-8 validation for AArch64 (Linux ELF64 & Apple Silicon Mach-O64):
+//   - 64 B/iter (8x8B) SWAR pure-ASCII bypass
+//   - 64 B/iter (4x16B) NEON Keiser/Lemire LUT (`tbl`, `ext`, `ushr`, `and`, `cmhi`, `orr`, `add`)
+//   - Cold-path rewind for exact error offset matching `simdutf::validate_utf8_with_errors`
+// 0 unsafe, 100% bounds-elided, direct Lean-verified ELF64 & Mach-O64 emission.
+
+target arm64;
+
+const ASCII_HI_MASK: u64 = 9259542123273814144;
+
+// 96-byte NEON LUT table:
+//   +0:  byte_1_high[prev1 >> 4]
+//   +16: byte_1_low[prev1 & 0x0F]
+//   +32: byte_2_high[curr >> 4]
+//   +48: 0x0F splat
+//   +64: 0xDF splat (223)
+//   +80: 0xEF splat (239)
+rodata utf8_neon_luts: [u8; 96] = [
+  2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 160, 128, 148, 200,
+  231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203,
+  128, 128, 128, 128, 128, 128, 128, 128, 103, 47, 59, 59, 128, 128, 128, 128,
+  15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+  223, 223, 223, 223, 223, 223, 223, 223, 223, 223, 223, 223, 223, 223, 223, 223,
+  239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 239,
+];
+
+// Fast 64 B/iter SWAR pure-ASCII scan. Returns first 64B-aligned offset containing a non-ASCII byte
+// (or last multiple of 64 <= src.len).
+proc scan_ascii_64(src: slice<u8>, start: u64) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  lease i: u64 = start;
+  if i > n {
+    return n;
+  }
+  lease hi: u64 = ASCII_HI_MASK;
+  while i < n {
+    lease rem: u64 = n - i;
+    if rem < 64 {
+      break;
+    }
+    lease w0: u64 = load_u64_le(src, i);
+    lease w1: u64 = load_u64_le(src, i + 8);
+    lease w2: u64 = load_u64_le(src, i + 16);
+    lease w3: u64 = load_u64_le(src, i + 24);
+    lease w4: u64 = load_u64_le(src, i + 32);
+    lease w5: u64 = load_u64_le(src, i + 40);
+    lease w6: u64 = load_u64_le(src, i + 48);
+    lease w7: u64 = load_u64_le(src, i + 56);
+    if (((w0 | w1) | (w2 | w3) | (w4 | w5) | (w6 | w7)) & hi) != 0 {
+      break;
+    }
+    i += 64;
+  }
+  return i;
+}
+
+// Validate UTF-8 scalar from `start` with 16B SWAR ASCII fast-skip.
+proc validate_scalar_from(src: slice<u8>, start: u64) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  lease pos: u64 = start;
+  if pos > n {
+    return n;
+  }
+  lease hi_mask: u64 = ASCII_HI_MASK;
+  while pos < n {
+    lease rem: u64 = n - pos;
+    if rem >= 16 {
+      lease w0: u64 = load_u64_le(src, pos);
+      lease w1: u64 = load_u64_le(src, pos + 8);
+      if ((w0 | w1) & hi_mask) == 0 {
+        pos += 16;
+        continue;
+      }
+    }
+    lease b0: u8 = src[pos];
+    if b0 < 128 {
+      pos += 1;
+      continue;
+    }
+    if b0 < 194 {
+      return pos;
+    }
+    if b0 < 224 {
+      if rem >= 2 {
+        lease b1: u8 = src[pos + 1];
+        if (b1 & 192) == 128 {
+          pos += 2;
+          continue;
+        }
+      }
+      return pos;
+    }
+    if b0 < 240 {
+      if rem >= 3 {
+        lease b1: u8 = src[pos + 1];
+        lease b2: u8 = src[pos + 2];
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+          if (b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160) {
+            return pos;
+          }
+          pos += 3;
+          continue;
+        }
+      }
+      return pos;
+    }
+    if b0 <= 244 {
+      if rem >= 4 {
+        lease b1: u8 = src[pos + 1];
+        lease b2: u8 = src[pos + 2];
+        lease b3: u8 = src[pos + 3];
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+          if (b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144) {
+            return pos;
+          }
+          pos += 4;
+          continue;
+        }
+      }
+      return pos;
+    }
+    return pos;
+  }
+  return n;
+}
+
+// Step back 1..4 bytes from `at` to a leading byte, then call `validate_scalar_from`.
+proc rewind_pos(src: slice<u8>, at: u64) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  lease pos: u64 = at;
+  if pos > n {
+    pos = n;
+  }
+  if n == 0 {
+    return 0;
+  }
+  if pos > 0 {
+    pos -= 1;
+    lease steps: u64 = 0;
+    while pos > 0 && steps < 3 {
+      lease c: u8 = src[pos];
+      if (c & 192) != 128 {
+        break;
+      }
+      pos -= 1;
+      steps += 1;
+    }
+  }
+  return pos;
+}
+
+proc rewind_and_validate(src: slice<u8>, at: u64) -> u64
+ensures ret <= src.len
+{
+  lease p: u64 = rewind_pos(src, at);
+  return validate_scalar_from(src, p);
+}
+
+proc ends_incomplete_3(src: slice<u8>, i: u64) -> u64 {
+  if i >= 3 && i <= src.len {
+    if src[i - 1] >= 192 || src[i - 2] >= 224 || src[i - 3] >= 240 {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Core NEON Keiser/Lemire check on one 16-byte chunk `cur` preceded by `prev`,
+// accumulating error bits into `err_acc`.
+inline proc check_neon_16(
+  cur: v128,
+  prev: v128,
+  lut_b1_hi: v128,
+  lut_b1_lo: v128,
+  lut_b2_hi: v128,
+  v_0f: v128,
+  v_df: v128,
+  v_ef: v128,
+  mut err_acc: v128,
+) {
+  lease p1: v128;
+  lease p2: v128;
+  lease p3: v128;
+  lease t0: v128;
+  lease t1: v128;
+  lease t2: v128;
+  ext p1.16b, prev.16b, cur.16b, #15;
+  ext p2.16b, prev.16b, cur.16b, #14;
+  ext p3.16b, prev.16b, cur.16b, #13;
+  ushr t0.16b, p1.16b, #4;
+  and t1.16b, p1.16b, v_0f.16b;
+  ushr t2.16b, cur.16b, #4;
+  tbl t0.16b, {lut_b1_hi.16b}, t0.16b;
+  tbl t1.16b, {lut_b1_lo.16b}, t1.16b;
+  tbl t2.16b, {lut_b2_hi.16b}, t2.16b;
+  and t0.16b, t0.16b, t1.16b;
+  and t0.16b, t0.16b, t2.16b;
+  cmhi t1.16b, p2.16b, v_df.16b;
+  cmhi t2.16b, p3.16b, v_ef.16b;
+  orr t1.16b, t1.16b, t2.16b;
+  add t0.16b, t0.16b, t1.16b;
+  orr err_acc.16b, err_acc.16b, t0.16b;
+}
+
+// Pure LEAF 256 B/iter + 64 B/iter NEON pure-ASCII scanner using 16B stack `scratch`.
+proc scan_ascii_neon(src: slice<u8>, scratch: mut slice<u8>) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  lease i: u64 = 0;
+  if scratch.len < 16 {
+    return 0;
+  }
+  lease hi: u64 = ASCII_HI_MASK;
+  lease v0: v128;
+  lease v1: v128;
+  lease v2: v128;
+  lease v3: v128;
+  lease v4: v128;
+  lease v5: v128;
+  lease v6: v128;
+  lease v7: v128;
+  lease acc: v128;
+
+  // 256 B/iter NEON ASCII scan (16 x 16B loads, 1 store-to-load check per 256 B!).
+  while i < n {
+    lease rem256: u64 = n - i;
+    if rem256 < 256 {
+      break;
+    }
+    ldr v0, [src.ptr + i];
+    ldr v1, [src.ptr + i + #16];
+    ldr v2, [src.ptr + i + #32];
+    ldr v3, [src.ptr + i + #48];
+    ldr v4, [src.ptr + i + #64];
+    ldr v5, [src.ptr + i + #80];
+    ldr v6, [src.ptr + i + #96];
+    ldr v7, [src.ptr + i + #112];
+    orr v0.16b, v0.16b, v1.16b;
+    orr v2.16b, v2.16b, v3.16b;
+    orr v4.16b, v4.16b, v5.16b;
+    orr v6.16b, v6.16b, v7.16b;
+    orr v0.16b, v0.16b, v2.16b;
+    orr v4.16b, v4.16b, v6.16b;
+    orr acc.16b, v0.16b, v4.16b;
+
+    ldr v0, [src.ptr + i + #128];
+    ldr v1, [src.ptr + i + #144];
+    ldr v2, [src.ptr + i + #160];
+    ldr v3, [src.ptr + i + #176];
+    ldr v4, [src.ptr + i + #192];
+    ldr v5, [src.ptr + i + #208];
+    ldr v6, [src.ptr + i + #224];
+    ldr v7, [src.ptr + i + #240];
+    orr v0.16b, v0.16b, v1.16b;
+    orr v2.16b, v2.16b, v3.16b;
+    orr v4.16b, v4.16b, v5.16b;
+    orr v6.16b, v6.16b, v7.16b;
+    orr v0.16b, v0.16b, v2.16b;
+    orr v4.16b, v4.16b, v6.16b;
+    orr v0.16b, v0.16b, v4.16b;
+    orr acc.16b, acc.16b, v0.16b;
+
+    str acc, [scratch.ptr];
+    lease m0: u64 = load_u64_le(scratch, 0) | load_u64_le(scratch, 8);
+    if (m0 & hi) != 0 {
+      break;
+    }
+    i += 256;
+  }
+
+  // 64 B/iter NEON ASCII scan.
+  while i < n {
+    lease rem64: u64 = n - i;
+    if rem64 < 64 {
+      break;
+    }
+    ldr v0, [src.ptr + i];
+    ldr v1, [src.ptr + i + #16];
+    ldr v2, [src.ptr + i + #32];
+    ldr v3, [src.ptr + i + #48];
+    orr v0.16b, v0.16b, v1.16b;
+    orr v2.16b, v2.16b, v3.16b;
+    orr v0.16b, v0.16b, v2.16b;
+    str v0, [scratch.ptr];
+    lease m1: u64 = load_u64_le(scratch, 0) | load_u64_le(scratch, 8);
+    if (m1 & hi) != 0 {
+      break;
+    }
+    i += 64;
+  }
+  return i;
+}
+
+// Pure LEAF NEON 64 B/iter adaptive loop starting at `start` (0 calls inside!).
+// - Loads c0..c3 ONCE with NEON `ldr` (zero redundant GPR loads!).
+// - On mixed text (Western European), tests `c0|c1|c2|c3` via `scratch` and skips pure-ASCII blocks.
+// - Once 2 consecutive non-ASCII 64B blocks are seen, enters a 1 KB (16 x 64B) dense NEON burst
+//   with ZERO ASCII checks and ONE `err_acc` check at the end of the burst!
+// Contract: sets `scratch[0] = 0` on clean full-buffer valid, `scratch[0] = 1` when caller
+// must run `rewind_and_validate(src, ret)`.
+proc neon_validate_leaf(src: slice<u8>, start: u64, scratch: mut slice<u8>) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  lease i: u64 = start;
+  if i > n {
+    return n;
+  }
+  lease tab: slice<u8> = utf8_neon_luts;
+  if scratch.len >= 16 && tab.len >= 96 {
+    lease lut_b1_hi: v128;
+    lease lut_b1_lo: v128;
+    lease lut_b2_hi: v128;
+    lease v_0f: v128;
+    lease v_df: v128;
+    lease v_ef: v128;
+    lease v_zero: v128;
+    lease prev: v128;
+    lease err_acc: v128;
+    lease c0: v128;
+    lease c1: v128;
+    lease c2: v128;
+    lease c3: v128;
+    ldr lut_b1_hi, [tab.ptr, #0];
+    ldr lut_b1_lo, [tab.ptr, #16];
+    ldr lut_b2_hi, [tab.ptr, #32];
+    ldr v_0f, [tab.ptr, #48];
+    ldr v_df, [tab.ptr, #64];
+    ldr v_ef, [tab.ptr, #80];
+    eor v_zero.16b, v_0f.16b, v_0f.16b;
+    mov prev.16b, v_zero.16b;
+    mov err_acc.16b, v_zero.16b;
+
+    lease hi: u64 = ASCII_HI_MASK;
+    lease blk_start: u64 = i;
+    lease batch: u64 = 0;
+    lease prev_is_ascii: u64 = 1;
+    lease non_ascii_streak: u64 = 0;
+
+    while i < n {
+      lease rem: u64 = n - i;
+      if rem < 64 {
+        break;
+      }
+
+      // Dense UTF-8 burst mode: 16 x 64B = 1 KB with ZERO ASCII checks!
+      if non_ascii_streak >= 2 {
+        lease burst: u64 = 0;
+        while burst < 16 && i < n {
+          lease br: u64 = n - i;
+          if br < 64 {
+            break;
+          }
+          ldr c0, [src.ptr + i];
+          ldr c1, [src.ptr + i + #16];
+          ldr c2, [src.ptr + i + #32];
+          ldr c3, [src.ptr + i + #48];
+          check_neon_16(c0, prev, lut_b1_hi, lut_b1_lo, lut_b2_hi, v_0f, v_df, v_ef, err_acc);
+          check_neon_16(c1, c0, lut_b1_hi, lut_b1_lo, lut_b2_hi, v_0f, v_df, v_ef, err_acc);
+          check_neon_16(c2, c1, lut_b1_hi, lut_b1_lo, lut_b2_hi, v_0f, v_df, v_ef, err_acc);
+          check_neon_16(c3, c2, lut_b1_hi, lut_b1_lo, lut_b2_hi, v_0f, v_df, v_ef, err_acc);
+          mov prev.16b, c3.16b;
+          i += 64;
+          burst += 1;
+        }
+        str err_acc, [scratch.ptr];
+        lease bad_burst: u64 = load_u64_le(scratch, 0) | load_u64_le(scratch, 8);
+        if bad_burst != 0 {
+          scratch[0] = 1;
+          return blk_start;
+        }
+        blk_start = i;
+        prev_is_ascii = 0;
+        batch = 0;
+        non_ascii_streak = 1;
+        continue;
+      }
+
+      // Adaptive 64B GPR ASCII probe (avoids store-to-load stall on mixed Western European text!).
+      lease w0: u64 = load_u64_le(src, i);
+      lease w1: u64 = load_u64_le(src, i + 8);
+      lease w2: u64 = load_u64_le(src, i + 16);
+      lease w3: u64 = load_u64_le(src, i + 24);
+      lease w4: u64 = load_u64_le(src, i + 32);
+      lease w5: u64 = load_u64_le(src, i + 40);
+      lease w6: u64 = load_u64_le(src, i + 48);
+      lease w7: u64 = load_u64_le(src, i + 56);
+      if (((w0 | w1) | (w2 | w3) | (w4 | w5) | (w6 | w7)) & hi) == 0 {
+        if prev_is_ascii == 0 {
+          if i >= 3 {
+            if src[i - 1] >= 192 || src[i - 2] >= 224 || src[i - 3] >= 240 {
+              scratch[0] = 1;
+              return blk_start;
+            }
+          }
+          mov prev.16b, v_zero.16b;
+          prev_is_ascii = 1;
+        }
+        non_ascii_streak = 0;
+        i += 64;
+        continue;
+      }
+
+      // Non-ASCII 64B block: run NEON Keiser/Lemire!
+      ldr c0, [src.ptr + i];
+      ldr c1, [src.ptr + i + #16];
+      ldr c2, [src.ptr + i + #32];
+      ldr c3, [src.ptr + i + #48];
+      check_neon_16(c0, prev, lut_b1_hi, lut_b1_lo, lut_b2_hi, v_0f, v_df, v_ef, err_acc);
+      check_neon_16(c1, c0, lut_b1_hi, lut_b1_lo, lut_b2_hi, v_0f, v_df, v_ef, err_acc);
+      check_neon_16(c2, c1, lut_b1_hi, lut_b1_lo, lut_b2_hi, v_0f, v_df, v_ef, err_acc);
+      check_neon_16(c3, c2, lut_b1_hi, lut_b1_lo, lut_b2_hi, v_0f, v_df, v_ef, err_acc);
+      mov prev.16b, c3.16b;
+      prev_is_ascii = 0;
+      non_ascii_streak += 1;
+      i += 64;
+      batch += 1;
+      if batch == 32 {
+        str err_acc, [scratch.ptr];
+        lease bad_b: u64 = load_u64_le(scratch, 0) | load_u64_le(scratch, 8);
+        if bad_b != 0 {
+          scratch[0] = 1;
+          return blk_start;
+        }
+        blk_start = i;
+        batch = 0;
+      }
+    }
+
+    if batch > 0 || prev_is_ascii == 0 {
+      str err_acc, [scratch.ptr];
+      lease bad_end: u64 = load_u64_le(scratch, 0) | load_u64_le(scratch, 8);
+      if bad_end != 0 {
+        scratch[0] = 1;
+        return blk_start;
+      }
+    }
+    if i == n {
+      if prev_is_ascii == 0 && i >= 3 {
+        if src[i - 1] >= 192 || src[i - 2] >= 224 || src[i - 3] >= 240 {
+          scratch[0] = 1;
+          return i;
+        }
+      }
+      scratch[0] = 0;
+      return n;
+    }
+    scratch[0] = 1;
+    return i;
+  }
+  return i;
+}
+
+// Fast ARM64 NEON validate-with-errors using a 16-byte caller-supplied stack scratch buffer.
+export proc mw_utf8_validate_with_errors_neon(src: slice<u8>, scratch: mut slice<u8>) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  if scratch.len >= 16 {
+    lease pos: u64 = 0;
+    if n >= 64 {
+      pos = scan_ascii_neon(src, scratch);
+      if pos == n {
+        return n;
+      }
+    }
+    if n - pos >= 64 {
+      lease res: u64 = neon_validate_leaf(src, pos, scratch);
+      if res == n && scratch[0] == 0 {
+        return n;
+      }
+      return rewind_and_validate(src, res);
+    }
+    return validate_scalar_from(src, pos);
+  }
+  lease pos2: u64 = scan_ascii_64(src, 0);
+  if pos2 == n {
+    return pos2;
+  }
+  return validate_scalar_from(src, pos2);
+}
+
+// Fast ARM64 NEON boolean UTF-8 validator using a 16-byte caller-supplied stack scratch buffer.
+export proc mw_utf8_validate_neon(src: slice<u8>, scratch: mut slice<u8>) -> u64 {
+  lease res: u64 = mw_utf8_validate_with_errors_neon(src, scratch);
+  if res == src.len {
+    return 1;
+  }
+  return 0;
+}
+
+// Standard 1-slice ARM64 tier for `mallow pack` (64 B/iter SWAR ASCII + exact RFC 3629 validator).
+export proc mw_utf8_validate_with_errors_arm64(src: slice<u8>) -> u64
+ensures ret <= src.len
+{
+  lease pos: u64 = scan_ascii_64(src, 0);
+  if pos == src.len {
+    return pos;
+  }
+  return validate_scalar_from(src, pos);
+}
+
+// Standard 1-slice ARM64 tier for `mallow pack`.
+export proc mw_utf8_validate_arm64(src: slice<u8>) -> u64 {
+  lease res: u64 = mw_utf8_validate_with_errors_arm64(src);
+  if res == src.len {
+    return 1;
+  }
+  return 0;
+}

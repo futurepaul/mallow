@@ -1,0 +1,103 @@
+// Mallow Stdlib (`pkg/utf8` — Portable Scalar / SWAR Reference Tier):
+// RFC 3629 UTF-8 validation matching `simdutf::validate_utf8` and
+// `simdutf::validate_utf8_with_errors` semantics across x86_64, arm64, and wasm32.
+// 0 unsafe, 100% bounds-elided, Lean-certified ELF64 / Mach-O64 / Wasm32.
+
+target x86_64, arm64, wasm32;
+
+const ASCII_HI_MASK: u64 = 9259542123273814144;
+
+// Validate UTF-8 starting at byte offset `start`, returning `src.len` if valid
+// or the exact 0-based byte offset of the first invalid sequence.
+proc validate_from(src: slice<u8>, start: u64) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  lease pos: u64 = start;
+  if pos > n {
+    return n;
+  }
+  lease hi_mask: u64 = ASCII_HI_MASK;
+  while pos < n {
+    lease rem: u64 = n - pos;
+    if rem >= 16 {
+      lease w0: u64 = load_u64_le(src, pos);
+      lease w1: u64 = load_u64_le(src, pos + 8);
+      if ((w0 | w1) & hi_mask) == 0 {
+        pos += 16;
+        continue;
+      }
+    }
+    lease b0: u8 = src[pos];
+    if b0 < 128 {
+      pos += 1;
+      continue;
+    }
+    // 0x80..0xBF unexpected continuation; 0xC0..0xC1 overlong 2-byte lead.
+    if b0 < 194 {
+      return pos;
+    }
+    // 2-byte sequence: C2..DF + 80..BF.
+    if b0 < 224 {
+      if rem >= 2 {
+        lease b1: u8 = src[pos + 1];
+        if (b1 & 192) == 128 {
+          pos += 2;
+          continue;
+        }
+      }
+      return pos;
+    }
+    // 3-byte sequence: E0 A0..BF, E1..EC 80..BF, ED 80..9F, EE..EF 80..BF + 80..BF.
+    if b0 < 240 {
+      if rem >= 3 {
+        lease b1: u8 = src[pos + 1];
+        lease b2: u8 = src[pos + 2];
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+          if (b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160) {
+            return pos;
+          }
+          pos += 3;
+          continue;
+        }
+      }
+      return pos;
+    }
+    // 4-byte sequence: F0 90..BF, F1..F3 80..BF, F4 80..8F + 80..BF + 80..BF.
+    if b0 <= 244 {
+      if rem >= 4 {
+        lease b1: u8 = src[pos + 1];
+        lease b2: u8 = src[pos + 2];
+        lease b3: u8 = src[pos + 3];
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+          if (b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144) {
+            return pos;
+          }
+          pos += 4;
+          continue;
+        }
+      }
+      return pos;
+    }
+    // 0xF5..0xFF: > U+10FFFF or invalid header bits.
+    return pos;
+  }
+  return n;
+}
+
+// Return `src.len` if `src` is valid RFC 3629 UTF-8, or exact 0-based byte offset
+// of the first invalid sequence (matching `simdutf::validate_utf8_with_errors`).
+export proc mw_utf8_validate_with_errors_scalar(src: slice<u8>) -> u64
+ensures ret <= src.len
+{
+  return validate_from(src, 0);
+}
+
+// Return `1` if `src` is valid RFC 3629 UTF-8, else `0`.
+export proc mw_utf8_validate_scalar(src: slice<u8>) -> u64 {
+  lease res: u64 = validate_from(src, 0);
+  if res == src.len {
+    return 1;
+  }
+  return 0;
+}

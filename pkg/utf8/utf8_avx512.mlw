@@ -1,0 +1,660 @@
+// Mallow Stdlib (`pkg/utf8` — AVX-512F + AVX-512BW + AVX-512VL tier):
+// Lean-certified RFC 3629 UTF-8 validation using:
+//   - 256 B/iter (4x64B) EVEX.512 ZMM ASCII fast-path (`vmovdqu8` + `vpord`)
+//   - 256 B/iter (4x64B) pure 512-bit ZMM Keiser/Lemire 5-LUT lookup algorithm
+//     (zero YMM extraction inside the hot loop!)
+//   - `prefix_mask` + `vmovdqu8 {km} {z}` masked 1..63 B zero-padded tail validation
+//   - Cold-path rewind for exact error offset matching `simdutf::validate_utf8_with_errors`
+// 0 unsafe, 100% bounds-elided, direct Lean-verified ELF64 emission.
+
+target x86_64(+avx2, +bmi2, +avx512f, +avx512bw, +avx512vl);
+
+// 64-byte aligned ZMM LUT tables (16B table repeated across all four 128-bit lanes):
+//   +0:   byte_1_high[prev1 >> 4]
+//   +64:  byte_1_low[prev1 & 0x0F]
+//   +128: byte_2_high[curr >> 4]
+//   +192: 0x0F splat
+//   +256: ge_e0[p2 >> 4] (0xFF iff nibble >= 14, i.e., p2 >= 0xE0)
+//   +320: ge_f0[p3 >> 4] (0xFF iff nibble == 15, i.e., p3 >= 0xF0)
+rodata utf8_avx512_luts align(64) {
+  comptime for lane in range(0, 4) {
+    emit u8(2);
+    emit u8(2);
+    emit u8(2);
+    emit u8(2);
+    emit u8(2);
+    emit u8(2);
+    emit u8(2);
+    emit u8(2);
+    emit u8(1);
+    emit u8(1);
+    emit u8(1);
+    emit u8(1);
+    emit u8(160);
+    emit u8(128);
+    emit u8(148);
+    emit u8(200);
+  }
+  comptime for lane in range(0, 4) {
+    emit u8(231);
+    emit u8(163);
+    emit u8(131);
+    emit u8(131);
+    emit u8(139);
+    emit u8(203);
+    emit u8(203);
+    emit u8(203);
+    emit u8(203);
+    emit u8(203);
+    emit u8(203);
+    emit u8(203);
+    emit u8(203);
+    emit u8(219);
+    emit u8(203);
+    emit u8(203);
+  }
+  comptime for lane in range(0, 4) {
+    emit u8(128);
+    emit u8(128);
+    emit u8(128);
+    emit u8(128);
+    emit u8(128);
+    emit u8(128);
+    emit u8(128);
+    emit u8(128);
+    emit u8(103);
+    emit u8(47);
+    emit u8(59);
+    emit u8(59);
+    emit u8(128);
+    emit u8(128);
+    emit u8(128);
+    emit u8(128);
+  }
+  comptime for k in range(0, 64) {
+    emit u8(15);
+  }
+  comptime for lane in range(0, 4) {
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(255);
+    emit u8(255);
+  }
+  comptime for lane in range(0, 4) {
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(0);
+    emit u8(255);
+  }
+}
+
+// Rewind at least 1 byte (up to 4 bytes total) from `at` so we land on a
+// leading byte strictly before `at`, then validate scalar to pinpoint the exact error offset.
+proc rewind_and_validate(src: slice<u8>, at: u64) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  lease pos: u64 = at;
+  if pos > n {
+    pos = n;
+  }
+  if n == 0 {
+    return 0;
+  }
+  if pos > 0 {
+    pos -= 1;
+    lease steps: u64 = 0;
+    while pos > 0 && steps < 3 {
+      lease c: u8 = src[pos];
+      if (c & 192) != 128 {
+        break;
+      }
+      pos -= 1;
+      steps += 1;
+    }
+  }
+  while pos < n {
+    lease r: u64 = n - pos;
+    lease b0: u8 = src[pos];
+    if b0 < 128 {
+      pos += 1;
+      continue;
+    }
+    if b0 < 194 {
+      return pos;
+    }
+    if b0 < 224 {
+      if r >= 2 {
+        lease b1: u8 = src[pos + 1];
+        if (b1 & 192) == 128 {
+          pos += 2;
+          continue;
+        }
+      }
+      return pos;
+    }
+    if b0 < 240 {
+      if r >= 3 {
+        lease b1: u8 = src[pos + 1];
+        lease b2: u8 = src[pos + 2];
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+          if (b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160) {
+            return pos;
+          }
+          pos += 3;
+          continue;
+        }
+      }
+      return pos;
+    }
+    if b0 <= 244 {
+      if r >= 4 {
+        lease b1: u8 = src[pos + 1];
+        lease b2: u8 = src[pos + 2];
+        lease b3: u8 = src[pos + 3];
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+          if (b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144) {
+            return pos;
+          }
+          pos += 4;
+          continue;
+        }
+      }
+      return pos;
+    }
+    return pos;
+  }
+  return n;
+}
+
+inline proc ends_incomplete_3(src: slice<u8>, i: u64) -> u64 {
+  if i >= 3 && i <= src.len {
+    if src[i - 1] >= 192 || src[i - 2] >= 224 || src[i - 3] >= 240 {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Pure 512-bit ZMM Keiser/Lemire check over 64 bytes (v, p1, p2, p3), ORing errors into `z_err`.
+inline proc check_zmm_chunk(
+  v: v512,
+  p1: v512,
+  p2: v512,
+  p3: v512,
+  z_b1_hi: v512,
+  z_b1_lo: v512,
+  z_b2_hi: v512,
+  z_0f: v512,
+  z_ge_e0: v512,
+  z_ge_f0: v512,
+  mut z_err: v512,
+) {
+  lease t0: v512;
+  lease t1: v512;
+  lease t2: v512;
+  vpsrld t0, p1, 4;
+  vpandd t0, t0, z_0f;
+  vpandd t1, p1, z_0f;
+  vpsrld t2, v, 4;
+  vpandd t2, t2, z_0f;
+  vpshufb t0, z_b1_hi, t0;
+  vpshufb t1, z_b1_lo, t1;
+  vpshufb t2, z_b2_hi, t2;
+  vpandd t0, t0, t1;
+  vpandd t0, t0, t2;
+  vpsrld t1, p2, 4;
+  vpandd t1, t1, z_0f;
+  vpsrld t2, p3, 4;
+  vpandd t2, t2, z_0f;
+  vpshufb t1, z_ge_e0, t1;
+  vpshufb t2, z_ge_f0, t2;
+  vpord t1, t1, t2;
+  vpaddb t0, t0, t1;
+  vpord z_err, z_err, t0;
+}
+
+// Validate a 64-byte ZMM block `z_cur` given its preceding 32-byte YMM block `y_prev`,
+// using the lower 256-bit halves of the already-loaded ZMM LUTs. Returns 0 if valid, nonzero on error.
+inline proc check_zmm_with_prev(
+  z_cur: v512,
+  y_prev: v256,
+  z_b1_hi: v512,
+  z_b1_lo: v512,
+  z_b2_hi: v512,
+  z_0f: v512,
+  z_ge_e0: v512,
+  z_ge_f0: v512,
+) -> u32 {
+  lease y_hi: v256;
+  lease tmp: v256;
+  lease p1: v256;
+  lease p2: v256;
+  lease p3: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease t2: v256;
+  lease err: v256;
+  lease y_zero: v256;
+  vpxor y_zero, y_zero, y_zero;
+
+  // Low 32 bytes: ymm(z_cur) preceded by y_prev.
+  vperm2i128 tmp, y_prev, ymm (z_cur), 33;
+  vpalignr p1, ymm (z_cur), tmp, 15;
+  vpalignr p2, ymm (z_cur), tmp, 14;
+  vpalignr p3, ymm (z_cur), tmp, 13;
+  vpsrld t0, p1, 4;
+  vpand t0, t0, ymm (z_0f);
+  vpand t1, p1, ymm (z_0f);
+  vpsrld t2, ymm (z_cur), 4;
+  vpand t2, t2, ymm (z_0f);
+  vpshufb t0, ymm (z_b1_hi), t0;
+  vpshufb t1, ymm (z_b1_lo), t1;
+  vpshufb t2, ymm (z_b2_hi), t2;
+  vpand t0, t0, t1;
+  vpand t0, t0, t2;
+  vpsrld t1, p2, 4;
+  vpand t1, t1, ymm (z_0f);
+  vpsrld t2, p3, 4;
+  vpand t2, t2, ymm (z_0f);
+  vpshufb t1, ymm (z_ge_e0), t1;
+  vpshufb t2, ymm (z_ge_f0), t2;
+  vpor t1, t1, t2;
+  vpaddb err, t0, t1;
+
+  // High 32 bytes: y_hi preceded by ymm(z_cur).
+  vextracti64x4 y_hi, z_cur, 1;
+  vperm2i128 tmp, ymm (z_cur), y_hi, 33;
+  vpalignr p1, y_hi, tmp, 15;
+  vpalignr p2, y_hi, tmp, 14;
+  vpalignr p3, y_hi, tmp, 13;
+  vpsrld t0, p1, 4;
+  vpand t0, t0, ymm (z_0f);
+  vpand t1, p1, ymm (z_0f);
+  vpsrld t2, y_hi, 4;
+  vpand t2, t2, ymm (z_0f);
+  vpshufb t0, ymm (z_b1_hi), t0;
+  vpshufb t1, ymm (z_b1_lo), t1;
+  vpshufb t2, ymm (z_b2_hi), t2;
+  vpand t0, t0, t1;
+  vpand t0, t0, t2;
+  vpsrld t1, p2, 4;
+  vpand t1, t1, ymm (z_0f);
+  vpsrld t2, p3, 4;
+  vpand t2, t2, ymm (z_0f);
+  vpshufb t1, ymm (z_ge_e0), t1;
+  vpshufb t2, ymm (z_ge_f0), t2;
+  vpor t1, t1, t2;
+  vpaddb t0, t0, t1;
+  vpor err, err, t0;
+
+  vpcmpeqb err, err, y_zero;
+  lease ok_m: u32 = 0;
+  vpmovmskb ok_m, err;
+  return ok_m ^ 4294967295;
+}
+
+// Return `src.len` if valid UTF-8, or exact 0-based byte offset of first invalid sequence.
+export proc mw_utf8_validate_with_errors_avx512(src: slice<u8>) -> u64
+ensures ret <= src.len
+{
+  lease n: u64 = src.len;
+  if n == 0 {
+    return 0;
+  }
+  lease i: u64 = 0;
+  lease z0: v512;
+  lease z1: v512;
+  lease z2: v512;
+  lease z3: v512;
+  lease z4: v512;
+  lease z5: v512;
+  lease z6: v512;
+  lease z7: v512;
+  lease h0: v256;
+
+  // Fast pure-ASCII preamble: 512 B/iter EVEX.512 ZMM (8x64B loads, 1 mask check per 512B).
+  loop {
+    if i >= n {
+      vzeroupper;
+      return n;
+    }
+    lease rem512: u64 = n - i;
+    if rem512 < 512 {
+      break;
+    }
+    vmovdqu8 z0, [src.ptr + i];
+    vmovdqu8 z1, [src.ptr + i + 64];
+    vmovdqu8 z2, [src.ptr + i + 128];
+    vmovdqu8 z3, [src.ptr + i + 192];
+    vmovdqu8 z4, [src.ptr + i + 256];
+    vmovdqu8 z5, [src.ptr + i + 320];
+    vmovdqu8 z6, [src.ptr + i + 384];
+    vmovdqu8 z7, [src.ptr + i + 448];
+    vpord z0, z0, z1;
+    vpord z2, z2, z3;
+    vpord z4, z4, z5;
+    vpord z6, z6, z7;
+    vpord z0, z0, z2;
+    vpord z4, z4, z6;
+    vpord z0, z0, z4;
+    vextracti64x4 h0, z0, 1;
+    vpor h0, h0, ymm (z0);
+    lease m512: u32 = 0;
+    vpmovmskb m512, h0;
+    if m512 != 0 {
+      break;
+    }
+    i += 512;
+  }
+
+  // Fast 64 B/iter pure-ASCII scan (handles 64..511 B ASCII inputs directly!).
+  loop {
+    if i >= n {
+      vzeroupper;
+      return n;
+    }
+    lease rem64: u64 = n - i;
+    if rem64 < 64 {
+      break;
+    }
+    vmovdqu8 z0, [src.ptr + i];
+    vextracti64x4 h0, z0, 1;
+    vpor h0, h0, ymm (z0);
+    lease m64: u32 = 0;
+    vpmovmskb m64, h0;
+    if m64 != 0 {
+      break;
+    }
+    i += 64;
+  }
+
+  // Masked 1..63 B pure-ASCII tail fast-exit (zero scalar loop for short ASCII strings!).
+  if i < n {
+    lease rem_t: u64 = n - i;
+    if rem_t < 64 {
+      lease km: mask;
+      prefix_mask km, rem_t;
+      vmovdqu8 z0 {km} {z}, [src.ptr + i];
+      vextracti64x4 h0, z0, 1;
+      vpor h0, h0, ymm (z0);
+      lease mt: u32 = 0;
+      vpmovmskb mt, h0;
+      if mt == 0 {
+        vzeroupper;
+        return n;
+      }
+      // Non-ASCII in short tail (< 64B after pure-ASCII prefix): load LUTs & validate in SIMD!
+      lease pl_s = &utf8_avx512_luts;
+      lease sb1_hi: v512;
+      lease sb1_lo: v512;
+      lease sb2_hi: v512;
+      lease s0f: v512;
+      lease sge_e0: v512;
+      lease sge_f0: v512;
+      vmovdqa64 sb1_hi, [pl_s];
+      vmovdqa64 sb1_lo, [pl_s + 64];
+      vmovdqa64 sb2_hi, [pl_s + 128];
+      vmovdqa64 s0f, [pl_s + 192];
+      vmovdqa64 sge_e0, [pl_s + 256];
+      vmovdqa64 sge_f0, [pl_s + 320];
+      lease yz_s: v256;
+      vpxor yz_s, yz_s, yz_s;
+      lease bad_s: u32 = check_zmm_with_prev(z0, yz_s, sb1_hi, sb1_lo, sb2_hi, s0f, sge_e0, sge_f0);
+      vzeroupper;
+      if bad_s == 0 {
+        return n;
+      }
+      return rewind_and_validate(src, i);
+    }
+  }
+
+  // Non-ASCII encountered with `n - i >= 64`! Load ZMM LUTs once.
+  lease pl = &utf8_avx512_luts;
+  lease z_b1_hi: v512;
+  lease z_b1_lo: v512;
+  lease z_b2_hi: v512;
+  lease z_0f: v512;
+  lease z_ge_e0: v512;
+  lease z_ge_f0: v512;
+  lease z_err: v512;
+  lease y_zero: v256;
+  vmovdqa64 z_b1_hi, [pl];
+  vmovdqa64 z_b1_lo, [pl + 64];
+  vmovdqa64 z_b2_hi, [pl + 128];
+  vmovdqa64 z_0f, [pl + 192];
+  vmovdqa64 z_ge_e0, [pl + 256];
+  vmovdqa64 z_ge_f0, [pl + 320];
+  vpxord z_err, z_err, z_err;
+  vpxor y_zero, y_zero, y_zero;
+
+  lease prev_non_ascii: u64 = 0;
+  lease non_ascii_streak: u64 = 0;
+  lease batch: u64 = 0;
+
+  // Handle `i == 0` first 64B block with zero prev so `i >= 64` thereafter.
+  if i == 0 && n >= 64 {
+    vmovdqu8 z0, [src.ptr];
+    lease bad0: u32 = check_zmm_with_prev(z0, y_zero, z_b1_hi, z_b1_lo, z_b2_hi, z_0f, z_ge_e0, z_ge_f0);
+    if bad0 != 0 {
+      vzeroupper;
+      return rewind_and_validate(src, 0);
+    }
+    i = 64;
+    if i == n {
+      vzeroupper;
+      if ends_incomplete_3(src, n) != 0 {
+        return rewind_and_validate(src, n);
+      }
+      return n;
+    }
+    prev_non_ascii = 1;
+    non_ascii_streak = 1;
+  }
+
+  lease blk_start: u64 = i;
+
+  // Main adaptive ZMM loop:
+  //   - Path A (dense UTF-8 burst): once 2 consecutive non-ASCII 64B blocks are seen, run up to
+  //     16 x 256 B = 4 KB of pure 512-bit ZMM Keiser/Lemire with ZERO ASCII checks & ONE z_err check!
+  //   - Path B (mixed / Western European): check 64 B at a time reusing already-loaded `z0`, skipping
+  //     all pure-ASCII 64 B blocks and deferring `z_err` extraction to 64-block (4 KB+) checkpoints!
+  loop {
+    if i >= n {
+      break;
+    }
+    lease rem: u64 = n - i;
+    if non_ascii_streak >= 2 && rem >= 256 {
+      lease burst: u64 = 0;
+      while burst < 16 && i < n {
+        lease br: u64 = n - i;
+        if br < 256 {
+          break;
+        }
+        if i >= 3 {
+          lease j: u64 = i - 3;
+          if j < n {
+            lease rj: u64 = n - j;
+            if rj >= 259 {
+              vmovdqu8 z0, [src.ptr + j + 3];
+              vmovdqu8 z1, [src.ptr + j + 2];
+              vmovdqu8 z2, [src.ptr + j + 1];
+              vmovdqu8 z3, [src.ptr + j];
+              check_zmm_chunk(z0, z1, z2, z3, z_b1_hi, z_b1_lo, z_b2_hi, z_0f, z_ge_e0, z_ge_f0, z_err);
+
+              vmovdqu8 z0, [src.ptr + j + 67];
+              vmovdqu8 z1, [src.ptr + j + 66];
+              vmovdqu8 z2, [src.ptr + j + 65];
+              vmovdqu8 z3, [src.ptr + j + 64];
+              check_zmm_chunk(z0, z1, z2, z3, z_b1_hi, z_b1_lo, z_b2_hi, z_0f, z_ge_e0, z_ge_f0, z_err);
+
+              vmovdqu8 z0, [src.ptr + j + 131];
+              vmovdqu8 z1, [src.ptr + j + 130];
+              vmovdqu8 z2, [src.ptr + j + 129];
+              vmovdqu8 z3, [src.ptr + j + 128];
+              check_zmm_chunk(z0, z1, z2, z3, z_b1_hi, z_b1_lo, z_b2_hi, z_0f, z_ge_e0, z_ge_f0, z_err);
+
+              vmovdqu8 z0, [src.ptr + j + 195];
+              vmovdqu8 z1, [src.ptr + j + 194];
+              vmovdqu8 z2, [src.ptr + j + 193];
+              vmovdqu8 z3, [src.ptr + j + 192];
+              check_zmm_chunk(z0, z1, z2, z3, z_b1_hi, z_b1_lo, z_b2_hi, z_0f, z_ge_e0, z_ge_f0, z_err);
+
+              i += 256;
+              burst += 1;
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      vextracti64x4 h0, z_err, 1;
+      vpor h0, h0, ymm (z_err);
+      vpcmpeqb h0, h0, y_zero;
+      lease ok_b: u32 = 0;
+      vpmovmskb ok_b, h0;
+      if ok_b != 4294967295 {
+        vzeroupper;
+        return rewind_and_validate(src, blk_start);
+      }
+      blk_start = i;
+      prev_non_ascii = 1;
+      non_ascii_streak = 1;
+      batch = 0;
+      continue;
+    }
+
+    if rem < 64 {
+      break;
+    }
+    // Adaptive 64B probe (reuses loaded `z0` when non-ASCII!).
+    vmovdqu8 z0, [src.ptr + i];
+    vextracti64x4 h0, z0, 1;
+    vpor h0, h0, ymm (z0);
+    lease ma: u32 = 0;
+    vpmovmskb ma, h0;
+    if ma == 0 {
+      if prev_non_ascii != 0 {
+        if ends_incomplete_3(src, i) != 0 {
+          vzeroupper;
+          return rewind_and_validate(src, blk_start);
+        }
+        prev_non_ascii = 0;
+      }
+      non_ascii_streak = 0;
+      i += 64;
+      continue;
+    }
+
+    // Non-ASCII 64B block: reuse already-loaded `z0`!
+    if i >= 3 {
+      lease j64: u64 = i - 3;
+      if j64 < n {
+        lease rj64: u64 = n - j64;
+        if rj64 >= 67 {
+          vmovdqu8 z1, [src.ptr + j64 + 2];
+          vmovdqu8 z2, [src.ptr + j64 + 1];
+          vmovdqu8 z3, [src.ptr + j64];
+          check_zmm_chunk(z0, z1, z2, z3, z_b1_hi, z_b1_lo, z_b2_hi, z_0f, z_ge_e0, z_ge_f0, z_err);
+          i += 64;
+          prev_non_ascii = 1;
+          non_ascii_streak += 1;
+          batch += 1;
+          if batch >= 64 {
+            vextracti64x4 h0, z_err, 1;
+            vpor h0, h0, ymm (z_err);
+            vpcmpeqb h0, h0, y_zero;
+            lease ok_m: u32 = 0;
+            vpmovmskb ok_m, h0;
+            if ok_m != 4294967295 {
+              vzeroupper;
+              return rewind_and_validate(src, blk_start);
+            }
+            blk_start = i;
+            batch = 0;
+          }
+          continue;
+        }
+      }
+    }
+    break;
+  }
+
+  // Final deferred `z_err` check for any unchecked blocks since `blk_start`.
+  if batch > 0 {
+    vextracti64x4 h0, z_err, 1;
+    vpor h0, h0, ymm (z_err);
+    vpcmpeqb h0, h0, y_zero;
+    lease ok_end: u32 = 0;
+    vpmovmskb ok_end, h0;
+    if ok_end != 4294967295 {
+      vzeroupper;
+      return rewind_and_validate(src, blk_start);
+    }
+  }
+
+  // Final tail (0..63 bytes): masked zero-padded ZMM check + prev carry!
+  if i < n {
+    lease rem_f: u64 = n - i;
+    if rem_f < 64 {
+      lease km2: mask;
+      prefix_mask km2, rem_f;
+      vmovdqu8 z0 {km2} {z}, [src.ptr + i];
+      if i >= 32 {
+        lease prev_off: u64 = i - 32;
+        if prev_off < n {
+          lease rp: u64 = n - prev_off;
+          if rp >= 32 {
+            vmovdqu h0, [src.ptr + prev_off];
+            lease bad_f: u32 = check_zmm_with_prev(z0, h0, z_b1_hi, z_b1_lo, z_b2_hi, z_0f, z_ge_e0, z_ge_f0);
+            vzeroupper;
+            if bad_f == 0 {
+              return n;
+            }
+            return rewind_and_validate(src, i);
+          }
+        }
+      }
+    }
+    vzeroupper;
+    return rewind_and_validate(src, i);
+  }
+  vzeroupper;
+  if prev_non_ascii != 0 && ends_incomplete_3(src, i) != 0 {
+    return rewind_and_validate(src, i);
+  }
+  return n;
+}
+
+// Return `1` if `src` is valid RFC 3629 UTF-8, else `0`.
+export proc mw_utf8_validate_avx512(src: slice<u8>) -> u64 {
+  lease res: u64 = mw_utf8_validate_with_errors_avx512(src);
+  if res == src.len {
+    return 1;
+  }
+  return 0;
+}

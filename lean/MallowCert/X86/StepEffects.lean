@@ -195,19 +195,19 @@ theorem stepEffects_sound (ins : Insn) (family : ins.stepFamily = .effects) : St
           rw [hrc] at hcap
           rcases hcap with ⟨_, r2, hr2, _, hb, _, _, hw, _⟩
           exact hSubmitCase rid ⟨r2, hr2, hb, hw rfl⟩ hchk
-      | sliceRegion rid _ _ wr =>
+      | sliceRegion rid _ _ wr _ =>
           cases wr
           · simp [hrc] at hchk
           simp only [hrc] at hchk
           rw [hrc] at hcap
-          rcases hcap with ⟨_, _, _, r2, hr2, _, hb, _, _, hw, _⟩
+          rcases hcap with ⟨_, _, _, r2, hr2, _, hb, _, _, hw, _, _⟩
           exact hSubmitCase rid ⟨r2, hr2, hb, hw rfl⟩ hchk
   | ioReclaim r =>
       rw [h_ins] at hchk
       have hcap := hs.regCaps r
       have hReclaimCase : ∀ (rid : RegionId),
           (rid < cert.maxRid ∧ ∃ reg, s.mem.regions rid = some reg ∧ reg.alive = true ∧
-            s.regs.get r = reg.base ∧ reg.base.toNat + reg.len < 2^64 ∧ reg.writable = true) →
+            s.regs.get r = reg.base ∧ reg.base.toNat + reg.span < 2^64 ∧ reg.writable = true) →
           (if !abs.pending.contains rid then false else
             match cert.invs[s.pc + 1]? with
             | none => false
@@ -258,12 +258,12 @@ theorem stepEffects_sound (ins : Insn) (family : ins.stepFamily = .effects) : St
           rw [hrc] at hcap
           rcases hcap with ⟨h1, rg, h2, h3, h4, _, h5, hw, _⟩
           exact hReclaimCase rid ⟨h1, rg, h2, h3, h4, h5, hw rfl⟩ hchk
-      | sliceRegion rid _ _ wr =>
+      | sliceRegion rid _ _ wr _ =>
           cases wr
           · simp [hrc] at hchk
           simp only [hrc] at hchk
           rw [hrc] at hcap
-          rcases hcap with ⟨h1, _, _, rg, h2, h3, h4, _, h5, hw, _⟩
+          rcases hcap with ⟨h1, _, _, rg, h2, h3, h4, _, h5, hw, _, _⟩
           exact hReclaimCase rid ⟨h1, rg, h2, h3, h4, h5, hw rfl⟩ hchk
   | trap => trivial
   | ret =>

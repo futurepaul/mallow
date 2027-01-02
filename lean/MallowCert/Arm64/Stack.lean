@@ -94,6 +94,7 @@ theorem ro_stack (wf : MemWF im) (h : ReadOnly im e s.bytes im.shared)
     ReadOnly im e (s.store pos n v).bytes im.shared := by
   intro r hr hw i hi₁ hi₂ fixed
   have sep := (wf.2.2.2 r hr).2
+  have hsp := r.len_le_span
   simp [State.store, show ¬ (pos ≤ i ∧ i < pos+n) by omega, h r hr hw i hi₁ hi₂ fixed]
 
 def pushPair (p : Arm64Policy) (a : Abs) (u v : R) : Option Abs := do
@@ -217,8 +218,8 @@ theorem adjust_sound (he : Entry p im e) (h : Holds im e ν a s)
 theorem separated {rs : List Region} {r t : Region}
     (hw : r.writable = true) (ht : t.writable = false)
     (hp : rs.Pairwise Region.separated) (hr : r ∈ rs) (hm : t ∈ rs)
-    (nr : 0 < r.len) (nt : 0 < t.len) :
-    r.base.toNat + r.len ≤ t.base.toNat ∨ t.base.toNat + t.len ≤ r.base.toNat := by
+    (nr : 0 < r.span) (nt : 0 < t.span) :
+    r.base.toNat + r.span ≤ t.base.toNat ∨ t.base.toNat + t.span ≤ r.base.toNat := by
   induction rs with
   | nil => contradiction
   | cons x xs ih =>
@@ -293,6 +294,7 @@ theorem Holds.store {pos n v pl} (h : Holds im e ν a s) (wf : MemWF im)
     · intro t ht wt i il iu fixed
       have miss : ¬ (pos ≤ i ∧ i < pos+n) := by
         intro hit
+        have hsp_t := t.len_le_span
         have := separated (hw rfl).1 wt wf.2.2.1 hr ht (by omega) (by omega)
         omega
       simp [State.store,miss,h.ro t ht wt i il iu fixed]

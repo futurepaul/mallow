@@ -44,7 +44,7 @@ def Borrow (p : Arm64Policy) (a : Abs) (q : ProcGrant) : Prop :=
   a.depth + q.stackBytes ≤ p.stackBytes ∧
   (∀ arg ∈ q.args, arg.1+arg.2 ≤ a.locals ∧ hasInit a arg.1 arg.2 = true) ∧
   (∀ l ∈ q.slices, ∃ r ∈ p.slices, argVal a l.base = .ref r.base.id ∧ argVal a l.count = .ref r.count.id ∧
-      r.stride = l.stride ∧ (l.write = true → r.write = true)) ∧
+      r.stride = l.stride ∧ (l.write = true → r.write = true) ∧ (l.guarded = true → r.guarded = true)) ∧
   (∀ l ∈ q.ptrs, ∃ r ∈ p.ptrs, argVal a l.base = .ref r.base.id ∧ r.size = l.size ∧ (l.write = true → r.write = true)) ∧
   ∀ l ∈ handles q.slices q.ptrs, ∀ r ∈ handles q.slices q.ptrs,
     l.1 ≠ r.1 → (l.2 = true ∨ r.2 = true) →
@@ -107,11 +107,11 @@ theorem borrow_sound (he : Entry p im e) (h : Holds im e ν a s)
     rw [(fwd ns h₁).2,(fwd nt h₂).2]
     exact he.distinct x hx y hy neq w
   · intro l hl
-    obtain ⟨r,hr,rb,rc,stride,wr⟩ := ss l hl
-    obtain ⟨nb,nc,hc',g,hg,base,len,live,free,perm⟩ := he.slices r hr
+    obtain ⟨r,hr,rb,rc,stride,wr,gd⟩ := ss l hl
+    obtain ⟨nb,nc,hc',g,hg,base,len,live,free,perm,guardH⟩ := he.slices r hr
     refine ⟨(fwd nb rb).1,(fwd nc rc).1,?_⟩
     rw [(fwd nb rb).2,(fwd nc rc).2,← stride]
-    exact ⟨hc',g,hg,base,len,live,free,perm ∘ wr⟩
+    exact ⟨hc',g,hg,base,len,live,free,perm ∘ wr,guardH ∘ gd⟩
   · intro arg ha
     obtain ⟨fit,init⟩ := args arg ha
     have := he.stack.2.1

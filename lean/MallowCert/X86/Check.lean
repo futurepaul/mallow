@@ -320,7 +320,7 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
             let ridOpt : Option RegionId :=
               match abs.regCaps r with
               -- Ownership changes require a unique base, even for empty buffers.
-              | .ptrRegion rid _ true _ | .sliceRegion rid _ _ true => some rid
+              | .ptrRegion rid _ true _ | .sliceRegion rid _ _ true _ => some rid
               | _ => none
             match ridOpt with
             | none => false
@@ -333,7 +333,7 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
             let ridOpt : Option RegionId :=
               match abs.regCaps r with
               -- Ownership changes require a unique base, even for empty buffers.
-              | .ptrRegion rid _ true _ | .sliceRegion rid _ _ true => some rid
+              | .ptrRegion rid _ true _ | .sliceRegion rid _ _ true _ => some rid
               | _ => none
             match ridOpt with
             | none => false
@@ -398,7 +398,7 @@ private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) 
     abs.writeFresh dst iv (wordTn w) ((abs.regCaps src).derived (abs.regCaps count)) true
   let owned (r : Reg) : Option RegionId :=
     match abs.regCaps r with
-    | .ptrRegion rid _ true _ | .sliceRegion rid _ _ true => some rid
+    | .ptrRegion rid _ true _ | .sliceRegion rid _ _ true _ => some rid
     | _ => none
   match ins with
   | .assertFact _ | .nop | .storeReg .. | .storeImm .. | .arrStore .. | .vecPure | .gprToVec _

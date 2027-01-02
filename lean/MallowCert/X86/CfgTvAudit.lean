@@ -143,7 +143,7 @@ theorem rejects_lost_offset : layoutLoad 104 = false := by decide +kernel
 -- Only one byte is accessible. Inactive lanes must neither fault nor
 -- leak the previous contents of the destination into the comparison.
 private def byteTail : Bool := Id.run do
-  let buf : Region := ⟨0,1,true,false,true,fun _ => 0xff,[]⟩
+  let buf : Region := ⟨0,1,true,false,true,fun _ => 0xff,[],0⟩
   let initial : MachineState := {
     pc := 0, regs := ⟨fun _ => 0⟩, flags := {}
     mem := ⟨fun _ => some buf,0⟩, kregs := fun _ => 1

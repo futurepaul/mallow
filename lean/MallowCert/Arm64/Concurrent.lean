@@ -21,7 +21,7 @@ theorem Entry.shared_region (he : Entry p im e) {i} (h : p.shared e i = true) :
       r.base.toNat ≤ i ∧ i < r.base.toNat + r.len := by
   simp only [Arm64Policy.shared,Bool.or_eq_true,List.any_eq_true,Bool.and_eq_true,decide_eq_true_eq] at h
   rcases h with ⟨l,hl,_,span⟩ | ⟨l,hl,_,span⟩
-  · obtain ⟨_,_,_,r,hr,base,len,live,owned,_⟩ := he.slices l hl
+  · obtain ⟨_,_,_,r,hr,base,len,live,owned,_,_⟩ := he.slices l hl
     exact ⟨r,hr,live,owned,by rwa [base,len]⟩
   · obtain ⟨_,r,hr,base,len,live,owned,_⟩ := he.ptrs l hl
     exact ⟨r,hr,live,owned,by rwa [base,len]⟩
@@ -36,6 +36,7 @@ theorem Entry.private_stack (he : Entry p im e) (wf : MemWF im) : PrivateStack i
   | true =>
     obtain ⟨r,hr,_,_,lb,ub⟩ := he.shared_region h
     have := (wf.2.2.2 r hr).2
+    have := r.len_le_span
     omega
 
 /-- One unrestricted physical byte map per interference event. The image

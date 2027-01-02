@@ -24,10 +24,10 @@ def capSubsumed (srcCap tgtCap : RegCap) (ren : List (ValId × ValId)) : Bool :=
       | .ptrRegion ridS minS wrS fsS =>
           (ridS == ridT) && decide (minT ≤ minS) && (!wrT || wrS) && decide (fsS = fsT)
       | _ => false
-  | .sliceRegion ridT lenT esT wrT =>
+  | .sliceRegion ridT lenT esT wrT guardT =>
       match srcCap with
-      | .sliceRegion ridS lenS esS wrS =>
-          (ridS == ridT) && (applyRen ren lenT == lenS) && (esS == esT) && (!wrT || wrS)
+      | .sliceRegion ridS lenS esS wrS guardS =>
+          (ridS == ridT) && (applyRen ren lenT == lenS) && (esS == esT) && (!wrT || wrS) && (!guardT || guardS)
       | _ => false
 
 def flagSubsumed (srcF tgtF : FlagFact) (ren : List (ValId × ValId)) : Bool :=
@@ -331,19 +331,22 @@ theorem capSubsumed_sound {maxRid m env val srcCap tgtCap ren}
           · simp [ht] at hf
           · exact hrwr hws
       | _ => simp [capSubsumed] at hsub
-  | sliceRegion ridT lenT esT wrT =>
+  | sliceRegion ridT lenT esT wrT guardT =>
       cases srcCap with
-      | sliceRegion ridS lenS esS wrS =>
+      | sliceRegion ridS lenS esS wrS guardS =>
           simp only [capSubsumed, Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true,
             Bool.not_eq_true'] at hsub
-          rcases hsub with ⟨⟨⟨hrid, hlenV⟩, hes⟩, hwr⟩
+          rcases hsub with ⟨⟨⟨⟨hrid, hlenV⟩, hes⟩, hwr⟩, hgd⟩
           subst hrid; subst hes
-          rcases hsrc with ⟨hlt, hes1, heslt, r, hreg, halive, hbase, hlen, hnw, hrwr, hfields⟩
-          refine ⟨hlt, hes1, heslt, r, hreg, halive, hbase, ?_, hnw, fun ht => ?_, hfields⟩
+          rcases hsrc with ⟨hlt, hes1, heslt, r, hreg, halive, hbase, hlen, hnw, hrwr, hfields, hguard⟩
+          refine ⟨hlt, hes1, heslt, r, hreg, halive, hbase, ?_, hnw, fun ht => ?_, hfields, fun hg => ?_⟩
           · dsimp only; rw [hlenV]; exact hlen
           · rcases hwr with hf | hws
             · simp [ht] at hf
             · exact hrwr hws
+          · rcases hgd with hf | hgs
+            · simp [hg] at hf
+            · exact hguard hgs
       | _ => simp [capSubsumed] at hsub
 
 theorem slotsSubsumed_sound {maxRid m env ren stk ps pt}
@@ -484,12 +487,13 @@ def checkFixedAccess (a : AbsState) (index : Option Reg) (scale disp n size : Na
 theorem checkFixedAccess_sound {maxRid globals s a env index scale disp n size wr rid r}
     (hs : Satisfies maxRid globals s a env)
     (hr : s.mem.regions rid = some r) (ha : r.alive = true) (hnf : r.inFlight = false)
-    (hw : wr = false ∨ r.writable = true) (hnw : r.base.toNat + r.len < 2^64) (hlen : size ≤ r.len)
+    (hw : wr = false ∨ r.writable = true) (hnw : r.base.toNat + r.span < 2^64) (hlen : size ≤ r.len)
     (h : checkFixedAccess a index scale disp n size r.fields wr = true) :
     let offset := match (generalizing := false) index with
       | some ix => s.regs.get ix * BitVec.ofNat 64 scale
       | none => 0#64
     s.mem.canAccess rid (r.base + offset + BitVec.ofInt 64 (Int.ofNat disp)) n wr = true := by
+  have hsp : r.len ≤ r.span := r.len_le_span
   cases index <;> simp only [checkFixedAccess, Bool.and_eq_true, Bool.or_eq_true,
     Bool.not_eq_true', decide_eq_true_eq] at h ⊢
   case none =>
@@ -557,18 +561,28 @@ def checkAccessBytes (maxRid : Nat) (globals : List GlobalSpec) (abs : AbsState)
             | .ptrRegion rid minB wr fields =>
                 decide (rid < maxRid) && abs.liveRegs.contains rid && (!isWrite || wr) &&
                 checkFixedAccess abs memOp.index memOp.scale dispNat accBytes minB fields isWrite
-            | .sliceRegion rid lenVal es wr =>
+            | .sliceRegion rid lenVal es wr guarded =>
                 decide (rid < maxRid) && decide (es ≥ 1) && decide (es < 2^64) &&
                 abs.liveRegs.contains rid && (!isWrite || wr) &&
                 let needed := Core.elements (dispNat + accBytes) es
                 match memOp.index with
                 | none =>
-                    decide (needed ≤ (abs.getInterval lenVal).lo.toNat)
+                    decide (needed ≤ (abs.getInterval lenVal).lo.toNat) ||
+                    (guarded && decide (needed ≤ 2^32))
                 | some ix =>
-                    (memOp.scale == es && checkSlack abs (abs.regVals ix) lenVal needed) ||
+                    let ixVal := abs.regVals ix
+                    let iv := abs.getInterval ixVal
+                    let tn := abs.getTnum ixVal
+                    let u32Bound :=
+                      decide (iv.hi.toNat + needed ≤ 2^32) ||
+                      decide ((tn.val ||| tn.mask).toNat + needed ≤ 2^32)
+                    (memOp.scale == es && (checkSlack abs ixVal lenVal needed || (guarded && u32Bound))) ||
                     (memOp.scale == 1 && decide (dispNat + accBytes ≤ es) &&
-                      abs.scaledBy.any (fun p => p.scaled == abs.regVals ix &&
-                        p.stride == es && decide (p.extra + dispNat + accBytes ≤ es) && checkSlack abs p.idx lenVal 1))
+                      abs.scaledBy.any (fun p => p.scaled == ixVal &&
+                        p.stride == es && decide (p.extra + dispNat + accBytes ≤ es) &&
+                        (checkSlack abs p.idx lenVal 1 ||
+                          (guarded && (decide ((abs.getInterval p.idx).hi.toNat < 2^32) ||
+                            decide (((abs.getTnum p.idx).val ||| (abs.getTnum p.idx).mask).toNat < 2^32))))))
 
 def regionOf : RegCap → Option RegionId
   | .scalar | .rawPtr => none
@@ -646,12 +660,12 @@ theorem checkAccessBytes_region {maxRid globals s abs env memOp isWrite accBytes
                 rw [← hf] at hidxChk
                 have access := checkFixedAccess_sound hs hr_reg hr_alive hr'_nf hwr_prop hr_nw hr_min hidxChk
                 exact access
-            | sliceRegion rid lenVal es wr =>
+            | sliceRegion rid lenVal es wr guarded =>
                 simp only [hrc, Bool.and_eq_true, decide_eq_true_eq, List.contains_eq_mem,
                   Bool.or_eq_true, Bool.not_eq_true'] at hchk
                 rw [hrc] at hcap
                 rcases hchk with ⟨⟨⟨⟨⟨hlt, hes1⟩, heslt⟩, hlive⟩, hwr⟩, hidxChk⟩
-                rcases hcap with ⟨_, _, _, r, hr_reg, hr_alive, hr_base, hr_len, hr_nw, hr_wr, hf⟩
+                rcases hcap with ⟨_, _, _, r, hr_reg, hr_alive, hr_base, hr_len, hr_nw, hr_wr, hf, hr_guard⟩
                 have ⟨_, r', hr'_reg, _, hr'_nf, _⟩ := hs.liveRegs rid hlive
                 rw [hr_reg] at hr'_reg; cases hr'_reg
                 have hwr_prop : isWrite = false ∨ r.writable = true := by
@@ -663,28 +677,61 @@ theorem checkAccessBytes_region {maxRid globals s abs env memOp isWrite accBytes
                 simp only [hglob, hbase, hr_base, hdisp_eq]
                 cases hix : memOp.index with
                 | none =>
-                    simp only [hix, decide_eq_true_eq] at hidxChk ⊢
-                    have hlen_iv := hs.getInterval_sound lenVal
-                    have hlo : (abs.getInterval lenVal).lo.toNat ≤ (env lenVal).toNat := BitVec.le_def.mp hlen_iv.1
-                    exact sliceAccessNoIdx_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw hf
-                      es (env lenVal).toNat memOp.disp.toNat accBytes hes1 heslt hr_len (Nat.le_trans hidxChk hlo)
+                    simp only [hix, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hidxChk ⊢
+                    rcases hidxChk with hlen_ok | ⟨hgd, hneed_ok⟩
+                    · have hlen_iv := hs.getInterval_sound lenVal
+                      have hlo : (abs.getInterval lenVal).lo.toNat ≤ (env lenVal).toNat := BitVec.le_def.mp hlen_iv.1
+                      exact sliceAccessNoIdx_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw hf
+                        es (env lenVal).toNat memOp.disp.toNat accBytes hes1 heslt hr_len (Nat.le_trans hlen_ok hlo)
+                    · exact guardedSliceAccessNoIdx_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw hf
+                        es memOp.disp.toNat accBytes hes1 heslt (hr_guard hgd).2 hneed_ok
                 | some ix =>
                     simp only [hix, Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, decide_eq_true_eq] at hidxChk ⊢
                     rw [hs.regVals ix]
-                    rcases hidxChk with ⟨hscale, slack⟩ | ⟨⟨hscale, fit⟩, scaled⟩
+                    rcases hidxChk with ⟨hscale, slack | ⟨hgd, u32b⟩⟩ | ⟨⟨hscale, fit⟩, scaled⟩
                     · rw [hscale]
                       exact sliceAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hf hr_nw
                         es (env lenVal).toNat memOp.disp.toNat accBytes _ hes1 heslt hr_len
                         (checkSlack_sound hs slack)
-                    · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at scaled
-                      obtain ⟨p, hp, ⟨⟨hval, hstride⟩, fit⟩, slack⟩ := scaled
-                      rw [hscale, ← hval]
-                      rw [← hstride] at fit hr_len
-                      have bound := ScaledBy.inBounds (hs.scaledBy p hp) (checkSlack_sound hs slack) fit
-                        (by omega)
-                      exact ptrAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw
-                        memOp.disp.toNat accBytes _ 1 (by omega) (by decide)
-                        (Or.inr (by simp [hf, rawWriteOK]))
+                    · rw [hscale]
+                      have hbound : (env (abs.regVals ix)).toNat + Core.elements (memOp.disp.toNat + accBytes) es ≤ 2^32 := by
+                        rcases u32b with hiv | htn
+                        · have hle : (env (abs.regVals ix)).toNat ≤ (abs.getInterval (abs.regVals ix)).hi.toNat :=
+                            BitVec.le_def.mp (hs.getInterval_sound _).2
+                          omega
+                        · have hle := Tnum.le_val_or_mask (hs.getTnum_sound (abs.regVals ix))
+                          omega
+                      exact guardedSliceAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hf hr_nw
+                        es memOp.disp.toNat accBytes _ hes1 heslt (hr_guard hgd).2 hbound
+                    · simp only [List.any_eq_true, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at scaled
+                      obtain ⟨p, hp, ⟨⟨hval, hstride⟩, fit⟩, slack | ⟨hgd, u32b⟩⟩ := scaled
+                      · rw [hscale, ← hval]
+                        rw [← hstride] at fit hr_len
+                        have hsp : r.len ≤ r.span := r.len_le_span
+                        have bound := ScaledBy.inBounds (hs.scaledBy p hp) (checkSlack_sound hs slack) fit
+                          (by omega)
+                        exact ptrAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw
+                          memOp.disp.toNat accBytes _ 1 (by omega) (by decide)
+                          (Or.inr (by simp [hf, rawWriteOK]))
+                      · rw [hscale, ← hval]
+                        have hidx_lt : (env p.idx).toNat < 2^32 := by
+                          rcases u32b with hiv | htn
+                          · have hle : (env p.idx).toNat ≤ (abs.getInterval p.idx).hi.toNat :=
+                              BitVec.le_def.mp (hs.getInterval_sound _).2
+                            omega
+                          · have hle := Tnum.le_val_or_mask (hs.getTnum_sound p.idx)
+                            omega
+                        have hsc := hs.scaledBy p hp
+                        unfold ScaledBy.holds at hsc
+                        rw [hstride] at hsc
+                        have hgdLen := (hr_guard hgd).2
+                        have hsp : r.guardLen ≤ r.span := r.guardLen_le_span
+                        have hmul : ((env p.idx).toNat + 1) * es ≤ 2^32 * es :=
+                          Nat.mul_le_mul_right es (by omega)
+                        rw [Nat.add_mul, Nat.one_mul] at hmul
+                        exact ptrAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hr_nw
+                          memOp.disp.toNat accBytes _ 1 (by omega) (by decide)
+                          (Or.inr (by simp [hf, rawWriteOK]))
 
 theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
     (hs : Satisfies maxRid globals s abs env)
@@ -720,13 +767,13 @@ def checkCallArg (maxRid : Nat) (abs : AbsState) (chk : CallArgCheck) : Bool :=
       | .ptrRegion rid b w fields =>
           decide (rid < maxRid) && abs.liveRegs.contains rid && decide (minB ≤ b) &&
             (!wr || (w && decide (fields = fs)))
-      | .sliceRegion rid _ _ w =>
+      | .sliceRegion rid _ _ w _ =>
           decide (rid < maxRid) && abs.liveRegs.contains rid && (minB == 0) &&
             (!wr || (w && decide ([] = fs)))
       | _ => false
   | .sliceRegion pr lr es wr =>
       match abs.regCaps pr with
-      | .sliceRegion rid lenV es' w =>
+      | .sliceRegion rid lenV es' w _ =>
           decide (rid < maxRid) && abs.liveRegs.contains rid && (es' == es) && (!wr || w) &&
           (lenV == abs.regVals lr || proveDiffLe (abs.regVals lr) lenV 0 abs.diffs)
       | .ptrRegion rid minB w fields =>
@@ -741,8 +788,10 @@ theorem canBorrow_sound {maxRid globals s abs env rid reg addr n wr fs}
     s.mem.canBorrow maxRid addr n wr fs = true := by
   obtain ⟨hlt, r, hr', ha, hnf, hnw⟩ := hs.liveRegs rid live
   rw [hr] at hr'; cases hr'
+  have hnw_len : reg.base.toNat + reg.len < 2^64 := by
+    have := reg.len_le_span; omega
   refine List.any_eq_true.mpr ⟨rid, List.mem_range.mpr hlt, ?_⟩
-  simp only [hr, ha, hnf, base, fit, hnw, Bool.not_false, beq_self_eq_true, decide_true,
+  simp only [hr, ha, hnf, base, fit, hnw_len, Bool.not_false, beq_self_eq_true, decide_true,
     Bool.true_and, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_true, decide_eq_true_eq]
   exact perm
 
@@ -764,7 +813,7 @@ theorem checkCallArg_sound {maxRid globals s abs env chk}
             (perm.imp_right fun h => ⟨hw h.1, hf.trans h.2⟩)
       case sliceRegion =>
           obtain ⟨⟨⟨_, live⟩, rfl⟩, perm⟩ := hchk
-          obtain ⟨_, _, _, reg, hr, _, hb, _, _, hw, hf⟩ := hcap
+          obtain ⟨_, _, _, reg, hr, _, hb, _, _, hw, hf, _⟩ := hcap
           exact canBorrow_sound hs live hr hb (Nat.zero_le _)
             (perm.imp_right fun h => ⟨hw h.1, hf.trans h.2⟩)
   | sliceRegion pr lr es wr =>
@@ -772,9 +821,9 @@ theorem checkCallArg_sound {maxRid globals s abs env chk}
       cases hrc : abs.regCaps pr <;> rw [hrc] at hcap <;>
         simp only [checkCallArg, hrc, Bool.and_eq_true, decide_eq_true_eq, List.contains_iff_mem,
           beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true', Bool.false_eq_true] at hchk
-      case sliceRegion rid lenV es' w =>
+      case sliceRegion rid lenV es' w gd =>
           obtain ⟨⟨⟨⟨_, live⟩, rfl⟩, perm⟩, hlen⟩ := hchk
-          obtain ⟨_, _, _, reg, hr, _, hb, hl, _, hw, hf⟩ := hcap
+          obtain ⟨_, _, _, reg, hr, _, hb, hl, _, hw, hf, _⟩ := hcap
           refine canBorrow_sound hs live hr hb ?_ (perm.imp_right fun h => ⟨hw h, hf⟩)
           rw [hl, hs.regVals lr]
           apply Nat.mul_le_mul_right

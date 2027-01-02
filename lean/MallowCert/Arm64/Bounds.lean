@@ -63,10 +63,10 @@ theorem slot_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
 def ptrOK (p : Arm64Policy) (id : Sym) (off n : Nat) (wr : Bool) : Bool :=
   p.ptrs.any fun l => id == l.base.id && off+n ≤ l.size && (!wr || l.write)
 
-theorem fixed_span (wf : MemWF im) (h : Holds im e ν a s) {r : Region} (hm : r ∈ im.regions)
+theorem fixed_span_span (wf : MemWF im) (h : Holds im e ν a s) {r : Region} (hm : r ∈ im.regions)
     (live : r.alive = true) (free : r.inFlight = false) {pos n wr}
     (write : wr = true → r.writable = true ∧ r.fields = [])
-    (lo : r.base.toNat ≤ pos) (hi : pos+n ≤ r.base.toNat+r.len) :
+    (lo : r.base.toNat ≤ pos) (hi : pos+n ≤ r.base.toNat+r.span) :
     Span im a s pos n wr .region := by
   obtain ⟨lim,sep⟩ := wf.2.2.2 r hm
   have := h.stack.1
@@ -80,6 +80,13 @@ theorem fixed_span (wf : MemWF im) (h : Holds im e ν a s) {r : Region} (hm : r 
   · obtain ⟨w,f⟩ := write rfl
     simp [live,free,lo,hi,w,f,rawWriteOK]
 
+theorem fixed_span (wf : MemWF im) (h : Holds im e ν a s) {r : Region} (hm : r ∈ im.regions)
+    (live : r.alive = true) (free : r.inFlight = false) {pos n wr}
+    (write : wr = true → r.writable = true ∧ r.fields = [])
+    (lo : r.base.toNat ≤ pos) (hi : pos+n ≤ r.base.toNat+r.len) :
+    Span im a s pos n wr .region :=
+  fixed_span_span wf h hm live free write lo (Nat.le_trans hi (Nat.add_le_add_left r.len_le_span _))
+
 theorem ptr_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     {b off n wr} (ok : ptrOK p b off n wr = true) :
     Span im a s ((env e ν b).toNat + off) n wr .region ∧ (env e ν b).toNat + off < 2^64 := by
@@ -88,6 +95,7 @@ theorem ptr_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
   obtain ⟨hb,r,hm,rb,rl,live,free,perm⟩ := he.ptrs l hl
   rw [env_loc e ν hb,← rb]
   have := (wf.2.2.2 r hm).1
+  have := r.len_le_span
   refine ⟨fixed_span wf h hm live free ?_ (by omega) (by omega),by omega⟩
   intro hw
   exact perm (by simpa [hw] using write)
@@ -215,8 +223,10 @@ def elemOK (p : Arm64Policy) (es : List SymEdge) (b low i : Sym) (k d n : Nat) (
   decide (0 < k ∧ k < 2^64) && ((p.slices.any fun l =>
     b == l.base.id && k == l.stride && (!wr || l.write) &&
     let units := Core.elements (d+n) l.stride
-    (if low == Sym.zero then prove es i l.count.id units || splitOK es l.count.id i (Sym.const 0) units
-     else sumOK es l.count.id low i units)) ||
+    (if low == Sym.zero then prove es i l.count.id units || splitOK es l.count.id i (Sym.const 0) units ||
+        (l.guarded && decide (upper es i + units ≤ 2^32))
+     else sumOK es l.count.id low i units ||
+        (l.guarded && decide (upper es low + upper es i + units ≤ 2^32)))) ||
    (p.ptrs.any fun l => b == l.base.id && (!wr || l.write) &&
      (upper es low + upper es i)*k + d + n ≤ l.size))
 
@@ -228,34 +238,60 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
   simp only [elemOK,Bool.and_eq_true,Bool.or_eq_true,decide_eq_true_eq,List.any_eq_true,beq_iff_eq,Bool.not_eq_true'] at ok
   obtain ⟨⟨kpos,klim⟩,ok⟩ := ok
   rcases ok with ⟨l,hl,⟨⟨rfl,rfl⟩,write⟩,diff⟩ | ⟨l,hl,⟨rfl,write⟩,fit⟩
-  · obtain ⟨hb,hc,_,r,hm,rb,rl,live,free,perm⟩ := he.slices l hl
+  · obtain ⟨hb,hc,_,r,hm,rb,rl,live,free,perm,guardH⟩ := he.slices l hl
     have nowrap := (wf.2.2.2 r hm).1
-    have bound : (env e ν low + env e ν i).toNat + ((d+off+n+l.stride-1) / l.stride) ≤
-        (env e ν l.count.id).toNat := by
+    have pad := Core.elements_cover (n := d+off+n) kpos
+    have fitSpan : (env e ν low + env e ν i).toNat * l.stride + (d+off+n) ≤ r.span := by
       split at diff
       · subst low
-        simp only [env_zero,BitVec.zero_add]
-        rcases Bool.or_eq_true_iff.mp diff with diff | diff
-        · exact prove_sound h.edges diff
-        · simpa [env_const, Core.elements] using split_sound h.edges diff
-      · exact sum_within h.edges diff
-    rw [env_loc e ν hc] at bound
+        simp only [env_zero,BitVec.zero_add,Bool.or_eq_true,Bool.and_eq_true,decide_eq_true_eq] at diff ⊢
+        rcases diff with (diff | diff) | ⟨hgd, hup⟩
+        · have bound := prove_sound h.edges diff
+          rw [env_loc e ν hc] at bound
+          have fit := Nat.mul_le_mul_right l.stride bound
+          rw [Nat.add_mul,← rl] at fit
+          have hsp := r.len_le_span
+          omega
+        · have bound : (env e ν i).toNat + Core.elements (d + off + n) l.stride ≤ (env e ν l.count.id).toNat := by
+            simpa [env_const] using split_sound h.edges diff
+          rw [env_loc e ν hc] at bound
+          have fit := Nat.mul_le_mul_right l.stride bound
+          rw [Nat.add_mul,← rl] at fit
+          have hsp := r.len_le_span
+          omega
+        · have hi := upper_sound h.edges i
+          have hmul := Nat.mul_le_mul_right l.stride (show (env e ν i).toNat + Core.elements (d + off + n) l.stride ≤ 2^32 by omega)
+          rw [Nat.add_mul] at hmul
+          have hgdLen := (guardH hgd).2
+          have hsp := r.guardLen_le_span
+          omega
+      · simp only [Bool.or_eq_true,Bool.and_eq_true,decide_eq_true_eq] at diff
+        rcases diff with diff | ⟨hgd, hup⟩
+        · have bound := sum_within h.edges diff
+          rw [env_loc e ν hc] at bound
+          have fit := Nat.mul_le_mul_right l.stride bound
+          rw [Nat.add_mul,← rl] at fit
+          have hsp := r.len_le_span
+          omega
+        · have hi := sum_upper h.edges low i
+          have hmul := Nat.mul_le_mul_right l.stride (show (env e ν low + env e ν i).toNat + Core.elements (d + off + n) l.stride ≤ 2^32 by omega)
+          rw [Nat.add_mul] at hmul
+          have hgdLen := (guardH hgd).2
+          have hsp := r.guardLen_le_span
+          omega
     rw [env_loc e ν hb,← rb] at hx ⊢
-    have fit := Nat.mul_le_mul_right l.stride bound
-    rw [Nat.add_mul,← rl] at fit
-    have pad := Core.elements_cover (n := d+off+n) kpos
-    unfold Core.elements at pad
     have loc : x.toNat = r.base.toNat + (env e ν low + env e ν i).toNat * l.stride + d := by
       rw [hx,BitVec.toNat_add,BitVec.toNat_add,BitVec.toNat_mul,BitVec.toNat_ofNat,
         Nat.mod_eq_of_lt klim,BitVec.toNat_ofNat]
       repeat rw [Nat.mod_eq_of_lt (by omega)]
     refine ⟨?_,loc⟩
     rw [loc]
-    refine fixed_span wf h hm live free ?_ (by omega) (by omega)
+    refine fixed_span_span wf h hm live free ?_ (by omega) (by omega)
     intro hw
     exact perm (by simpa [hw] using write)
   · obtain ⟨hb,r,hm,rb,rl,live,free,perm⟩ := he.ptrs l hl
     have nowrap := (wf.2.2.2 r hm).1
+    have hsp := r.len_le_span
     have mul := Nat.mul_le_mul_right k (sum_upper h.edges low i)
     rw [env_loc e ν hb,← rb] at hx ⊢
     have loc : x.toNat = r.base.toNat + (env e ν low + env e ν i).toNat * k + d := by
@@ -369,6 +405,7 @@ theorem addr_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     rw [rb] at resolve
     cases resolve
     have := (wf.2.2.2 r hm).1
+    have := r.len_le_span
     have bound := Nat.mul_le_mul_right (2^k) (upper_sound h.edges i)
     rw [eq,BitVec.toNat_add,BitVec.toNat_add,BitVec.toNat_shiftLeft,Nat.shiftLeft_eq,BitVec.toNat_ofNat]
     repeat rw [Nat.mod_eq_of_lt (by omega)]
@@ -475,6 +512,7 @@ theorem index_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
       rw [rb] at resolve
       cases resolve
       have lim := (wf.2.2.2 r hr).1
+      have := r.len_le_span
       have bound := Nat.mul_le_mul_right k (Nat.add_le_add_right (sum_upper h.edges low i) j)
       have le := Nat.le_mul_of_pos_right ((env e ν low + env e ν i).toNat + j) kpos
       have idx : (s.read m).toNat = (env e ν low + env e ν i).toNat + j := by

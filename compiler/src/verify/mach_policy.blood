@@ -19,6 +19,7 @@ pub struct SourceRegion {
     pub shape: SourceShape
     pub extent: Option<u32>
     pub writable: bool
+    pub guarded: bool = false
 }
 
 pub struct SourceParam {
@@ -194,7 +195,7 @@ priv fn source_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, module: u6
         exported: pr.is_export
         has_unsafe: pr.has_unsafe_block
         params: pr.abi_params.map { p => SourceParam {
-            name: p.name.clone(), ty: p.ty.clone(), loc: p.loc, aux_loc: p.aux_loc, memory: source_region(idx, p.ty)
+            name: p.name.clone(), ty: p.ty.clone(), loc: p.loc, aux_loc: p.aux_loc, memory: source_region(idx, p.ty, p.is_guarded_u32)
         } }
         ret_ty: pr.ret_ty.clone()
         workgroup: pr.workgroup_size
@@ -207,9 +208,9 @@ priv fn source_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, module: u6
     }
 }
 
-priv fn source_region(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType) -> Option<SourceRegion> {
+priv fn source_region(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType, guarded: bool = false) -> Option<SourceRegion> {
     match ty {
-        .Slice { elem_size, is_mut, .. } => .Some(SourceRegion { shape: .Slice, extent: .Some(elem_size), writable: is_mut })
+        .Slice { elem_size, is_mut, .. } => .Some(SourceRegion { shape: .Slice, extent: .Some(elem_size), writable: is_mut, guarded })
         .Pool { layout_name, is_mut } => .Some(SourceRegion {
             shape: .Pool, extent: idx.resolve_pointee_size(layout_name), writable: is_mut
         })
@@ -246,7 +247,7 @@ priv fn wire_name32(mut out: Vec<u8>, name: str) {
 priv enum X86Cap {
     Scalar
     Ptr { rid: u32, size: u32, writable: bool }
-    Slice { rid: u32, length: u32, stride: u32, writable: bool }
+    Slice { rid: u32, length: u32, stride: u32, writable: bool, guarded: bool }
 }
 
 @derive(Copy)
@@ -266,8 +267,8 @@ priv fn x86_cap(mut out: Vec<u8>, cap: X86Cap) {
             wire_flag(mut out, writable)
             out.push_u32_le(MWP1_NO_FIELDS)
         }
-        .Slice { rid, length, stride, writable } => {
-            out.push(MWP1_SLICE)
+        .Slice { rid, length, stride, writable, guarded } => {
+            out.push(if guarded { MWP1_GUARDED_SLICE } else { MWP1_SLICE })
             out.push_u32_le(rid)
             out.push_u32_le(length)
             out.push_u32_le(stride)
@@ -295,7 +296,7 @@ priv fn x86_entry(mut out: Vec<u8>, pr: SourceProc, first: u32) -> bool {
             let writable = r.writable
             rid += 1
             if r.shape == .Object || (r.shape == .Pool && extent == 0) { .Ptr { rid: rid - 1, size: extent, writable } }
-            else { .Slice { rid: rid - 1, length, stride: std.num.max(extent, 1), writable } }
+            else { .Slice { rid: rid - 1, length, stride: std.num.max(extent, 1), writable, guarded: r.guarded } }
         } else { .Scalar }
         match p.loc {
             .Reg(i) => if !p.ty.is_float() { regs[i.to_u64()] = cap }
@@ -690,7 +691,11 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
                 grants.push(at)
                 grants.push(n)
                 grants.push_u32_le(stride)
-                wire_flag(mut grants, r.writable)
+                if r.shape == .Slice && r.guarded {
+                    grants.push(if r.writable { A6P1_GUARDED_WRITE } else { A6P1_GUARDED_READ })
+                } else {
+                    wire_flag(mut grants, r.writable)
+                }
                 num += 1
             } else {
                 return .Err("A6P1 cannot describe '${pr.name}' argument '${arg.name}'")
@@ -947,7 +952,7 @@ pub fn encode_ptx_policy(p: SourcePolicy) -> Result<Vec<u8>, str> {
                 scalar_count += 1
                 continue
             }
-            let .Some(SourceRegion { shape: .Buffer, extent, writable }) = arg.memory else {
+            let .Some(SourceRegion { shape: .Buffer, extent, writable, .. }) = arg.memory else {
                 return .Err("PTP1 kernel '${pr.name}' requires buffer, f32, u32, i32 or u64 arguments")
             }
             let stride = extent ?? 0u32

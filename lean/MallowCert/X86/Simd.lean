@@ -255,7 +255,7 @@ def checkMasked (a : AbsState) (wr : Bool) (lane : Nat) (k : MaskReg) (m : VecMe
        match m.addr.base with
        | none => false
        | some b => match a.regCaps b with
-         | .sliceRegion rid len es writable =>
+         | .sliceRegion rid len es writable _ =>
             a.liveRegs.contains rid && (!wr || writable) && lane == es &&
             (m.addr.index.isNone || m.addr.scale == es) &&
             prefixFits a p.count len lanes m.addr.index
@@ -310,9 +310,10 @@ theorem activeLane_sound {maxRid globals s a env wr lane k m j}
     rw [hb] at h
     have cap := hs.regCaps b
     cases he : a.regCaps b <;> simp only [he, Bool.false_eq_true] at h
-    case sliceRegion rid len es writable =>
+    case sliceRegion rid len es writable _ =>
       rw [he] at cap
-      obtain ⟨lt,_,eslt,r,hr,alive,base,hlen,nw,perm,fields⟩ := cap
+      obtain ⟨lt,_,eslt,r,hr,alive,base,hlen,nw,perm,fields,_⟩ := cap
+      have hsp : r.len ≤ r.span := r.len_le_span
       simp only [Bool.and_eq_true, List.contains_iff_mem, Bool.or_eq_true, Bool.not_eq_true',
         beq_iff_eq, Option.isNone_iff_eq_none] at h
       obtain ⟨⟨⟨⟨live,hw⟩,rfl⟩,scale⟩,fit⟩ := h

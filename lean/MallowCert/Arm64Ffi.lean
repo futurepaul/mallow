@@ -78,13 +78,24 @@ private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm6
       let aux := (← byte).toNat
       let size := (← u32).toNat
       guard (size > 0)
-      let write : Bool ← WireField.read
-      if aux == armAbsent.toNat then ptrs := ⟨base,size,write,false⟩ :: ptrs
+      let perm ← byte
+      if aux == armAbsent.toNat then
+        let write ← match perm with
+          | flagOff => pure false
+          | flagOn => pure true
+          | _ => failure
+        ptrs := ⟨base,size,write,false⟩ :: ptrs
       else
+        let (write, guarded) ← match perm with
+          | flagOff => pure (false, false)
+          | flagOn => pure (true, false)
+          | armGuardedRead => do guard ([1, 2, 4, 8].contains size); pure (false, true)
+          | armGuardedWrite => do guard ([1, 2, 4, 8].contains size); pure (true, true)
+          | _ => failure
         let some count := argLoc aux | failure
         guard (!used.contains count)
         used := count :: used
-        slices := ⟨base,count,size,write,false⟩ :: slices
+        slices := ⟨base,count,size,write,false,guarded⟩ :: slices
     let mut args : List (Nat × Nat) := []
     let mut stop := 0
     for _ in [:(← byte).toNat] do
@@ -134,8 +145,13 @@ private def policyBody (tag : UInt8) : WireDecode (Format × Arm64Policy) := do
     let count ← regField
     let stride := (← byte).toNat
     guard (stride > 0)
-    let write : Bool ← WireField.read
-    slices := (⟨.reg base,.reg count,stride,write,false⟩ : Slice) :: slices
+    let (write, guarded) ← match ← byte with
+      | flagOff => pure (false, false)
+      | flagOn => pure (true, false)
+      | armGuardedRead => do guard ([1, 2, 4, 8].contains stride); pure (false, true)
+      | armGuardedWrite => do guard ([1, 2, 4, 8].contains stride); pure (true, true)
+      | _ => failure
+    slices := (⟨.reg base,.reg count,stride,write,false,guarded⟩ : Slice) :: slices
   let mut limits : List (Nat × Interval × Tnum) := []
   for _ in [:(← byte).toNat] do
     let id := (← regField).code.toNat

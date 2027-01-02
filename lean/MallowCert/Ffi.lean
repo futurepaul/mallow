@@ -48,7 +48,7 @@ private def accessReason (b : ProcBundle) (a : AbsState) (m : MemOp) (wr : Bool)
       return (gid,g.writable)
     let r ← m.base
     match a.regCaps r with
-    | .ptrRegion id _ w _ | .sliceRegion id _ _ w => return (id,w)
+    | .ptrRegion id _ w _ | .sliceRegion id _ _ w _ => return (id,w)
     | _ => none : Option (Nat × Bool)) | return "memory base has no dereferenceable region"
   if rid ≥ b.cert.maxRid || !a.liveRegs.contains rid then return s!"memory region {rid} is not live"
   if wr && !writable then return s!"write to read-only region {rid}"

@@ -188,6 +188,12 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
         for (action, buf) in pr.completions {
             assumptions.push("io proc '${pr.name}': $action assumes external completion of in-flight buffer '$buf'")
         }
+        for p in pr.abi_params {
+            if p.is_guarded_u32 && p.ty is .Slice { elem_size, elem_label, .. } {
+                let gib = 4u64 * elem_size.to_u64()
+                assumptions.push("host precondition: proc '${pr.name}' slice '${p.name}' requires guarded_u32 virtual arena (>= ${gib} GiB PROT_NONE guard for ${elem_label} elements)")
+            }
+        }
         if pr.kind is .Gpu {
             let a16_params = mallow.isa.ptx_requires_align16_params(pr)
             for bp in a16_params {
@@ -756,10 +762,10 @@ pub fn RegCap.join(a: RegCap, b: RegCap) -> RegCap {
     match a {
         .Int => if b is .Int { .Int } else { .RawPtr }
         .RawPtr => .RawPtr
-        .SlicePtr { obj: o1, elem_size: e1, is_mut: m1, len_vid: l1, elem_is_ptr: p1, elem_align: a1 } => {
-            if b is .SlicePtr { obj: o2, elem_size: e2, is_mut: m2, len_vid: l2, elem_is_ptr: p2, elem_align: a2 }
+        .SlicePtr { obj: o1, elem_size: e1, is_mut: m1, len_vid: l1, elem_is_ptr: p1, elem_align: a1, is_guarded_u32: g1 } => {
+            if b is .SlicePtr { obj: o2, elem_size: e2, is_mut: m2, len_vid: l2, elem_is_ptr: p2, elem_align: a2, is_guarded_u32: g2 }
                 && o1 == o2 && e1 == e2 && l1 == l2 && p1 == p2 && a1 == a2 {
-                return .SlicePtr { obj: o1, elem_size: e1, is_mut: m1 && m2, len_vid: l1, elem_is_ptr: p1, elem_align: a1 }
+                return .SlicePtr { obj: o1, elem_size: e1, is_mut: m1 && m2, len_vid: l1, elem_is_ptr: p1, elem_align: a1, is_guarded_u32: g1 && g2 }
             }
             .RawPtr
         }

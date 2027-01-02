@@ -73,7 +73,7 @@ theorem writeFresh_preserves_wf (abs : AbsState) (dst : Reg) (iv : Interval) (tn
       refine ⟨Nat.lt_succ_of_lt h.1, ?_⟩
       cases hcap : abs.regCaps r' with
       | scalar | rawPtr | optPtr _ _ _ _ | ptrRegion _ _ _ _ => rfl
-      | sliceRegion _ lv _ _ =>
+      | sliceRegion _ lv _ _ _ =>
           rw [hcap] at h; simp only [RegCap.valsLt, decide_eq_true_eq] at h ⊢
           exact Nat.lt_succ_of_lt h.2
   · intro p hp
@@ -122,7 +122,7 @@ theorem writeFresh_preserves_wf (abs : AbsState) (dst : Reg) (iv : Interval) (tn
     refine ⟨Nat.lt_succ_of_lt h.1, ?_⟩
     cases hcap : p.cap with
     | scalar | rawPtr | optPtr _ _ _ _ | ptrRegion _ _ _ _ => rfl
-    | sliceRegion _ lv _ _ =>
+    | sliceRegion _ lv _ _ _ =>
         rw [hcap] at h; simp only [RegCap.valsLt, decide_eq_true_eq] at h ⊢
         exact Nat.lt_succ_of_lt h.2
 
@@ -137,10 +137,10 @@ theorem CapValid_env_upd {maxRid m env n val cap v}
   cases cap with
   | scalar | rawPtr => trivial
   | optPtr _ _ _ _ | ptrRegion _ _ _ _ => exact hc
-  | sliceRegion rid lv es wr =>
+  | sliceRegion rid lv es wr gd =>
       simp only [RegCap.valsLt, decide_eq_true_eq] at hlt
-      rcases hc with ⟨h1, h2, h3, r, h4, h5, h6, h7, h8, h9⟩
-      refine ⟨h1, h2, h3, r, h4, h5, h6, ?_, h8, h9⟩
+      rcases hc with ⟨h1, h2, h3, r, h4, h5, h6, h7, h8, h9, h10, h11⟩
+      refine ⟨h1, h2, h3, r, h4, h5, h6, ?_, h8, h9, h10, h11⟩
       dsimp only; rw [env_upd_old hlt]; exact h7
 
 theorem SlotsValid_env_upd {maxRid m env n v stk ps}

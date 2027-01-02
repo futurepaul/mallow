@@ -132,7 +132,8 @@ priv fn abi_signature(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc, name: str) -
     let sig = ir.index.proc_by_name.get_cloned(pr.name)
     for i in 0..pr.abi_params.len() {
         let tag = if sig is .Some(pi) { ir.index.procs[pi].params[i].distinct_name.clone() } else { "" }
-        params.push(abi_type(pr.abi_params[i].ty, tag))
+        let prefix = if pr.abi_params[i].is_guarded_u32 { "guarded_u32 " } else { "" }
+        params.push("$prefix${abi_type(pr.abi_params[i].ty, tag)}")
     }
     let tag = if sig is .Some(pi) { ir.index.procs[pi].ret_distinct.clone() } else { "" }
     let ret = abi_type(pr.ret_ty, tag)
@@ -414,6 +415,12 @@ priv fn emit_c_proc(mut out: str, pr: mallow.ir.IrProc) {
     let ret = c_type(pr.ret_ty)
     let prefix = if pr.ret_ty is .Prim(.Void) { "" } else { "return " }
     out.push("\n")
+    for p in pr.abi_params {
+        if p.is_guarded_u32 && p.ty is .Slice { elem_size, elem_label, .. } {
+            let gib = 4u64 * elem_size.to_u64()
+            out.push("/* host precondition: slice '${p.name}' requires guarded_u32 virtual arena (>= ${gib} GiB PROT_NONE guard for ${elem_label} elements) */\n")
+        }
+    }
     for pred in pr.requires_preds { out.push("/* requires: ${guard_text(pr, pred)} */\n") }
     out.push("extern $ret ${pr.name}(${flat.params});\n")
     out.push("static inline $ret mw_${pr.name}(${std.text.join(wrapped, ", ")}) {\n")

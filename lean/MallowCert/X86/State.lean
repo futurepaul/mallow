@@ -133,13 +133,13 @@ theorem rawWriteOK_mono {fields lo stop lo' stop'}
   have := h f hf
   omega
 
-/-- Soundness of fixed-size region access (`ptrRegion` or global) with optional scaled index. -/
+/-- Soundness of fixed-size region access (`ptrRegion`, global, or guarded span) with optional scaled index. -/
 theorem ptrAccess_sound (m : Mem) (rid : RegionId) (r : Region)
     (hreg : m.regions rid = some r) (halive : r.alive = true) (hnf : r.inFlight = false)
     (hwr : isWrite = false ∨ r.writable = true)
-    (hnowrap : r.base.toNat + r.len < 2^64)
+    (hnowrap : r.base.toNat + r.span < 2^64)
     (disp accessBytes : Nat) (idx : BitVec 64) (scale : Nat)
-    (hfit : idx.toNat * scale + disp + accessBytes ≤ r.len)
+    (hfit : idx.toNat * scale + disp + accessBytes ≤ r.span)
     (hscale_lt : scale < 2^64)
     (hfields : isWrite = false ∨ rawWriteOK r.fields (idx.toNat * scale + disp)
       (idx.toNat * scale + disp + accessBytes) = true) :
@@ -167,19 +167,20 @@ theorem ptrAccess_sound (m : Mem) (rid : RegionId) (r : Region)
 theorem ptrAccessNoIdx_sound (m : Mem) (rid : RegionId) (r : Region)
     (hreg : m.regions rid = some r) (halive : r.alive = true) (hnf : r.inFlight = false)
     (hwr : isWrite = false ∨ r.writable = true)
-    (hnowrap : r.base.toNat + r.len < 2^64)
+    (hnowrap : r.base.toNat + r.span < 2^64)
     (disp accessBytes : Nat) (hfit : disp + accessBytes ≤ r.len)
     (hfields : isWrite = false ∨ rawWriteOK r.fields disp (disp + accessBytes) = true) :
     let addr := r.base + 0#64 + BitVec.ofInt 64 (Int.ofNat disp)
     m.canAccess rid addr accessBytes isWrite = true := by
-  have h := ptrAccess_sound m rid r hreg halive hnf hwr hnowrap disp accessBytes 0#64 1 (by simpa using hfit) (by decide) (by simpa using hfields)
+  have h := ptrAccess_sound m rid r hreg halive hnf hwr hnowrap disp accessBytes 0#64 1
+    (by have := r.len_le_span; simpa using Nat.le_trans hfit this) (by decide) (by simpa using hfields)
   simpa using h
 
 /-- Soundness of base-only slice access (`index = none`, e.g. `rx[4]`). -/
 theorem sliceAccessNoIdx_sound (m : Mem) (rid : RegionId) (r : Region)
     (hreg : m.regions rid = some r) (halive : r.alive = true) (hnf : r.inFlight = false)
     (hwr : isWrite = false ∨ r.writable = true)
-    (hnowrap : r.base.toNat + r.len < 2^64)
+    (hnowrap : r.base.toNat + r.span < 2^64)
     (hfields : r.fields = []) (elemSize sliceLen disp accessBytes : Nat)
     (hes : elemSize ≥ 1) (hes_lt : elemSize < 2^64) (hlen : r.len = sliceLen * elemSize)
     (hslack : (disp + accessBytes + elemSize - 1) / elemSize ≤ sliceLen) :
@@ -187,6 +188,21 @@ theorem sliceAccessNoIdx_sound (m : Mem) (rid : RegionId) (r : Region)
     m.canAccess rid addr accessBytes isWrite = true := by
   have h := sliceAccess_sound m rid r hreg halive hnf hwr hfields hnowrap elemSize sliceLen disp accessBytes 0#64
     hes hes_lt hlen (by simpa using hslack)
+  simpa using h
+
+/-- Soundness of base-only `guarded_u32` slice access (`index = none`). -/
+theorem guardedSliceAccessNoIdx_sound (m : Mem) (rid : RegionId) (r : Region)
+    (hreg : m.regions rid = some r) (halive : r.alive = true) (hnf : r.inFlight = false)
+    (hwr : isWrite = false ∨ r.writable = true)
+    (hnowrap : r.base.toNat + r.span < 2^64)
+    (hfields : r.fields = []) (elemSize disp accessBytes : Nat)
+    (hes : elemSize ≥ 1) (hes_lt : elemSize < 2^64)
+    (hguard : 2^32 * elemSize ≤ r.guardLen)
+    (hslack : (disp + accessBytes + elemSize - 1) / elemSize ≤ 2^32) :
+    let addr := r.base + 0#64 + BitVec.ofInt 64 (Int.ofNat disp)
+    m.canAccess rid addr accessBytes isWrite = true := by
+  have h := guardedSliceAccess_sound m rid r hreg halive hnf hwr hfields hnowrap elemSize disp accessBytes 0#64
+    hes hes_lt hguard (by simpa using hslack)
   simpa using h
 
 /-! ## Abstract State & Certificate Schema -/
@@ -265,7 +281,7 @@ def AbsState.getTnum (abs : AbsState) (v : ValId) : Tnum :=
 def RegCap.valsLt (cap : RegCap) (n : ValId) : Bool :=
   match cap with
   | .scalar | .rawPtr | .optPtr _ _ _ _ | .ptrRegion _ _ _ _ => true
-  | .sliceRegion _ lv _ _ => decide (lv < n)
+  | .sliceRegion _ lv _ _ _ => decide (lv < n)
 
 def FlagFact.valsLt (f : FlagFact) (n : ValId) : Bool :=
   match f with
@@ -325,7 +341,7 @@ def MemWF (maxRid : Nat) (globals : List GlobalSpec) (m : Mem) : Prop :=
   (∀ i j ri rj, i < maxRid → j < maxRid → i ≠ j →
     m.regions i = some ri → m.regions j = some rj → ri.separated rj) ∧
   (∀ g ∈ globals, g.rid < maxRid ∧ ∃ r, m.regions g.rid = some r ∧
-    r.alive = true ∧ g.size ≤ r.len ∧ r.base.toNat + r.len < 2^64 ∧
+    r.alive = true ∧ g.size ≤ r.len ∧ r.base.toNat + r.span < 2^64 ∧
     (g.writable = true → r.writable = true) ∧ g.align ∣ r.base.toNat ∧ r.fields = g.fields)
 
 /-- Concrete meaning of a `RegCap` for a concrete 64-bit value `val`. -/
@@ -334,17 +350,18 @@ def CapValid (maxRid : Nat) (m : Mem) (env : ValId → BitVec 64) (val : BitVec 
   | .scalar | .rawPtr => True
   | .optPtr rid minBytes wr fields => val ≠ 0#64 →
       rid < maxRid ∧ ∃ r, m.regions rid = some r ∧ r.alive = true ∧
-      val = r.base ∧ minBytes ≤ r.len ∧ r.base.toNat + r.len < 2^64 ∧
+      val = r.base ∧ minBytes ≤ r.len ∧ r.base.toNat + r.span < 2^64 ∧
       (wr = true → r.writable = true) ∧ r.fields = fields
   | .ptrRegion rid minBytes wr fields =>
       rid < maxRid ∧ ∃ r, m.regions rid = some r ∧ r.alive = true ∧
-      val = r.base ∧ minBytes ≤ r.len ∧ r.base.toNat + r.len < 2^64 ∧
+      val = r.base ∧ minBytes ≤ r.len ∧ r.base.toNat + r.span < 2^64 ∧
       (wr = true → r.writable = true) ∧ r.fields = fields
-  | .sliceRegion rid lenVal elemSize wr =>
+  | .sliceRegion rid lenVal elemSize wr guarded =>
       rid < maxRid ∧ elemSize ≥ 1 ∧ elemSize < 2^64 ∧
       ∃ r, m.regions rid = some r ∧ r.alive = true ∧
-      val = r.base ∧ r.len = (env lenVal).toNat * elemSize ∧ r.base.toNat + r.len < 2^64 ∧
-      (wr = true → r.writable = true) ∧ r.fields = []
+      val = r.base ∧ r.len = (env lenVal).toNat * elemSize ∧ r.base.toNat + r.span < 2^64 ∧
+      (wr = true → r.writable = true) ∧ r.fields = [] ∧
+      (guarded = true → elemSize ∈ ([1, 2, 4, 8] : List Nat) ∧ 2^32 * elemSize ≤ r.guardLen)
 
 /-- Concrete meaning of `FlagFact`. -/
 def FlagFact.holds (f : FlagFact) (fl : Flags) (env : ValId → BitVec 64) : Prop :=
@@ -384,7 +401,7 @@ structure Satisfies (maxRid : Nat) (globals : List GlobalSpec) (s : MachineState
   sext32     : ∀ v ∈ abs.sext32, signExtendBits .w32 (env v) = env v
   liveRegs   : ∀ rid ∈ abs.liveRegs, rid < maxRid ∧
                  ∃ r, s.mem.regions rid = some r ∧ r.alive = true ∧ r.inFlight = false ∧
-                      r.base.toNat + r.len < 2^64
+                      r.base.toNat + r.span < 2^64
   pending    : ∀ id ∈ abs.pending, id < maxRid ∧ ∃ r, s.mem.regions id = some r ∧
                  (r.inFlight = true ∨ s.ioCompleted r.base = true)
   flags      : abs.flags.holds s.flags env

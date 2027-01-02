@@ -164,7 +164,7 @@ pub fn build_entry_inv(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Bloc
             .Slice { elem_size, elem_align, is_mut, elem_is_ptr, .. } => {
                 let lvid = LEN_NODE_BASE + vid
                 dbm.set_bounds(lvid, 0, MAX_LEN_63)
-                caps.insert(vid, .SlicePtr { obj: next_obj, elem_size, elem_align, is_mut, len_vid: lvid, elem_is_ptr })
+                caps.insert(vid, .SlicePtr { obj: next_obj, elem_size, elem_align, is_mut, len_vid: lvid, elem_is_ptr, is_guarded_u32: p.is_guarded_u32 })
                 pool_tags.insert(vid, .Untagged)
                 next_obj += 1
             }
@@ -2424,7 +2424,7 @@ priv fn check_simd_mem(
         }
     }
     match cap {
-        .SlicePtr { is_mut, len_vid, elem_size, .. } => {
+        .SlicePtr { is_mut, len_vid, elem_size, is_guarded_u32, .. } => {
             if is_write && !is_mut {
                 diags.push(mallow.diag.Diag.at("E0342", span, "SIMD store to immutable `slice`"))
                 return
@@ -2436,9 +2436,11 @@ priv fn check_simd_mem(
             }
             let needed_elems = (need + es - 1) / es
             let ok = if index is .Some(ix) {
-                st.dbm.prove_le(ZERO_NODE, ix.idx, 0) && st.dbm.prove_le(ix.idx, len_vid, 0 - needed_elems)
+                (st.dbm.prove_le(ZERO_NODE, ix.idx, 0) && st.dbm.prove_le(ix.idx, len_vid, 0 - needed_elems))
+                    || (is_guarded_u32 && needed_elems > 0 && index_fits_guarded_u32(st, ix.idx, needed_elems.to_u64()))
             } else {
                 st.dbm.prove_le(ZERO_NODE, len_vid, 0 - needed_elems)
+                    || (is_guarded_u32 && needed_elems > 0 && needed_elems <= 4_294_967_296)
             }
             if ok {
                 elided_checks += 1
@@ -2492,12 +2494,40 @@ priv fn check_simd_mem(
     }
 }
 
+priv fn index_fits_guarded_u32(st: BlockInv, index: u32, count: u64) -> bool {
+    if count == 0 || count > 4_294_967_296 { return false }
+    let max_idx: i64 = 4_294_967_296i64 - count.to_i64()
+    if st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, ZERO_NODE, max_idx) {
+        return true
+    }
+    if st.tnums.get_cloned(index) is .Some(tn) {
+        let hi = tn.value | tn.mask
+        if hi <= max_idx.to_u64() { return true }
+    }
+    false
+}
+
 priv fn check_slice_access(
     st: BlockInv, base: u32, index: u32, count: u32, is_write: bool, span: mallow.diag.Span,
     mut elided: u32, mut diags: Vec<mallow.diag.Diag>
 ) {
     match st.caps.get_cloned(base) ?? .RawPtr {
-        .SlicePtr { obj, is_mut, len_vid, .. } | .VramPtr { obj, is_mut, len_vid, .. } => {
+        .SlicePtr { obj, is_mut, len_vid, is_guarded_u32, .. } => {
+            if st.in_flight.is_in_flight(obj) {
+                diags.push(mallow.diag.Diag.at("E0346", span, "cannot access buffer while in-flight"))
+            }
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only slice/buffer"))
+            }
+            if (st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, len_vid, 0 - count.to_i64()))
+                || (is_guarded_u32 && index_fits_guarded_u32(st, index, count.to_u64())) {
+                elided += 1
+            } else {
+                let bound = if count == 1 { "idx < len" } else { "idx + $count <= len" }
+                diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove slice index is within bounds `0 <= $bound`"))
+            }
+        }
+        .VramPtr { obj, is_mut, len_vid, .. } => {
             if st.in_flight.is_in_flight(obj) {
                 diags.push(mallow.diag.Diag.at("E0346", span, "cannot access buffer while in-flight"))
             }
@@ -2732,9 +2762,12 @@ priv fn check_call_args(
         let arg_num = k + 1
         match param.ty {
             .Slice { elem_label: pe, is_mut: pm, .. } => {
-                if arg_cap is .SlicePtr { is_mut: am, .. } {
+                if arg_cap is .SlicePtr { is_mut: am, is_guarded_u32: ag, .. } {
                     if pm && !am {
                         diags.push(mallow.diag.Diag.at("E0342", span, "argument $arg_num of '${sig.name}' requires `mut slice<$pe>`"))
+                    }
+                    if param.is_guarded_u32 && !ag {
+                        diags.push(mallow.diag.Diag.at("E0341", span, "argument $arg_num of '${sig.name}' requires `guarded_u32` slice"))
                     }
                     if arg_ty is .Slice { elem_label: ae, .. } {
                         if ae != pe {
@@ -3793,7 +3826,10 @@ pub fn check_hermetic(modules: Vec<WorkspaceModuleResult>) -> Result<(), str> {
             else if m.has_unsafe || declares_unsafe(ast) { "forbids unsafe procedures and blocks" }
             else if !ast.globals.is_empty() || m.ir.index.globals.any({ g => g.is_mut }) { "forbids writable globals" }
             else if !ast.extern_procs.is_empty() || ast.imports.any({ i => i.is_extern }) { "forbids extern declarations" }
-            else if ast.procs.any({ p => p.kind is .Io })
+            else if ast.procs.any({ p => p.params.any({ a => a.is_guarded_u32 }) })
+                || m.ir.procs.any({ p => p.abi_params.any({ a => a.is_guarded_u32 }) }) {
+                "forbids `guarded_u32` host virtual-memory arena assumptions"
+            } else if ast.procs.any({ p => p.kind is .Io })
                 || ast.stmts.any({ s => s.kind is .Asm { mnemonic: "syscall", .. } })
                 || ast.exprs.any({ e => e.kind is .Call { callee: "io_submit" | "io_reclaim" | "gpu_dispatch" | "gpu_wait" | "syscall", .. } })
                 || m.ir.procs.any({ p => p.kind is .Io || p.ops.any({ op => op is .IoSubmit { .. } | .IoReclaim { .. } | .GpuSubmit { .. } }) }) {

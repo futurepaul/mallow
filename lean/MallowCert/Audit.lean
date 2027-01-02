@@ -541,7 +541,7 @@ private def twoReads (shared : Bool) : Bool := Id.run do
      cert := {maxRid := 2,globals := [],invs := #[],fallRens := #[],branchRens := #[]},
      localStackBound := 0,totalStackBound := 0,rank := 0}
   let m : ProgramModule := ⟨[],[],[b],0⟩
-  let region : Region := ⟨0,1,false,false,true,fun _ => 7,[]⟩
+  let region : Region := ⟨0,1,false,false,true,fun _ => 7,[],0⟩
   let mem : Mem := {regions := fun i => if i < 2 then some {region with base := BitVec.ofNat 64 (16*i)} else none}
   let s : MachineState := {pc := 0,regs := ⟨fun _ => 0⟩,flags := {},mem}
   let grants := sharedRegion [⟨0,shared⟩,{rid := 1}] mem
@@ -556,5 +556,78 @@ private def twoReads (shared : Bool) : Bool := Id.run do
 
 #guard twoReads true
 #guard twoReads false
+
+/-! ## `guarded_u32` MMU guard-page slice contract (positive & negative audits) -/
+private def guardedEntry (es : Nat) (wr : Bool) (gd : Bool) : AbsState :=
+  { regVals := Reg.toNat
+    regCaps := fun r => if r == .rdi then .sliceRegion 0 Reg.rsi.toNat es wr gd else .scalar
+    intervals := []
+    tnums := []
+    diffs := []
+    sums := []
+    scaledBy := []
+    liveRegs := [0]
+    flags := .none
+    rdxSignExt := none
+    spDelta := 0
+    slots := []
+    nextVal := 16 }
+
+private def checkGuardedX86 (es : Nat) (wr : Bool) (gd : Bool) (code : Array Insn) : Bool :=
+  (inferProcCert 1 [] (guardedEntry es wr gd) [] [] code).isSome
+
+-- Zero bounds checks (no cmp, no jcc!): u32 zero-extension suffices for load and store.
+#guard checkGuardedX86 8 false true #[
+  .movReg .w32 .rax .rdx,
+  .loadMem .w64 .rax { base := some .rdi, index := some .rax, scale := 8, disp := 0, width := .w64 },
+  .ret]
+#guard checkGuardedX86 8 true true #[
+  .movReg .w32 .rax .rdx,
+  .storeReg .w64 { base := some .rdi, index := some .rax, scale := 8, disp := 0, width := .w64 } .rcx,
+  .ret]
+-- Bitmask `< 2^32` (tnum / interval bound) also suffices with 0 bounds checks.
+#guard checkGuardedX86 4 false true #[
+  .aluImm .and .w64 .rdx 0xFFFF,
+  .loadMem .w32 .rax { base := some .rdi, index := some .rdx, scale := 4, disp := 0, width := .w32 },
+  .ret]
+-- Negative security checks: ALL MUST BE REJECTED!
+-- 1. Unbounded 64-bit u64 index (not proved < 2^32).
+#guard !checkGuardedX86 8 false true #[
+  .loadMem .w64 .rax { base := some .rdi, index := some .rdx, scale := 8, disp := 0, width := .w64 },
+  .ret]
+-- 2. Non-guarded slice with u32 index still requires bounds check against slice.len.
+#guard !checkGuardedX86 8 false false #[
+  .movReg .w32 .rax .rdx,
+  .loadMem .w64 .rax { base := some .rdi, index := some .rax, scale := 8, disp := 0, width := .w64 },
+  .ret]
+-- 3. Negative displacement could underflow below base.
+#guard !checkGuardedX86 8 false true #[
+  .movReg .w32 .rax .rdx,
+  .loadMem .w64 .rax { base := some .rdi, index := some .rax, scale := 8, disp := -8, width := .w64 },
+  .ret]
+-- 4. Write to read-only guarded_u32 slice.
+#guard !checkGuardedX86 8 false true #[
+  .movReg .w32 .rax .rdx,
+  .storeReg .w64 { base := some .rdi, index := some .rax, scale := 8, disp := 0, width := .w64 } .rcx,
+  .ret]
+-- 5. Over-stride access past 2^32 * es (disp=8 on u64 at full u32, or u64 load on slice<u8> at full u32).
+#guard !checkGuardedX86 8 false true #[
+  .movReg .w32 .rax .rdx,
+  .loadMem .w64 .rax { base := some .rdi, index := some .rax, scale := 8, disp := 8, width := .w64 },
+  .ret]
+#guard !checkGuardedX86 1 false true #[
+  .movReg .w32 .rax .rdx,
+  .loadMem .w64 .rax { base := some .rdi, index := some .rax, scale := 1, disp := 0, width := .w64 },
+  .ret]
+-- 6. Unguarded caller slice cannot satisfy a guarded_u32 callee parameter.
+#guard !mapsCap (guardedEntry 8 true false)
+  { name := "g", io := false, exported := false, transfers := false, retained := [],
+    prog := #[.ret], cert := { maxRid := 1, globals := [], invs := #[guardedEntry 8 true true], fallRens := #[], branchRens := #[] },
+    localStackBound := 0, totalStackBound := 0, rank := 0 }
+  ⟨[0], fun i => if i == 0 then some 0 else none⟩
+  (.sliceRegion 0 1 8 true false) (.sliceRegion 0 1 8 true true)
+-- 7. Hermetic policy rejects guarded_u32 exports.
+#guard hasGuardedExport { name := "f", io := false, rdi := .sliceRegion 0 1 8 false true }
+#guard !hasGuardedExport { name := "f", io := false, rdi := .sliceRegion 0 1 8 false false }
 
 end MallowCert.X86Audit

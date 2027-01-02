@@ -116,9 +116,10 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
     (hcaps : ∀ r : Reg, match abs0.regCaps r with
       | .scalar | .rawPtr | .optPtr _ _ _ _ => True
       | .ptrRegion rid minB _ fields => rid < maxRid ∧ minB ≤ 0x80000 ∧ fieldMap rid = fields
-      | .sliceRegion rid lv es _ => rid < maxRid ∧ 1 ≤ es ∧ es < 2^64 ∧ fieldMap rid = [] ∧
+      | .sliceRegion rid lv es _ gd => rid < maxRid ∧ 1 ≤ es ∧ es < 2^64 ∧ fieldMap rid = [] ∧
+          (gd = true → es ∈ ([1, 2, 4, 8] : List Nat)) ∧
           (∀ r', abs0.regVals r' = lv → abs0.regCaps r' = .scalar))
-    (hslice_disj : ∀ r rid lv es wr, abs0.regCaps r = .sliceRegion rid lv es wr →
+    (hslice_disj : ∀ r rid lv es wr gd, abs0.regCaps r = .sliceRegion rid lv es wr gd →
       (∀ g ∈ globals, g.rid ≠ rid) ∧ (∀ r' minB wr' fs, abs0.regCaps r' ≠ .ptrRegion rid minB wr' fs))
     (hlive : ∀ rid ∈ abs0.liveRegs, rid < maxRid) (hpending : abs0.pending = [])
     (hiv : abs0.intervals = [])
@@ -135,23 +136,26 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
     (hpush : abs0.slots = []) :
     ∃ (s0 : MachineState) (env0 : ValId → BitVec 64),
       s0.pc = 0 ∧ Satisfies maxRid globals s0 abs0 env0 := by
-  let regionBase : Nat → BitVec 64 := fun k => BitVec.ofNat 64 ((k + 1) * 0x100000)
-  have hbase_nat : ∀ k : Nat, k < maxRid → (regionBase k).toNat = (k + 1) * 0x100000 := by
+  let regionBase : Nat → BitVec 64 := fun k => BitVec.ofNat 64 ((k + 1) * 0x1000000000)
+  have hbase_nat : ∀ k : Nat, k < maxRid → (regionBase k).toNat = (k + 1) * 0x1000000000 := by
     intro k hk
     simp only [regionBase, BitVec.toNat_ofNat]
     exact Nat.mod_eq_of_lt (by omega)
   let isSliceRid : Nat → Bool := fun k =>
-    Reg.all.any (fun r => match abs0.regCaps r with | .sliceRegion rid _ _ _ => rid == k | _ => false)
+    Reg.all.any (fun r => match abs0.regCaps r with | .sliceRegion rid _ _ _ _ => rid == k | _ => false)
+  let isGuardedRid : Nat → Bool := fun k =>
+    Reg.all.any (fun r => match abs0.regCaps r with | .sliceRegion rid _ _ _ true => rid == k | _ => false)
   let mkReg : Nat → Region := fun k =>
     { base := regionBase k, len := if isSliceRid k then 0 else 0x80000,
-      fields := fieldMap k, writable := true, alive := true, inFlight := false, bytes := fun _ => 0 }
-  have hmk_len_le : ∀ k : Nat, (mkReg k).len ≤ 0x80000 := by
-    intro k; dsimp only [mkReg]; split <;> omega
-  have hmk_nowrap : ∀ k : Nat, k < maxRid → (mkReg k).base.toNat + (mkReg k).len < 2^64 := by
+      fields := fieldMap k, guardLen := if isGuardedRid k then 0x800000000 else 0,
+      writable := true, alive := true, inFlight := false, bytes := fun _ => 0 }
+  have hmk_span_le : ∀ k : Nat, (mkReg k).span ≤ 0x800000000 := by
+    intro k; dsimp only [Region.span, mkReg]; split <;> split <;> omega
+  have hmk_nowrap : ∀ k : Nat, k < maxRid → (mkReg k).base.toNat + (mkReg k).span < 2^64 := by
     intro k hk
     have hbn := hbase_nat k hk
-    have hll := hmk_len_le k
-    dsimp only [mkReg] at hll ⊢
+    have hsl := hmk_span_le k
+    dsimp only [mkReg] at hsl ⊢
     rw [hbn]; omega
   let mem0 : Mem :=
     { regions := fun k => if k < maxRid then some (mkReg k) else none, spDelta := 0 }
@@ -160,7 +164,7 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
     | some r =>
         match abs0.regCaps r with
         | .ptrRegion rid _ _ _ => regionBase rid
-        | .sliceRegion rid _ _ _ => regionBase rid
+        | .sliceRegion rid _ _ _ _ => regionBase rid
         | .scalar | .rawPtr | .optPtr _ _ _ _ => 0#64
     | none => 0#64
   let s0 : MachineState :=
@@ -169,7 +173,7 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
       env0 (abs0.regVals r) =
         match abs0.regCaps r with
         | .ptrRegion rid _ _ _ => regionBase rid
-        | .sliceRegion rid _ _ _ => regionBase rid
+        | .sliceRegion rid _ _ _ _ => regionBase rid
         | .scalar | .rawPtr | .optPtr _ _ _ _ => 0#64 := by
     intro r
     dsimp only [env0]
@@ -191,7 +195,7 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
         have hc := hsc r' (by simpa using hsome)
         simp only [hc]
   have hnot_slice_of_not : ∀ k : Nat,
-      (∀ r rid lv es wr, abs0.regCaps r = .sliceRegion rid lv es wr → rid ≠ k) →
+      (∀ r rid lv es wr gd, abs0.regCaps r = .sliceRegion rid lv es wr gd → rid ≠ k) →
       isSliceRid k = false := by
     intro k hno
     dsimp only [isSliceRid]
@@ -200,8 +204,8 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
     cases hc : abs0.regCaps r with
     | scalar | rawPtr => simp
     | optPtr _ _ _ _ | ptrRegion _ _ _ _ => simp
-    | sliceRegion rid lv es wr =>
-        have hne := hno r rid lv es wr hc
+    | sliceRegion rid lv es wr gd =>
+        have hne := hno r rid lv es wr gd hc
         simp [hne]
   refine ⟨s0, env0, rfl, {
     memWf := ⟨fun i j ri rj hi hj hne hmi hmj => by
@@ -215,18 +219,18 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
         have hnat : (regionBase i).toNat = (regionBase j).toNat := congrArg BitVec.toNat heq
         omega
       · intro _ _
-        have li := hmk_len_le i
-        have lj := hmk_len_le j
-        dsimp only [mkReg] at li lj ⊢
+        have si := hmk_span_le i
+        have sj := hmk_span_le j
+        dsimp only [mkReg] at si sj ⊢
         omega
     , fun g hg => by
       rcases hglob g hg with ⟨hlt, hsz, halign⟩
-      have hns : isSliceRid g.rid = false := hnot_slice_of_not g.rid (fun r rid lv es wr hc heq =>
-        (hslice_disj r rid lv es wr hc).1 g hg heq.symm)
+      have hns : isSliceRid g.rid = false := hnot_slice_of_not g.rid (fun r rid lv es wr gd hc heq =>
+        (hslice_disj r rid lv es wr gd hc).1 g hg heq.symm)
       refine ⟨hlt, mkReg g.rid, by simp [s0, mem0, hlt], rfl, ?_, hmk_nowrap g.rid hlt, fun _ => rfl, ?_, hfields g hg⟩
       · dsimp only [mkReg]; rw [hns]; simpa using hsz
       · dsimp only [mkReg]; rw [hbase_nat g.rid hlt]
-        exact Nat.dvd_trans halign (Nat.dvd_mul_left _ _)⟩
+        exact Nat.dvd_trans halign (Nat.dvd_trans (show 0x100000 ∣ 0x1000000000 by decide) (Nat.dvd_mul_left _ _))⟩
     regVals := fun _ => rfl
     regCaps := fun r => by
       have hc := hcaps r
@@ -239,20 +243,30 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
       | ptrRegion rid minB wr fields =>
           rw [hcr] at hc
           rcases hc with ⟨hlt, hmin, hf⟩
-          have hns : isSliceRid rid = false := hnot_slice_of_not rid (fun r0 rid0 lv0 es0 wr0 hc0 heq => by
-            subst heq; exact (hslice_disj r0 rid0 lv0 es0 wr0 hc0).2 r minB wr fields hcr)
+          have hns : isSliceRid rid = false := hnot_slice_of_not rid (fun r0 rid0 lv0 es0 wr0 gd0 hc0 heq => by
+            subst heq; exact (hslice_disj r0 rid0 lv0 es0 wr0 gd0 hc0).2 r minB wr fields hcr)
           refine ⟨hlt, mkReg rid, by simp [mem0, hlt], rfl, rfl, ?_, hmk_nowrap rid hlt, fun _ => rfl, hf⟩
           dsimp only [mkReg]; rw [hns]; simpa using hmin
-      | sliceRegion rid lv es wr =>
+      | sliceRegion rid lv es wr gd =>
           rw [hcr] at hc
-          rcases hc with ⟨hlt, hes1, heslt, hf, hsc⟩
+          rcases hc with ⟨hlt, hes1, heslt, hf, hgd, hsc⟩
           have hlv0 : env0 lv = 0#64 := henv_scalar lv hsc
           have his : isSliceRid rid = true := by
             dsimp only [isSliceRid]
             rw [List.any_eq_true]
             exact ⟨r, Reg.mem_all r, by simp [hcr]⟩
-          refine ⟨hlt, hes1, heslt, mkReg rid, by simp [mem0, hlt], rfl, rfl, ?_, hmk_nowrap rid hlt, fun _ => rfl, hf⟩
-          dsimp only [mkReg]; rw [his, hlv0]; simp
+          refine ⟨hlt, hes1, heslt, mkReg rid, by simp [mem0, hlt], rfl, rfl, ?_, hmk_nowrap rid hlt, fun _ => rfl, hf, fun hgt => ?_⟩
+          · dsimp only [mkReg]; rw [his, hlv0]; simp
+          · have hes_mem := hgd hgt
+            have hig : isGuardedRid rid = true := by
+              dsimp only [isGuardedRid]
+              rw [List.any_eq_true]
+              exact ⟨r, Reg.mem_all r, by simp [hcr, hgt]⟩
+            refine ⟨hes_mem, ?_⟩
+            dsimp only [mkReg]
+            rw [hig]
+            simp only [↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hes_mem ⊢
+            rcases hes_mem with rfl | rfl | rfl | rfl <;> decide
     intervals := by rw [hiv]; intro p hp; cases hp
     tnums := by rw [htn]; intro p hp; cases hp
     diffs := by rw [hdiff]; intro e he; cases he

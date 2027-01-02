@@ -110,6 +110,8 @@ private def joinCap (a b : RegCap) : RegCap :=
   match a, b with
   | .ptrRegion r n w f, .ptrRegion s m u g =>
     if r == s && f == g then .ptrRegion r (min n m) (w && u) f else .rawPtr
+  | .sliceRegion r l n w g, .sliceRegion s k m u h =>
+    if r == s && l == k && n == m then .sliceRegion r l n (w && u) (g && h) else .rawPtr
   | _, _ => .rawPtr
 
 /-- One fresh name per distinct pair preserves aliases between registers and

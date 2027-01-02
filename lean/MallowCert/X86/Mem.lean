@@ -138,14 +138,14 @@ theorem store_preserves_capValid {maxRid m rid r off n env val cap bits} {v : Bi
         exact ⟨storeBytesToRegion r off n v, by simp, ha, hb, hl, hnw, hw⟩
       · have hf : (k == rid) = false := beq_false_of_ne hk
         exact ⟨rk, by simp [hf, hrk], ha, hb, hl, hnw, hw⟩
-  | sliceRegion k lv es wr =>
-      rcases hc with ⟨hlt, hes1, heslt, rk, hrk, ha, hb, hl, hnw, hw⟩
+  | sliceRegion k lv es wr gd =>
+      rcases hc with ⟨hlt, hes1, heslt, rk, hrk, ha, hb, hl, hnw, hw, hf, hgd⟩
       refine ⟨hlt, hes1, heslt, ?_⟩
       by_cases hk : k = rid
       · subst hk; rw [hrk] at hreg; cases hreg
-        exact ⟨storeBytesToRegion r off n v, by simp, ha, hb, hl, hnw, hw⟩
-      · have hf : (k == rid) = false := beq_false_of_ne hk
-        exact ⟨rk, by simp [hf, hrk], ha, hb, hl, hnw, hw⟩
+        exact ⟨storeBytesToRegion r off n v, by simp, ha, hb, hl, hnw, hw, hf, hgd⟩
+      · have hne : (k == rid) = false := beq_false_of_ne hk
+        exact ⟨rk, by simp [hne, hrk], ha, hb, hl, hnw, hw, hf, hgd⟩
 
 theorem store_preserves_slots {maxRid m rid r off n env bits} {v : BitVec bits}
     (hreg : m.regions rid = some r) :
@@ -183,7 +183,7 @@ theorem rawStore_isolated {m addr n maxRid globals rid r bits} (v : BitVec bits)
     MemWF maxRid globals m' ∧
     (∀ j, j ≠ rid → m'.regions j = m.regions j) ∧
     ∀ j other, j < maxRid → j ≠ rid → m.regions j = some other →
-      ∀ k, k < other.len →
+      ∀ k, k < other.span →
         other.base.toNat + k < addr.toNat ∨ addr.toNat + n ≤ other.base.toNat + k := by
   obtain ⟨hr, ok, lt⟩ := findValidRegion_spec hf
   refine ⟨store_preserves_memWF hwf hr, fun j ne => by simp [ne], ?_⟩
@@ -289,14 +289,14 @@ theorem setInFlight_preserves_capValid {maxRid m rid r fl env val cap}
         exact ⟨{ r with inFlight := fl }, by simp, ha, hb, hl, hnw, hw⟩
       · have hf : (k == rid) = false := beq_false_of_ne hk
         exact ⟨rk, by simp [hf, hrk], ha, hb, hl, hnw, hw⟩
-  | sliceRegion k lv es wr =>
-      rcases hc with ⟨hlt, hes1, heslt, rk, hrk, ha, hb, hl, hnw, hw⟩
+  | sliceRegion k lv es wr gd =>
+      rcases hc with ⟨hlt, hes1, heslt, rk, hrk, ha, hb, hl, hnw, hw, hf, hgd⟩
       refine ⟨hlt, hes1, heslt, ?_⟩
       by_cases hk : k = rid
       · subst hk; rw [hrk] at hreg; cases hreg
-        exact ⟨{ r with inFlight := fl }, by simp, ha, hb, hl, hnw, hw⟩
-      · have hf : (k == rid) = false := beq_false_of_ne hk
-        exact ⟨rk, by simp [hf, hrk], ha, hb, hl, hnw, hw⟩
+        exact ⟨{ r with inFlight := fl }, by simp, ha, hb, hl, hnw, hw, hf, hgd⟩
+      · have hne : (k == rid) = false := beq_false_of_ne hk
+        exact ⟨rk, by simp [hne, hrk], ha, hb, hl, hnw, hw, hf, hgd⟩
 
 theorem setInFlight_preserves_slots {maxRid m rid r fl env}
     (hreg : m.regions rid = some r) :

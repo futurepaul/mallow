@@ -14,6 +14,7 @@ def Window.disjoint (a b : Window) := a.hi ≤ b.lo ∨ b.hi ≤ a.lo
 def Window.region (w : Window) (r : Region) (stride : Nat) : Region :=
   { r with base := BitVec.ofNat 64 (r.base.toNat + w.lo * stride)
            len := (w.hi - w.lo) * stride
+           guardLen := 0
            bytes := fun k => r.bytes (w.lo * stride + k) }
 
 /-- A nonempty child also has a representable base if the parent's
@@ -56,6 +57,11 @@ theorem Window.separated {a b : Window} {n stride} {r : Region}
     (pa : 0 < (a.region r stride).len) (pb : 0 < (b.region r stride).len) :
     (a.region r stride).separated (b.region r stride) := by
   intro _
+  have hspa : (a.region r stride).span = (a.region r stride).len := by
+    simp [Region.span, Window.region]
+  have hspb : (b.region r stride).span = (b.region r stride).len := by
+    simp [Region.span, Window.region]
+  rw [hspa, hspb]
   rcases ord with h | h
   · have hb := before size nowrap sa sb h pa pb
     exact ⟨fun eq => by rw [eq] at hb; omega, fun _ _ => .inl hb⟩

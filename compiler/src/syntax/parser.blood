@@ -353,14 +353,16 @@ priv fn at_modifier(p: Parser, word: str, in_type: bool) -> bool {
     else { is_name_like(next) || next is .KwMut | .KwConst }
 }
 
-priv fn eat_modifier(mut p: Parser, word: str, in_type: bool, mut set: bool, allowed: bool) {
+priv fn eat_modifier(mut p: Parser, word: str, in_type: bool, mut set: bool, allowed: bool,
+    only_msg: str = "a parameter of a safe `export proc`",
+    help_msg: str = "Lean proves it for the symbols that an object exports; declare it there"
+) {
     while at_modifier(p, word, in_type) {
         let sp = advance(mut p).span
         if set { push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "duplicate `$word` on a parameter")) }
         else if !allowed {
             push_diag(mut p, mallow.diag.Diag.with_help(
-                "E0102", sp, "`$word` is only allowed on a parameter of a safe `export proc`",
-                "Lean proves it for the symbols that an object exports; declare it there"
+                "E0102", sp, "`$word` is only allowed on $only_msg", help_msg
             ))
         }
         set = true
@@ -413,8 +415,9 @@ priv struct ProcSignature {
 }
 
 // `is_entry` marks a safe exported procedure, whose policy row can hold the
-// `secret` and `volatile` parameters.
-priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is_inline: bool = false, is_entry: bool = false) -> ProcSignature {
+// `secret` and `volatile` parameters. `allow_guarded` permits `guarded_u32`
+// slices on safe and `io` procedures (both exported and local helpers).
+priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is_inline: bool = false, is_entry: bool = false, allow_guarded: bool = false) -> ProcSignature {
     let _ = expect(mut p, .LParen, "'('")
     let params: Vec<Param> = []
     let block: Option<mallow.diag.Span> = .None
@@ -425,11 +428,18 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
         }
         let is_secret = false
         let is_volatile = false
+        let is_guarded_u32 = false
         eat_modifier(mut p, "secret", false, mut is_secret, is_entry)
         if at_modifier(p, "volatile", false) {
             let sp = advance(mut p).span
             push_diag(mut p, mallow.diag.Diag.with_help(
                 "E0102", sp, "`volatile` belongs to the type of a parameter", "write it after the colon, as in `msg: volatile slice<u8>`"
+            ))
+        }
+        if at_modifier(p, "guarded_u32", false) {
+            let sp = advance(mut p).span
+            push_diag(mut p, mallow.diag.Diag.with_help(
+                "E0102", sp, "`guarded_u32` belongs to the type of a parameter", "write it after the colon, as in `h: guarded_u32 mut slice<u64>`"
             ))
         }
         let psp = peek_span(p)
@@ -439,6 +449,10 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
         let _ = expect(mut p, .Colon, "':'")
         eat_modifier(mut p, "secret", true, mut is_secret, is_entry)
         eat_modifier(mut p, "volatile", true, mut is_volatile, is_entry)
+        eat_modifier(mut p, "guarded_u32", true, mut is_guarded_u32, allow_guarded,
+            "a parameter of a safe or `io` procedure",
+            "declare `guarded_u32` on a safe or `io` procedure (not `extern`, `unsafe`, `gpu`, or `inline`)"
+        )
         let takes_block = at_block_type(p)
         let pty = if takes_block { parse_block_type(mut p) } else { parse_param_type_maybe_reg(mut p, is_unsafe) }
         if takes_block { block = .Some(psp) }
@@ -447,7 +461,7 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
         }
         if !qualifier.is_empty() { pty = qualify_param(mut p, qualifier, pname, pty, is_inline, psp) }
         let is_mut = is_inline && qualifier == "mut" && p.module.types[pty.idx.to_u64()].kind is .Array { .. }
-        params.push(Param { name: pname, ty: pty, is_mut, is_secret, is_volatile, span: psp })
+        params.push(Param { name: pname, ty: pty, is_mut, is_secret, is_volatile, is_guarded_u32, span: psp })
         if !eat(mut p, .Comma) {
             break
         }
@@ -816,7 +830,8 @@ priv fn parse_proc_decl(mut p: Parser) {
     }
 
     let is_entry = is_export && (kind is .Safe | .Io)
-    let sig = parse_proc_signature(mut p, false, is_unsafe, is_inline && !is_unsafe && !is_gpu, is_entry)
+    let allow_guarded = kind is .Safe | .Io
+    let sig = parse_proc_signature(mut p, false, is_unsafe, is_inline && !is_unsafe && !is_gpu, is_entry, allow_guarded)
     let body = parse_block(mut p)
     p.module.procs.push(ProcDecl {
         fuel

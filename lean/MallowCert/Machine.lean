@@ -212,6 +212,16 @@ structure Region where
   alive    : Bool
   bytes    : Nat → UInt8
   fields   : FieldSpans := []
+  /-- Reserved contiguous virtual span (committed + PROT_NONE guard pages).
+      Zero for ordinary regions; >= `2^32 * elemSize` for `guarded_u32` slices. -/
+  guardLen : Nat := 0
+
+/-- Full contiguous virtual span covered by a region (live bytes plus any MMU guard zone). -/
+def Region.span (r : Region) : Nat := max r.len r.guardLen
+
+theorem Region.len_le_span (r : Region) : r.len ≤ r.span := Nat.le_max_left _ _
+
+theorem Region.guardLen_le_span (r : Region) : r.guardLen ≤ r.span := Nat.le_max_right _ _
 
 /-- Concurrency is an entry grant, separate from the physical record so
     existing positional Region constructors keep their ABI. The grant follows
@@ -226,8 +236,8 @@ structure RegionSpec where
 def Region.separated (a b : Region) : Prop :=
   (a.writable = true ∨ b.writable = true) →
   a.base ≠ b.base ∧
-  (0 < a.len → 0 < b.len →
-    a.base.toNat + a.len ≤ b.base.toNat ∨ b.base.toNat + b.len ≤ a.base.toNat)
+  (0 < a.span → 0 < b.span →
+    a.base.toNat + a.span ≤ b.base.toNat ∨ b.base.toNat + b.span ≤ a.base.toNat)
 
 theorem Region.readOnly_alias (r : Region) (h : r.writable = false) : r.separated r := by
   simp [Region.separated, h]
@@ -246,7 +256,7 @@ def Mem.canAccess (m : Mem) (rid : RegionId) (addr : BitVec 64) (accessBytes : N
       r.alive && !r.inFlight && (!isWrite || r.writable) &&
       (addr.toNat ≥ r.base.toNat) &&
       (let off := addr.toNat - r.base.toNat
-       off + accessBytes ≤ r.len && r.base.toNat + r.len < 2^64 &&
+       off + accessBytes ≤ r.span && r.base.toNat + r.span < 2^64 &&
        (!isWrite || rawWriteOK r.fields off (off + accessBytes)))
 
 /-- Check if ANY live, non-InFlight region covers `[addr, addr + accessBytes)` safely! -/

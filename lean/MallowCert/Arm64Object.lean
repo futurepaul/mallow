@@ -302,6 +302,7 @@ def checkModuleProc (q : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn
     text. The decoded ISA has no supervisor call or indirect call opcode. -/
 def checkHermetic (p : Arm64Policy) (o : ObjectSpec) : Bool :=
   o.bss == 0 && p.globals.all (!·.write) &&
+  p.slices.all (!·.guarded) && p.targets.all (fun q => q.slices.all (!·.guarded)) &&
   o.symbols.all (fun s => s.shndx == 1 || s.shndx == 2) &&
   o.code.all fun
     | .bl name => o.symbols.any fun s => s.name == name && s.shndx == 1
@@ -354,7 +355,7 @@ theorem arm64_hermetic_policy_sound {f p cert o bytes}
   simp only [arm64_checkObject,guest,Bool.not_true,Bool.false_or,checkHermetic,
     Bool.and_eq_true,beq_iff_eq,List.all_eq_true,Bool.not_eq_true',Bool.or_eq_true,
     Array.all_eq_true] at ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨bss,globals⟩,syms⟩,calls⟩,_⟩,_⟩,_⟩,_⟩ := ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨bss,globals⟩,_⟩,_⟩,syms⟩,calls⟩,_⟩,_⟩,_⟩,_⟩ := ok
   refine ⟨file,bss,globals,syms,?_,safe⟩
   intro name member
   obtain ⟨i,hi,eq⟩ := Array.mem_iff_getElem.mp member

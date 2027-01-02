@@ -191,6 +191,7 @@ pub struct FrozenParam {
     pub distinct_name: str = ""
     pub is_secret: bool = false
     pub is_volatile: bool = false
+    pub is_guarded_u32: bool = false
     pub name: str
     pub ty: IrType
     pub span: mallow.diag.Span
@@ -276,6 +277,7 @@ pub fn ModuleIndex.volatile_masks(idx: ModuleIndex) -> Map<str, u64> { export_ma
 // output holds no CPU procedure.
 priv fn secret_targets() -> Vec<mallow.syntax.TargetArch> { [.X86_64, .Arm64, .Wasm32] }
 priv fn volatile_targets() -> Vec<mallow.syntax.TargetArch> { [.X86_64, .Arm64, .Wasm32] }
+priv fn guarded_u32_targets() -> Vec<mallow.syntax.TargetArch> { [.X86_64, .Arm64] }
 
 priv fn check_modifiers(
     pr: mallow.syntax.ProcDecl, param: mallow.syntax.Param, ty: IrType, target: mallow.syntax.TargetArch,
@@ -298,6 +300,20 @@ priv fn check_modifiers(
         } else if pr.params.len() > 64 {
             diags.push(mallow.diag.Diag.at("E0302", param.span,
                 "`$word` requires at most 64 parameters, and '${pr.name}' has ${pr.params.len()}"))
+        }
+    }
+    if param.is_guarded_u32 {
+        let elem_ok = if ty is .Slice { elem_size, .. } {
+            elem_size == 1 || elem_size == 2 || elem_size == 4 || elem_size == 8
+        } else { false }
+        if !elem_ok {
+            diags.push(mallow.diag.Diag.with_help("E0302", param.span,
+                "`guarded_u32` parameter '${param.name}' must be a `slice<T>` with 1, 2, 4, or 8-byte elements, not '${ty.display()}'",
+                "use a 1, 2, 4, or 8-byte scalar element type such as `slice<u8>`, `slice<u32>`, or `mut slice<u64>`"))
+        } else if !guarded_u32_targets().contains(target) {
+            diags.push(mallow.diag.Diag.with_help("E0302", param.span,
+                "`guarded_u32` parameter '${param.name}' of '${pr.name}' is not supported on target ${target.name()}",
+                "Lean proves `guarded_u32` on x86_64 and arm64"))
         }
     }
 }
@@ -1043,10 +1059,10 @@ pub fn freeze_module(
                     "use scalar `f32` or `f64`"
                 ))
             }
-            if param.is_secret || param.is_volatile { check_modifiers(pr, param, pty, target, mut diags) }
+            if param.is_secret || param.is_volatile || param.is_guarded_u32 { check_modifiers(pr, param, pty, target, mut diags) }
             params.push(FrozenParam {
                 name: param.name.clone(), ty: pty, span: param.span, distinct_name: distinct_name(m, idx, param.ty)
-                is_secret: param.is_secret, is_volatile: param.is_volatile
+                is_secret: param.is_secret, is_volatile: param.is_volatile, is_guarded_u32: param.is_guarded_u32
             })
         }
         let ret_ty: IrType = if pr.ret_ty is .Some(rtid) {

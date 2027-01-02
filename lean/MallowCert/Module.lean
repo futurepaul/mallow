@@ -54,7 +54,7 @@ def validCallerArgs (b : ProcBundle) (a : AbsState) : Bool :=
     | some r => r != .rsp && a.regCaps r == .scalar
     | none => args.any fun p => p.slot.vid == v && p.slot.cap == .scalar
   let paired := fun cap => match cap with
-    | RegCap.sliceRegion _ len elem _ => scalarId len && decide (0 < elem ∧ elem < 2^64)
+    | RegCap.sliceRegion _ len elem _ gd => scalarId len && decide (0 < elem ∧ elem < 2^64) && (!gd || [1, 2, 4, 8].contains elem)
     | _ => true
   decide (args.map (·.slot.off)).Nodup && decide (args.map (·.slot.vid)).Nodup &&
     Reg.all.all (fun r => paired (a.regCaps r)) &&
@@ -159,7 +159,7 @@ def formal (e : AbsState) (r : Reg) : CallArgCheck :=
   match e.regCaps r with
   | .scalar | .rawPtr => .scalar
   | .optPtr _ n w fs | .ptrRegion _ n w fs => .ptrRegion r n w fs
-  | .sliceRegion _ l n w =>
+  | .sliceRegion _ l n w _ =>
     -- Split handles have no register-only annotation. mapsCap checks both words.
     match Reg.ofNat? l with
     | some lr => .sliceRegion r lr n w
@@ -209,12 +209,12 @@ def mapsCap (a : AbsState) (c : ProcBundle) (ρ : RegionMap) (src dst : RegCap) 
   | .ptrRegion i n w fs | .optPtr i n w fs =>
     match src with
     | .ptrRegion j m wr gs => ρ.get i == some j && decide (gs = fs ∧ n ≤ m ∧ (w = true → wr = true ∧ ρ.inverse j = some i))
-    | .sliceRegion j _ _ wr => ρ.get i == some j && decide ([] = fs ∧ n = 0 ∧ (w = true → wr = true ∧ ρ.inverse j = some i))
+    | .sliceRegion j _ _ wr _ => ρ.get i == some j && decide ([] = fs ∧ n = 0 ∧ (w = true → wr = true ∧ ρ.inverse j = some i))
     | _ => false
-  | .sliceRegion i l n w =>
+  | .sliceRegion i l n w g =>
     match src with
-    | .sliceRegion j v m wr => ρ.get i == some j &&
-        decide (v = actual a c l ∧ m = n ∧ (w = true → wr = true ∧ ρ.inverse j = some i))
+    | .sliceRegion j v m wr gs => ρ.get i == some j &&
+        decide (v = actual a c l ∧ m = n ∧ (w = true → wr = true ∧ ρ.inverse j = some i) ∧ (g = true → gs = true))
     | _ => false
 
 def checkOutgoing (a e : AbsState) (c : ProcBundle) : Bool :=
@@ -496,7 +496,7 @@ theorem checkRequires_sound {maxRid globals s a env e c}
 
 def globalsLive (globals : List GlobalSpec) (caller : Mem) : Prop :=
   ∀ g ∈ globals, ∃ r, caller.regions g.rid = some r ∧
-    r.alive = true ∧ r.inFlight = false ∧ r.base.toNat + r.len < 2^64
+    r.alive = true ∧ r.inFlight = false ∧ r.base.toNat + r.span < 2^64
 
 theorem globalsAvailable_sound {b : ProcBundle} {globals s a env}
     (hs : Satisfies b.cert.maxRid b.cert.globals s a env)
@@ -514,7 +514,7 @@ structure FrameView (c : ProcBundle) (e : AbsState) (s : MachineState) (mem : Me
   shared : ∀ g ∈ c.cert.globals, mem.regions g.rid = s.mem.regions g.rid
   localLive : ∀ id ∈ e.liveRegs, (∀ g ∈ c.cert.globals, g.rid ≠ id) → id < c.cert.maxRid ∧
     ∃ r, mem.regions id = some r ∧ r.alive = true ∧ r.inFlight = false ∧
-         r.base.toNat + r.len < 2^64
+         r.base.toNat + r.span < 2^64
 
 private theorem RegionMap.unique {ρ : RegionMap} {i j} (h : ρ.inverse j = some i) :
     ρ.ids.filter (fun k => ρ.resolve k == some j) = [i] := by
@@ -595,19 +595,19 @@ private theorem mappedCap_valid {maxRid globals s a env e c val src dst}
         Nat.le_trans ok.2.2.1 len, nw, (fun hw => Bool.and_eq_true_iff.mpr
           ⟨beq_iff_eq.mpr (ok.2.2.2 hw).2, perm (ok.2.2.2 hw).1⟩), fields.trans ok.2.1⟩
     case sliceRegion =>
-      obtain ⟨_, _, _, reg, hr, alive, base, _, nw, perm, fields⟩ := cap
+      obtain ⟨_, _, _, reg, hr, alive, base, _, nw, perm, fields, _⟩ := cap
       exact ⟨(separated_get sep ok.1).2.1, _, lift ok.1 hr, alive, base,
         by rw [ok.2.2.1]; exact Nat.zero_le _, nw, (fun hw => Bool.and_eq_true_iff.mpr
           ⟨beq_iff_eq.mpr (ok.2.2.2 hw).2, perm (ok.2.2.2 hw).1⟩), fields.trans ok.2.1⟩
-  | sliceRegion i l n w =>
+  | sliceRegion i l n w g =>
     cases src <;> simp only [mapsCap, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
       Bool.false_eq_true] at ok
     case sliceRegion =>
-      obtain ⟨_, pos, lt, reg, hr, alive, base, len, nw, perm, fields⟩ := cap
+      obtain ⟨_, pos, lt, reg, hr, alive, base, len, nw, perm, fields, guardH⟩ := cap
       rw [← ok.2.2.1]
       refine ⟨(separated_get sep ok.1).2.1, pos, lt, _, lift ok.1 hr, alive,
         base, ?_, nw, (fun hw => Bool.and_eq_true_iff.mpr
-          ⟨beq_iff_eq.mpr (ok.2.2.2 hw).2, perm (ok.2.2.2 hw).1⟩), fields⟩
+          ⟨beq_iff_eq.mpr (ok.2.2.2.1 hw).2, perm (ok.2.2.2.1 hw).1⟩), fields, fun hg => guardH (ok.2.2.2.2 hg)⟩
       change reg.len = _
       rw [len, ok.2.1, callEnv_eq hs sep]
       rfl
@@ -731,7 +731,7 @@ theorem exportedEntry {b : ProcBundle} {e : AbsState} {s : MachineState} {words 
     (hsaved : s.entry = s.regs)
     (hcaps : ∀ r, CapValid b.cert.maxRid s.mem (abiEnv s.regs words) (s.regs.get r) (e.regCaps r))
     (hlive : ∀ id ∈ e.liveRegs, id < b.cert.maxRid ∧ ∃ r,
-      s.mem.regions id = some r ∧ r.alive = true ∧ r.inFlight = false ∧ r.base.toNat + r.len < 2^64)
+      s.mem.regions id = some r ∧ r.alive = true ∧ r.inFlight = false ∧ r.base.toNat + r.span < 2^64)
     (hargs : ∀ p ∈ b.cert.callerArgs, s.slots p.slot.off = some (abiEnv s.regs words p.slot.vid) ∧
       CapValid b.cert.maxRid s.mem (abiEnv s.regs words) (abiEnv s.regs words p.slot.vid) p.slot.cap) :
     Satisfies b.cert.maxRid b.cert.globals s e (abiEnv s.regs words) := by
@@ -1944,7 +1944,7 @@ private def program : ProgramModule :=
 #guard certifyModule program
 
 private def reg (base : Nat) : Region :=
-  ⟨BitVec.ofNat 64 base, 8, true, false, true, fun _ => 17, []⟩
+  ⟨BitVec.ofNat 64 base, 8, true, false, true, fun _ => 17, [], 0⟩
 
 private def start : MachineState :=
   let rf : RegFile := ⟨fun r => if r == .rdi then 32 else 0⟩

@@ -9,8 +9,8 @@ namespace MallowCert.Arm64
 def MemWF (im : Image) : Prop :=
   im.stackLo ≤ im.stackHi ∧ im.stackHi < 2^64 ∧
   im.regions.Pairwise Region.separated ∧
-  ∀ r ∈ im.regions, r.base.toNat + r.len < 2^64 ∧
-    (r.base.toNat + r.len ≤ im.stackLo ∨ im.stackHi ≤ r.base.toNat)
+  ∀ r ∈ im.regions, r.base.toNat + r.span < 2^64 ∧
+    (r.base.toNat + r.span ≤ im.stackLo ∨ im.stackHi ≤ r.base.toNat)
 
 instance (a b : Region) : Decidable (a.separated b) := by
   unfold Region.separated
@@ -33,7 +33,7 @@ theorem access_sound {im : Image} {s : State} {p size : Nat} {write : Bool}
     (hs : stackOK im s) (h : im.access s p size write = true) :
     (im.stackLo ≤ s.sp.toNat ∧ s.sp.toNat ≤ p ∧ p + size ≤ im.stackHi) ∨
     ∃ r ∈ im.regions, r.alive = true ∧ r.inFlight = false ∧ r.base.toNat ≤ p ∧
-      p + size ≤ r.base.toNat + r.len ∧ (write = true → r.writable = true ∧
+      p + size ≤ r.base.toNat + r.span ∧ (write = true → r.writable = true ∧
         rawWriteOK r.fields (p-r.base.toNat) (p+size-r.base.toNat) = true) := by
   simp [Image.access] at h
   rcases h with ⟨⟨lo, hi⟩,_⟩ | ⟨r, hr, ⟨⟨⟨alive, owned⟩, lo⟩, hi⟩, hw⟩
@@ -367,6 +367,7 @@ structure Slice where
   stride : Nat
   write : Bool
   volatile : Bool := false
+  guarded : Bool := false
   deriving DecidableEq
 
 structure DataGrant where
@@ -446,7 +447,8 @@ structure Entry (p : Arm64Policy) (im : Image) (e : State) : Prop where
     (l.count.read e).toNat < 2^63 ∧
     ∃ r ∈ im.regions, r.base = l.base.read e ∧ r.len = (l.count.read e).toNat * l.stride ∧
       r.alive = true ∧ r.inFlight = false ∧
-      (l.write = true → r.writable = true ∧ r.fields = [])
+      (l.write = true → r.writable = true ∧ r.fields = []) ∧
+      (l.guarded = true → l.stride ∈ ([1, 2, 4, 8] : List Nat) ∧ 2^32 * l.stride ≤ r.guardLen)
   args : ∀ arg ∈ p.args, e.sp.toNat + arg.1 + arg.2 ≤ im.stackHi ∧
     ∀ i < arg.2, e.initialized (e.sp.toNat + arg.1 + i) = true
   ptrs : ∀ l ∈ p.ptrs, l.base.ok ∧

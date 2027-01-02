@@ -1,0 +1,322 @@
+namespace mallow.emit
+
+test "guarded_u32 syntax, formatting round-trip, and ordinary identifier usage" {
+    let src = """
+        target x86_64;
+        proc helper(h: guarded_u32 slice<u64>, idx: u32) -> u64 {
+          return h[idx];
+        }
+        export proc run(h: guarded_u32 mut slice<u64>, v: volatile guarded_u32 slice<u32>, idx: u32) -> u64 {
+          h[idx] = helper(h, idx) + u64(v[idx]);
+          return h[idx];
+        }
+        export proc ident_ok(guarded_u32: u32) -> u32 {
+          return guarded_u32 + 1;
+        }
+        """
+    let parsed = mallow.syntax.parse_source(src)
+    assert parsed.diags.is_empty()
+    assert parsed.module.procs[0].params[0].is_guarded_u32
+    assert parsed.module.procs[1].params[0].is_guarded_u32 && !parsed.module.procs[1].params[0].is_volatile
+    assert parsed.module.procs[1].params[1].is_guarded_u32 && parsed.module.procs[1].params[1].is_volatile
+    assert !parsed.module.procs[2].params[0].is_guarded_u32 && parsed.module.procs[2].params[0].name == "guarded_u32"
+    let formatted = mallow.syntax.format_module(parsed.module)
+    assert formatted.contains("h: guarded_u32 slice<u64>")
+    assert formatted.contains("h: guarded_u32 mut slice<u64>")
+    assert formatted.contains("v: volatile guarded_u32 slice<u32>")
+    let reparsed = mallow.syntax.parse_source(formatted)
+    assert reparsed.diags.is_empty() && mallow.syntax.format_module(reparsed.module) == formatted
+}
+
+test "guarded_u32 x86-64: Lean cert, CFG-TV 100%, 0 bounds checks, assumptions, and C header" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            proc helper_read(h: guarded_u32 slice<u64>, idx: u32) -> u64 {
+                return h[idx];
+            }
+            export proc heap_load(h: guarded_u32 slice<u64>, idx: u32) -> u64 {
+                return h[idx];
+            }
+            export proc heap_store(h: guarded_u32 mut slice<u64>, idx: u32, val: u64) {
+                h[idx] = val;
+            }
+            export proc heap_masked(h: guarded_u32 slice<u32>, raw: u64) -> u32 {
+                return h[raw & 0xFFFF];
+            }
+            export proc heap_via_helper(h: guarded_u32 slice<u64>, idx: u32) -> u64 {
+                return helper_read(h, idx);
+            }
+            export proc heap_chase(h: guarded_u32 slice<u64>, start: u32, steps: u32) -> u64 {
+                lease cur: u32 = start;
+                lease acc: u64 = 0;
+                for k in 0..steps {
+                    lease v: u64 = h[cur];
+                    acc = acc + v;
+                    cur = u32(v);
+                }
+                return acc;
+            }
+            """
+        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert comp.diags.is_empty()
+        let vrep = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
+        assert vrep.diags.is_empty()
+        // Explicit host preconditions must appear in `--assumptions`!
+        assert vrep.assumptions.any { a => a.contains("host precondition: proc 'heap_load' slice 'h' requires guarded_u32 virtual arena (>= 32 GiB PROT_NONE guard for u64 elements)") }
+        assert vrep.assumptions.any { a => a.contains("host precondition: proc 'heap_masked' slice 'h' requires guarded_u32 virtual arena (>= 16 GiB PROT_NONE guard for u32 elements)") }
+
+        // Lower and certify with Lean + 100% CFG-TV coverage.
+        let xm = lower_to_x86(comp.ir, mallow.verify.analyze_callgraph(comp.ir, 0))?
+        let policy = mallow.verify.public_policy_wire(comp.ir)
+        let cert = certify_with_policy(comp.ir, xm, policy)?
+        assert cert.cfg.skipped_procs == 0 && cert.cfg.checked_procs == 6
+
+        // Verify ZERO bounds-check instructions (cmp/jcc/trap) in heap_load and heap_store!
+        for pr in xm.procs {
+            if pr.name == "heap_load" || pr.name == "heap_store" {
+                let .Safe(body) = pr.body else { assert false; return }
+                for ins in body {
+                    assert !(ins is .CmpReg { .. } | .CmpImm { .. } | .Jcc { .. } | .Trap)
+                }
+            }
+        }
+
+        // Verify C header emits explicit host precondition comment and distinct ABI hash.
+        let header = generate_c_header(comp.ir, "guarded")
+        assert header.contains("/* host precondition: slice 'h' requires guarded_u32 virtual arena (>= 32 GiB PROT_NONE guard for u64 elements) */")
+        assert header.contains("/* host precondition: slice 'h' requires guarded_u32 virtual arena (>= 16 GiB PROT_NONE guard for u32 elements) */")
+
+        let unguarded = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export proc heap_load(h: slice<u64>, idx: u32) -> u64 {
+                if u64(idx) < h.len { return h[idx]; }
+                return 0;
+            }
+            """, .Some(.X86_64))
+        assert unguarded.diags.is_empty()
+        assert compute_proc_abi_hash(comp.ir, comp.ir.procs[1]) != compute_proc_abi_hash(unguarded.ir, unguarded.ir.procs[0])
+    }
+}
+
+test "guarded_u32 ARM64: Lean ELF64 + Mach-O64 cert, CFG-TV 100%, and 0 bounds checks" {
+    provide { mallow.verify.MwCert } {
+        let src = """
+            target arm64;
+            proc helper_read(h: guarded_u32 slice<u64>, idx: u32) -> u64 {
+                return h[idx];
+            }
+            export proc heap_load(h: guarded_u32 slice<u64>, idx: u32) -> u64 {
+                return h[idx];
+            }
+            export proc heap_store(h: guarded_u32 mut slice<u64>, idx: u32, val: u64) {
+                h[idx] = val;
+            }
+            export proc heap_via_helper(h: guarded_u32 slice<u64>, idx: u32) -> u64 {
+                return helper_read(h, idx);
+            }
+            export proc heap_chase(h: guarded_u32 slice<u64>, start: u32, steps: u32) -> u64 {
+                lease cur: u32 = start;
+                lease acc: u64 = 0;
+                for k in 0..steps {
+                    lease v: u64 = h[cur];
+                    acc = acc + v;
+                    cur = u32(v);
+                }
+                return acc;
+            }
+            """
+        let comp = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert comp.diags.is_empty()
+        let vrep = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
+        assert vrep.diags.is_empty()
+
+        // Inspect ARM64 instruction stream for heap_load and heap_store: 0 cmp/b.cond/brk!
+        for pi in 1..3u64 {
+            let code = arm64_code(comp.ir.index, comp.ir.procs[pi], Set.new(), Set.new(), false)
+            for ins in code.insns {
+                assert !(ins is .Cmp { .. } | .CmpImm { .. } | .BCond { .. } | .Brk { .. })
+            }
+        }
+
+        // Certify both ELF64 and Mach-O64 + CFG-TV 100%!
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, file, cfg) = arm64_cfg_artifact([comp.ir.clone()], fmt)?
+            assert cfg.skipped_procs == 0 && cfg.checked_procs == 5
+            check_arm64_artifact(policy, cert, file, cfg)?
+        }
+    }
+}
+
+test "guarded_u32 negative security checks: u64 index, read-only write, over-stride, borrow, hermetic, types" {
+    provide { mallow.verify.MwCert } {
+        // 1. Unbounded 64-bit u64 index MUST be rejected by BOTH verifier and Lean!
+        let bad_u64 = "export proc f(h: guarded_u32 slice<u64>, idx: u64) -> u64 { return h[idx]; }"
+        let c1 = mallow.ir.compile_to_ir("target x86_64; $bad_u64", .None)
+        assert c1.diags.is_empty()
+        assert mallow.verify.verify_module(c1.ir, mallow.verify.VerifyConfig.default()).diags.any { d => d.code == "E0341" }
+        reject_bounds(bad_u64)?
+
+        // 2. Write to read-only guarded_u32 slice MUST be rejected by BOTH verifier and Lean!
+        let bad_ro = "export proc f(h: guarded_u32 slice<u64>, idx: u32, v: u64) { h[idx] = v; }"
+        let c2 = mallow.ir.compile_to_ir("target x86_64; $bad_ro", .None)
+        assert c2.diags.is_empty()
+        assert mallow.verify.verify_module(c2.ir, mallow.verify.VerifyConfig.default()).diags.any { d => d.code == "E0342" }
+        reject_bounds(bad_ro)?
+
+        // 3. Passing unguarded slice to guarded_u32 callee MUST be rejected by BOTH verifier and Lean!
+        let bad_call = """
+            proc g(h: guarded_u32 slice<u64>, idx: u32) -> u64 { return h[idx]; }
+            export proc f(h: slice<u64>, idx: u32) -> u64 { return g(h, idx); }
+            """
+        let c3 = mallow.ir.compile_to_ir("target x86_64; $bad_call", .None)
+        assert c3.diags.is_empty()
+        assert mallow.verify.verify_module(c3.ir, mallow.verify.VerifyConfig.default()).diags.any { d => d.code == "E0341" }
+        reject_bounds(bad_call)?
+
+        // 4. Over-stride load (u64 LE load on guarded_u32 slice<u8> at full u32 index) MUST be rejected!
+        let bad_stride = "export proc f(h: guarded_u32 slice<u8>, idx: u32) -> u64 { return load_u64_le(h, idx); }"
+        let c4 = mallow.ir.compile_to_ir("target x86_64; $bad_stride", .None)
+        assert c4.diags.is_empty()
+        assert mallow.verify.verify_module(c4.ir, mallow.verify.VerifyConfig.default()).diags.any { d => d.code == "E0341" }
+        reject_bounds(bad_stride)?
+
+        // 5. ARM64 Lean directly rejects unbounded u64 index into guarded_u32 slice!
+        let c_arm = mallow.ir.compile_to_ir("target arm64; $bad_u64", .Some(.Arm64))
+        assert c_arm.diags.is_empty()
+        let (ap, ac, af, _) = arm64_cfg_artifact([c_arm.ir.clone()], .Elf64)?
+        assert mallow.verify.check_arm64_object_inproc(ap, ac, af) is .Rejected
+
+        // 6. Invalid types / unsupported target (wasm32) rejected with E0302.
+        for bad_decl in [
+            "target x86_64; layout Pair { a: u64, b: u64 } export proc f(h: guarded_u32 slice<Pair>) {}",
+            "target x86_64; export proc f(x: guarded_u32 u64) {}",
+            "target wasm32; export proc f(h: guarded_u32 slice<u64>, i: u32) -> u64 { return h[i]; }",
+        ] {
+            let cx = mallow.ir.compile_to_ir(bad_decl, .None)
+            assert cx.diags.any { d => d.code == "E0302" }
+        }
+
+        // 7. --hermetic rejects guarded_u32!
+        let tmp_src = "target x86_64; export proc f(h: guarded_u32 slice<u64>, i: u32) -> u64 { return h[i]; }"
+        let ch = mallow.ir.compile_to_ir(tmp_src, .Some(.X86_64))
+        assert ch.diags.is_empty()
+        let hermetic_res = mallow.verify.check_hermetic([mallow.verify.WorkspaceModuleResult {
+            module_id: 0
+            path: "guarded.mlw"
+            src: tmp_src
+            ir: ch.ir.clone()
+            verify_report: mallow.verify.verify_module(ch.ir, mallow.verify.VerifyConfig.default())
+            has_unsafe: false
+            has_x86_target: true
+            has_gpu_target: false
+            declared_targets: [.X86_64]
+        }])
+        assert hermetic_res is .Err(msg) && msg.contains("guarded_u32")
+    }
+}
+
+@timeout(ms: 60000)
+test "guarded_u32 LIVE Linux 32 GiB mmap(PROT_NONE) + mprotect + deterministic SIGSEGV hardware test" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            export proc g_load(h: guarded_u32 slice<u64>, idx: u32) -> u64 {
+                return h[idx];
+            }
+            export proc g_store(h: guarded_u32 mut slice<u64>, idx: u32, val: u64) {
+                h[idx] = val;
+            }
+            export proc g_chase(h: guarded_u32 slice<u64>, start: u32, steps: u32) -> u64 {
+                lease cur: u32 = start;
+                lease acc: u64 = 0;
+                for k in 0..steps {
+                    lease v: u64 = h[cur];
+                    acc = acc + v;
+                    cur = u32(v);
+                }
+                return acc;
+            }
+            """
+        let xm = verified_probe(src)?
+        let obj = deterministic_object(xm)?
+
+        // Disassembly verification via objdump: ZERO cmp / jae / ud2 bounds checks in g_load and g_store!
+        let tmp = std.r#test.TempDir.with_prefix("mw_guarded_disasm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_, disasm) = mallow.verify.inspect_object(std.path.join(tmp.path(), "guarded.o"), obj)?
+        let in_leaf = false
+        for line in disasm.split("\n") {
+            if line.contains("<g_load>:") || line.contains("<g_store>:") { in_leaf = true; continue }
+            if line.contains("<g_chase>:") { in_leaf = false; continue }
+            if in_leaf {
+                assert !line.contains("\tcmp") && !line.contains("\tjae") && !line.contains("\tud2")
+            }
+        }
+
+        // Live Linux hardware test: reserve 32 GiB PROT_NONE virtual arena, commit 64 KiB (8192 u64 words),
+        // verify exact in-bounds reads/writes + pointer chasing, and verify hardware MMU kills out-of-bounds
+        // u32 accesses (9000 and 0xFFFFFFFF) deterministically with SIGSEGV!
+        let prelude = sigill_harness()
+        run_object(obj, """
+            #define _GNU_SOURCE
+            #include <sys/mman.h>
+            #include <stddef.h>
+            $prelude
+            uint64_t g_load(const uint64_t *ptr, uint64_t len, uint32_t idx);
+            void g_store(uint64_t *ptr, uint64_t len, uint32_t idx, uint64_t val);
+            uint64_t g_chase(const uint64_t *ptr, uint64_t len, uint32_t start, uint32_t steps);
+            int main(void) {
+                const size_t arena_bytes = (size_t)32ULL * 1024ULL * 1024ULL * 1024ULL;
+                const size_t live_bytes = 65536ULL;
+                const uint64_t live_words = live_bytes / sizeof(uint64_t); /* 8192 */
+                void *raw = mmap(NULL, arena_bytes, PROT_NONE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                if (raw == MAP_FAILED) return 10;
+                if (mprotect(raw, live_bytes, PROT_READ | PROT_WRITE) != 0) {
+                    munmap(raw, arena_bytes);
+                    return 11;
+                }
+                uint64_t *heap = (uint64_t *)raw;
+
+                /* 1. Write and read back all 8192 in-bounds u64 words through g_store / g_load. */
+                for (uint32_t i = 0; i < (uint32_t)live_words; i++) {
+                    uint64_t v = ((uint64_t)i * 0x9e3779b97f4a7c15ULL) ^ 0x55aa55aaULL;
+                    g_store(heap, live_words, i, v);
+                }
+                for (uint32_t i = 0; i < (uint32_t)live_words; i++) {
+                    uint64_t expect = ((uint64_t)i * 0x9e3779b97f4a7c15ULL) ^ 0x55aa55aaULL;
+                    if (g_load(heap, live_words, i) != expect) return 12;
+                }
+
+                /* 2. Build a permutation cycle in 0..8191 and verify g_chase. */
+                for (uint32_t i = 0; i < (uint32_t)live_words; i++) {
+                    uint32_t next = (i + 137u) & 8191u;
+                    g_store(heap, live_words, i, (uint64_t)next);
+                }
+                uint64_t expected_sum = 0;
+                uint32_t c = 0;
+                for (uint32_t s = 0; s < 10000; s++) {
+                    uint64_t v = (c + 137u) & 8191u;
+                    expected_sum += v;
+                    c = (uint32_t)v;
+                }
+                if (g_chase(heap, live_words, 0, 10000) != expected_sum) return 13;
+
+                /* 3. Out-of-bounds u32 reads/writes MUST deterministically trap with SIGSEGV in hardware MMU! */
+                if (!MW_STOPS(SIGSEGV, g_load(heap, live_words, 9000u))) return 14;
+                if (!MW_STOPS(SIGSEGV, g_load(heap, live_words, 0xFFFFFFFFu))) return 15;
+                if (!MW_STOPS(SIGSEGV, g_store(heap, live_words, 9000u, 0xdeadbeefULL))) return 16;
+                if (!MW_STOPS(SIGSEGV, g_store(heap, live_words, 0xFFFFFFFFu, 0xdeadbeefULL))) return 17;
+
+                /* 4. Live committed words remain 100% intact after child faults. */
+                for (uint32_t i = 0; i < (uint32_t)live_words; i++) {
+                    uint32_t expect = (i + 137u) & 8191u;
+                    if (g_load(heap, live_words, i) != (uint64_t)expect) return 18;
+                }
+                munmap(raw, arena_bytes);
+                return 0;
+            }
+            """)?
+    }
+}

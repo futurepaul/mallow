@@ -324,7 +324,7 @@ run_cmd do
     unless mutationsRejected f b do throwError "failed {repr f} mutation check"
     logInfo m!"{repr f}: {b.size} byte mutations and {b.size} truncations rejected"
   let s : State := { sp := 0x1000 }
-  let r : Region := ⟨0x2000, 8, false, false, true, fun _ => 0, []⟩
+  let r : Region := ⟨0x2000, 8, false, false, true, fun _ => 0, [], 0⟩
   let im : Image := { code := #[], stackLo := 0x800, stackHi := 0x1000, regions := [r,r] }
   let accepts := fun (code : Array Arm64Insn) => (certify {im with code} 16 s).isSome
   unless accepts #[.stp .x19 .x30, .movz .w64 .x19 5 0, .ldp .x19 .x30, .ret] do
@@ -352,7 +352,7 @@ run_cmd do
   -- a register before entering it must still be rejected.
   unless check #[.b 0] && !check #[.movz .w64 .x19 0 0,.b 0] do
     throwError "loop closure or intermediate register check failed"
-  let slice : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false,false⟩]}
+  let slice : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false,false,false⟩]}
   -- The nonzero edge must dominate subtraction. CSEL and MSUB must
   -- reference the exact operands of the earlier comparison and division.
   let access : Array Arm64Insn := #[.alu .add .w64 .x5 .x0 .x4,.mem .ldrb .x0 .x5 (.scaled 0),.ret]
@@ -369,7 +369,7 @@ run_cmd do
     throwError "ARM64 min, mask or modulo lost its guard or operand identity"
   -- A register offset needs the element bound, the scale of the slice and
   -- the permission, exactly like the address computed by a separate ADD.
-  let wide : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,8,false,false⟩]}
+  let wide : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,8,false,false,false⟩]}
   let indexed := fun (q : Arm64Policy) (c : Arm64Cond) (op : Access) (scale : Bool) =>
     arm64_certify q [] #[.cmp .w64 .x2 .x1,.bCond c 2,.ret,.mem op .x0 .x0 (.index .x2 scale),.ret]
   unless indexed wide .lo (.ldr .w64) true && indexed slice .lo .ldrb false && indexed slice .lo .ldrb true do
@@ -455,7 +455,7 @@ run_cmd do
     if check bad then throwError "universal checker accepted unsafe trap path {repr bad}"
   -- A slice-length precondition carries bounds from one slice to the other,
   -- but only below the branch that establishes it.
-  let two : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false,false⟩,⟨.reg .x2,.reg .x3,1,false,false⟩]}
+  let two : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false,false,false⟩,⟨.reg .x2,.reg .x3,1,false,false,false⟩]}
   let paired := fun (c : Arm64Cond) => arm64_certify two [] #[.cmp .w64 .x1 .x3,.bCond c 2,.brk 1,
     .cmp .w64 .x4 .x1,.bCond .lo 2,.ret,.alu .add .w64 .x5 .x2 .x4,.mem .ldrb .x0 .x5 (.scaled 0),.ret]
   unless paired .eq && paired .ls && !paired .hs && !paired .ne do
@@ -508,8 +508,8 @@ run_cmd do
 -- A slice whose base and count arrive on the caller stack, in x9 and x10.
 open Lean in
 run_cmd do
-  let p : Arm64Policy := {stackBytes := 32, args := [(0,8),(8,8)], slices := [⟨.stack 0,.stack 8,4,false,false⟩]}
-  let rw : Arm64Policy := {p with slices := [⟨.stack 0,.stack 8,4,true,false⟩]}
+  let p : Arm64Policy := {stackBytes := 32, args := [(0,8),(8,8)], slices := [⟨.stack 0,.stack 8,4,false,false,false⟩]}
+  let rw : Arm64Policy := {p with slices := [⟨.stack 0,.stack 8,4,true,false,false⟩]}
   let load := fun (r : Arm64Reg) (k : BitVec 12) => Arm64Insn.mem (.ldr .w64) r .sp (.scaled k)
   let use := fun (c : Arm64Cond) (op : Access) => #[Arm64Insn.cmp .w64 .x2 .x10,.bCond c 2,.b 3,
     .addShift .w64 .x16 .x9 .x2 2,.mem op .x0 .x16 (.scaled 0)]
@@ -559,7 +559,7 @@ run_cmd do
       name := "g", exported := false, stackBytes := 0, slices := asks.1, ptrs := asks.2,
       start := caller.size, stop := caller.size+body.size}
     arm64_certify {name := "f", stackBytes := 16, slices := own.1, ptrs := own.2, stop := caller.size, targets := [g]} [] (caller ++ body)
-  let slice := fun (w : Bool) => ([Slice.mk (.reg .x0) (.reg .x1) 4 w false],([] : List PtrGrant))
+  let slice := fun (w : Bool) => ([Slice.mk (.reg .x0) (.reg .x1) 4 w false false],([] : List PtrGrant))
   let ptr := fun (w : Bool) => (([] : List Slice),[PtrGrant.mk (.reg .x0) 4 w false])
   for (kind,grant) in [("slice",slice),("ptr",ptr)] do
     for (own,asks,op,good) in [(false,false,read,true),(true,false,read,true),(true,true,read,true),(true,true,write,true),
@@ -567,11 +567,11 @@ run_cmd do
       unless certify (grant own) (grant asks) [] op == good do
         throwError "{kind}: caller mut {own}, callee mut {asks}, {repr op}: expected {good}"
   -- Stride and extent stay exact, and only equal words forward a grant.
-  if certify (slice true) ([⟨.reg .x0,.reg .x1,8,false,false⟩],[]) [] read || certify (ptr true) ([],[⟨.reg .x0,8,false,false⟩]) [] read ||
+  if certify (slice true) ([⟨.reg .x0,.reg .x1,8,false,false,false⟩],[]) [] read || certify (ptr true) ([],[⟨.reg .x0,8,false,false⟩]) [] read ||
       certify (slice true) (slice false) [.addImm false .w64 .x1 .x1 1] read then
     throwError "a downgraded grant changed its extent"
   -- One writable slice may serve two readers, but not a reader and a writer.
-  let twice := fun (v w : Bool) => certify (slice true) ([⟨.reg .x0,.reg .x1,4,v,false⟩,⟨.reg .x2,.reg .x3,4,w,false⟩],[])
+  let twice := fun (v w : Bool) => certify (slice true) ([⟨.reg .x0,.reg .x1,4,v,false,false⟩,⟨.reg .x2,.reg .x3,4,w,false,false⟩],[])
     [.mov .w64 .x2 .x0,.mov .w64 .x3 .x1] read
   unless twice false false && !twice true false && !twice false true && !twice true true do
     throwError "aliased arguments of a call"
@@ -581,7 +581,7 @@ run_cmd do
 -- body stands next to the smallest change that makes it unsafe.
 open Lean in
 run_cmd do
-  let bytes : List Slice := [⟨.reg .x0,.reg .x1,1,false,false⟩]
+  let bytes : List Slice := [⟨.reg .x0,.reg .x1,1,false,false,false⟩]
   let four : List PtrGrant := [⟨.reg .x0,4,false,false⟩]
   let load := fun (m : R) => Arm64Insn.mem .ldrb .x9 .x0 (.index m false)
   -- The body goes on only when the condition holds. Otherwise it returns.
@@ -725,7 +725,7 @@ private def spillSecret (wipe : Array Arm64Insn) : Array Arm64Insn :=
 -- Both slice bases are public. Only a public index can address either
 -- secret grant. The same rule applies when the grant is a fixed-size pointer.
 private def secretSlices : Arm64Policy :=
-  {secret with privMask := 5, slices := [⟨.reg .x0,.reg .x1,1,false,false⟩,⟨.reg .x2,.reg .x3,1,true,false⟩]}
+  {secret with privMask := 5, slices := [⟨.reg .x0,.reg .x1,1,false,false,false⟩,⟨.reg .x2,.reg .x3,1,true,false,false⟩]}
 private def copyByte (off : Offset) : Array Arm64Insn :=
   #[.cbz .w64 .x1 5,.cbz .w64 .x3 4,.movz .w64 .x4 0 0,
     .mem .ldrb .x5 .x0 off,.mem .strb .x5 .x2 off,.ret]
@@ -908,7 +908,7 @@ run_cmd do
       throwError "volatile read-only permission"
     -- Two consecutive loads can observe different bytes. A bound checked
     -- on the first value cannot justify indexing with the reloaded value.
-    let r : Region := ⟨8192,8,false,false,true,fun _ => 0,[]⟩
+    let r : Region := ⟨8192,8,false,false,true,fun _ => 0,[],0⟩
     let im : Image := {code := loads,stackLo := 2048,stackHi := 4096,regions := [r]}
     let .next a := ConcurrentStep im (v.shared e) {e with pc := 4} (fun _ => 7)
       | throwError "first shared load"
@@ -922,6 +922,66 @@ run_cmd do
     unless !arm64_certify v [] stale && arm64_certify v [] (stale.set! 4 (.mov .w64 .x3 .x3)) do
       throwError "reused a stale volatile bound"
   logInfo "ARM64 bounded loops, volatile bytes, permissions and malformed A6P1 policies passed"
+
+-- `guarded_u32` MMU guard-page slice contract (positive, negative, borrow, hermetic & A6P1 wire).
+open Lean in
+run_cmd do
+  let mkGuarded := fun (stride : Nat) (wr gd : Bool) =>
+    ({ stackBytes := 16, slices := [⟨.reg .x0, .reg .x1, stride, wr, false, gd⟩] } : Arm64Policy)
+  -- Zero bounds checks (no cmp, no b.hs): w-reg zero-extension suffices for load & store!
+  let loadU32 : Array Arm64Insn := #[.mov .w32 .x2 .x2, .mem (.ldr .w64) .x0 .x0 (.index .x2 true), .ret]
+  let storeU32 : Array Arm64Insn := #[.mov .w32 .x2 .x2, .mem (.str .w64) .x3 .x0 (.index .x2 true), .ret]
+  let addLoadU32 : Array Arm64Insn := #[.mov .w32 .x2 .x2, .addShift .w64 .x4 .x0 .x2 3, .mem (.ldr .w64) .x0 .x4 (.scaled 0), .ret]
+  unless arm64_certify (mkGuarded 8 false true) [] loadU32 &&
+      arm64_certify (mkGuarded 8 true true) [] storeU32 &&
+      arm64_certify (mkGuarded 8 false true) [] addLoadU32 do
+    throwError "guarded_u32 u32-indexed ARM64 load/store rejected"
+  -- Negative: unbounded u64 index MUST be rejected!
+  let loadU64 : Array Arm64Insn := #[.mem (.ldr .w64) .x0 .x0 (.index .x2 true), .ret]
+  if arm64_certify (mkGuarded 8 false true) [] loadU64 then
+    throwError "accepted unbounded u64 index into guarded_u32 slice"
+  -- Negative: non-guarded slice with u32 index still requires bounds check!
+  if arm64_certify (mkGuarded 8 false false) [] loadU32 then
+    throwError "accepted u32 index without bounds check on non-guarded slice"
+  -- Negative: write to read-only guarded_u32 slice MUST be rejected!
+  if arm64_certify (mkGuarded 8 false true) [] storeU32 then
+    throwError "accepted write to read-only guarded_u32 slice"
+  -- Negative: negative unscaled offset could underflow below base!
+  let negDisp : Array Arm64Insn := #[.mov .w32 .x2 .x2, .addShift .w64 .x4 .x0 .x2 3, .mem (.ldr .w64) .x0 .x4 (.unscaled (-8)), .ret]
+  if arm64_certify (mkGuarded 8 false true) [] negDisp then
+    throwError "accepted negative displacement on guarded_u32 slice"
+  -- Negative: over-stride access past 2^32 * stride MUST be rejected!
+  let overStride : Array Arm64Insn := #[.mov .w32 .x2 .x2, .addShift .w64 .x4 .x0 .x2 3, .mem (.ldr .w64) .x0 .x4 (.scaled 1), .ret]
+  let overByte : Array Arm64Insn := #[.mov .w32 .x2 .x2, .mem (.ldr .w64) .x0 .x0 (.index .x2 false), .ret]
+  if arm64_certify (mkGuarded 8 false true) [] overStride ||
+      arm64_certify (mkGuarded 1 false true) [] overByte then
+    throwError "accepted over-stride access past guarded_u32 zone"
+  -- Negative: unguarded caller cannot satisfy guarded_u32 callee!
+  let callGuarded := fun (callerGd calleeGd : Bool) =>
+    let caller : Array Arm64Insn := #[.stp .x29 .x30, .bl "g", .ldp .x29 .x30, .ret]
+    let g : ProcGrant := {
+      name := "g", exported := false, stackBytes := 0,
+      slices := [⟨.reg .x0, .reg .x1, 8, false, false, calleeGd⟩], ptrs := [],
+      start := caller.size, stop := caller.size + loadU32.size }
+    let f : Arm64Policy := {
+      name := "f", stackBytes := 16,
+      slices := [⟨.reg .x0, .reg .x1, 8, false, false, callerGd⟩],
+      stop := caller.size, targets := [g] }
+    arm64_certify f [] (caller ++ loadU32)
+  unless callGuarded true true && !callGuarded false true do
+    throwError "guarded_u32 borrow check wrong"
+  -- Negative: hermetic policy rejects guarded_u32 slices.
+  if checkHermetic { guest with slices := [⟨.reg .x0, .reg .x1, 8, false, false, true⟩] } closedGuest then
+    throwError "hermetic policy accepted guarded_u32 slice"
+  -- A6P1 wire decode: perm 2/3 valid on power-of-2 slices (1,2,4,8), rejected on bad stride or ptrs.
+  let leafGuarded := fun (stride perm : UInt8) =>
+    ByteArray.mk #[0x41,0x36,0x50,0x31, 0, 1,0, 0x66, 16,0,0,0, 1, 0,1, stride, perm, 0]
+  unless (decodeArm64Policy (leafGuarded 8 2)).isSome && (decodeArm64Policy (leafGuarded 8 3)).isSome &&
+      (decodeArm64Policy (leafGuarded 1 2)).isSome && (decodeArm64Policy (leafGuarded 4 3)).isSome &&
+      (decodeArm64Policy (leafGuarded 3 2)).isNone && (decodeArm64Policy (leafGuarded 16 2)).isNone &&
+      (decodeArm64Policy (leafGuarded 8 4)).isNone do
+    throwError "A6P1 guarded_u32 wire validation failed"
+  logInfo "ARM64 guarded_u32 positive, negative, borrow, hermetic and A6P1 wire checks passed"
 
 /-! NIST AES Core128 block 1 through MixColumns, SHA256 abc through t=3.
     Little-endian memory is the low lane first. -/

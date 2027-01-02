@@ -832,6 +832,17 @@ theorem Tnum.unknown_contains (x : BitVec 64) : Tnum.unknown.contains x := by
 theorem Tnum.const_contains (v : BitVec 64) : (Tnum.const v).contains v := by
   simp [Tnum.const, Tnum.contains, mask_top]
 
+theorem Tnum.le_val_or_mask {t : Tnum} {x : BitVec 64} (hx : t.contains x) :
+    x.toNat ≤ (t.val ||| t.mask).toNat := by
+  have h : x &&& (t.val ||| t.mask) = x := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hb := bit hx i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_or]
+    grind
+  rw [← h, BitVec.toNat_and]
+  exact Nat.and_le_right
+
 theorem Tnum.subsumedBy_sound {a b : Tnum} {x : BitVec 64}
     (hsub : a.subsumedBy b = true) (hx : a.contains x) : b.contains x := by
   simp only [subsumedBy, Bool.and_eq_true, beq_iff_eq] at hsub
@@ -1241,7 +1252,7 @@ inductive RegCap where
   | rawPtr
   | optPtr      (rid : RegionId) (minBytes : Nat) (writable : Bool) (fields : FieldSpans)
   | ptrRegion   (rid : RegionId) (minBytes : Nat) (writable : Bool) (fields : FieldSpans)
-  | sliceRegion (rid : RegionId) (lenVal : ValId) (elemSize : Nat) (writable : Bool)
+  | sliceRegion (rid : RegionId) (lenVal : ValId) (elemSize : Nat) (writable : Bool) (guarded : Bool := false)
   deriving DecidableEq, Repr, BEq, Inhabited
 
 /-- A known aligned qword at a byte offset relative to entry RSP. -/
@@ -1375,12 +1386,13 @@ theorem sliceAccess_sound (m : Mem) (rid : RegionId) (r : Region)
     (hreg : m.regions rid = some r) (halive : r.alive = true) (hnf : r.inFlight = false)
     (hwr : isWrite = false ∨ r.writable = true)
     (hfields : r.fields = [])
-    (hnowrap : r.base.toNat + r.len < 2^64)
+    (hnowrap : r.base.toNat + r.span < 2^64)
     (elemSize sliceLen disp accessBytes : Nat) (idx : BitVec 64)
     (hes : elemSize ≥ 1) (hes_lt : elemSize < 2^64) (hlen : r.len = sliceLen * elemSize)
     (hslack : idx.toNat + ((disp + accessBytes + elemSize - 1) / elemSize) ≤ sliceLen) :
     let addr := r.base + idx * BitVec.ofNat 64 elemSize + BitVec.ofInt 64 (Int.ofNat disp)
     m.canAccess rid addr accessBytes isWrite = true := by
+  have hlen_sp : r.len ≤ r.span := r.len_le_span
   have hceil : disp + accessBytes ≤ ((disp + accessBytes + elemSize - 1) / elemSize) * elemSize := by
     have hdiv := Nat.div_add_mod (disp + accessBytes + elemSize - 1) elemSize
     have hmod : (disp + accessBytes + elemSize - 1) % elemSize < elemSize := Nat.mod_lt _ (by omega)
@@ -1389,6 +1401,47 @@ theorem sliceAccess_sound (m : Mem) (rid : RegionId) (r : Region)
   have hidx_mul : idx.toNat * elemSize + (disp + accessBytes) ≤ r.len := by
     rw [hlen]
     have hmul : (idx.toNat + ((disp + accessBytes + elemSize - 1) / elemSize)) * elemSize ≤ sliceLen * elemSize :=
+      Nat.mul_le_mul_right elemSize hslack
+    rw [Nat.add_mul] at hmul
+    omega
+  have hidx_lt : idx.toNat * elemSize < 2^64 := by omega
+  have hdisp_lt : disp < 2^64 := by omega
+  have hmul_bv : (idx * BitVec.ofNat 64 elemSize).toNat = idx.toNat * elemSize := by
+    rw [BitVec.toNat_mul, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hes_lt, Nat.mod_eq_of_lt hidx_lt]
+  have hdisp_bv : (BitVec.ofInt 64 (Int.ofNat disp)).toNat = disp := by
+    simp [BitVec.ofInt_natCast, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hdisp_lt]
+  have haddr_nat : (r.base + idx * BitVec.ofNat 64 elemSize + BitVec.ofInt 64 (Int.ofNat disp)).toNat
+      = r.base.toNat + idx.toNat * elemSize + disp := by
+    rw [BitVec.toNat_add, BitVec.toNat_add, hmul_bv, hdisp_bv]
+    rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+  unfold Mem.canAccess
+  have hwr_b : (!isWrite || r.writable) = true := by
+    rcases hwr with h | h <;> simp [h]
+  simp only [hreg, halive, hnf, hwr_b, Bool.not_false, Bool.true_and, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨by omega, ⟨by omega, hnowrap⟩, by simp [hfields, rawWriteOK]⟩
+
+/-- Soundness of `guarded_u32` slice access backed by a `2^32 * elemSize` virtual guard zone:
+    any index with `idx + ceil((disp + accessBytes) / elemSize) ≤ 2^32` stays strictly inside
+    `[r.base, r.base + r.span)` without requiring `idx < sliceLen`. -/
+theorem guardedSliceAccess_sound (m : Mem) (rid : RegionId) (r : Region)
+    (hreg : m.regions rid = some r) (halive : r.alive = true) (hnf : r.inFlight = false)
+    (hwr : isWrite = false ∨ r.writable = true)
+    (hfields : r.fields = [])
+    (hnowrap : r.base.toNat + r.span < 2^64)
+    (elemSize disp accessBytes : Nat) (idx : BitVec 64)
+    (hes : elemSize ≥ 1) (hes_lt : elemSize < 2^64)
+    (hguard : 2^32 * elemSize ≤ r.guardLen)
+    (hslack : idx.toNat + ((disp + accessBytes + elemSize - 1) / elemSize) ≤ 2^32) :
+    let addr := r.base + idx * BitVec.ofNat 64 elemSize + BitVec.ofInt 64 (Int.ofNat disp)
+    m.canAccess rid addr accessBytes isWrite = true := by
+  have hguard_sp : r.guardLen ≤ r.span := r.guardLen_le_span
+  have hceil : disp + accessBytes ≤ ((disp + accessBytes + elemSize - 1) / elemSize) * elemSize := by
+    have hdiv := Nat.div_add_mod (disp + accessBytes + elemSize - 1) elemSize
+    have hmod : (disp + accessBytes + elemSize - 1) % elemSize < elemSize := Nat.mod_lt _ (by omega)
+    rw [Nat.mul_comm] at hdiv
+    omega
+  have hidx_mul : idx.toNat * elemSize + (disp + accessBytes) ≤ r.span := by
+    have hmul : (idx.toNat + ((disp + accessBytes + elemSize - 1) / elemSize)) * elemSize ≤ 2^32 * elemSize :=
       Nat.mul_le_mul_right elemSize hslack
     rw [Nat.add_mul] at hmul
     omega

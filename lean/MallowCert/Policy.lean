@@ -86,7 +86,7 @@ structure PolicyEntry (p : PublicPolicy) (x : ExportPolicy) (maxRid : Nat)
   saved : s.entry = s.regs
   caps : ∀ r, CapValid maxRid s.mem (abiEnv s.regs words) (s.regs.get r) (x.cap r)
   live : ∀ id ∈ entryRegions p x, ∃ r, s.mem.regions id = some r ∧
-    r.alive = true ∧ r.inFlight = false ∧ r.base.toNat + r.len < 2^64
+    r.alive = true ∧ r.inFlight = false ∧ r.base.toNat + r.span < 2^64
   args : ∀ a ∈ x.callerArgs, s.slots a.slot.off = some (abiEnv s.regs words a.slot.vid) ∧
     CapValid maxRid s.mem (abiEnv s.regs words) (abiEnv s.regs words a.slot.vid) a.slot.cap
 

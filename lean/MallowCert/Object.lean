@@ -1376,9 +1376,10 @@ private theorem guest_lane {mod : ProgramModule} {b : ProcBundle} {entry s a env
     rw [hb] at h
     have cap := hs.regCaps b
     cases he : a.regCaps b <;> simp only [he, Bool.false_eq_true] at h
-    case sliceRegion rid len es writable =>
+    case sliceRegion rid len es writable _ =>
       rw [he] at cap
-      obtain ⟨lt,_,eslt,r,hr,alive,base,hlen,nw,perm,fields⟩ := cap
+      obtain ⟨lt,_,eslt,r,hr,alive,base,hlen,nw,perm,fields,_⟩ := cap
+      have hsp : r.len ≤ r.span := r.len_le_span
       simp only [Bool.and_eq_true, List.contains_iff_mem, Bool.or_eq_true, Bool.not_eq_true',
         beq_iff_eq, Option.isNone_iff_eq_none] at h
       obtain ⟨⟨⟨⟨live,hw⟩,rfl⟩,scale⟩,fit⟩ := h
@@ -1728,9 +1729,9 @@ theorem hermetic_policy_sound {pb wb elf : ByteArray} {p : ModulePolicy}
   simp only [hermetic, Bool.not_true, Bool.false_or, checkHermetic, Bool.and_eq_true,
     Bool.not_eq_true', List.all_eq_true, List.isEmpty_iff] at h
   obtain ⟨⟨⟨⟨⟨unsafeFree, imports⟩, globals⟩, exports⟩, closed⟩, checked⟩ := h
-  refine ⟨wm, hm, corr, unsafeFree, imports, globals, exports, closed, ?_, ?_⟩
+  refine ⟨wm, hm, corr, unsafeFree, imports, globals, fun x hx => (exports x hx).1, closed, ?_, ?_⟩
   · intro b hb
-    exact ⟨by simpa using (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (checked b hb)).1).1,
+    exact ⟨by simpa using (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (checked b hb)).1).1).1,
       fun s inv n => guest_runs safe checked n b hb s inv⟩
   intro x hx
   obtain ⟨b, hb, name, ex, valid⟩ := policyEntry_invariant base hx

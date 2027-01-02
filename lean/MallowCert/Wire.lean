@@ -158,8 +158,21 @@ def checkFuelBounded (fuelReg : Reg) (code : Array MachInsn) (invs : Array AbsSt
   checkFuelProgram fuelReg (code.map (·.toInsn)) invs
 
 def writableArg : RegCap → Option RegionId
-  | .ptrRegion i _ true _ | .sliceRegion i _ _ true => some i
+  | .ptrRegion i _ true _ | .sliceRegion i _ _ true _ => some i
   | _ => none
+
+def isGuardedCap : RegCap → Bool
+  | .sliceRegion _ _ _ _ true => true
+  | _ => false
+
+def hasGuardedExport (x : ExportPolicy) : Bool :=
+  Reg.all.any (fun r => isGuardedCap (x.cap r)) ||
+  x.callerArgs.any (fun a => isGuardedCap a.slot.cap)
+
+def hasGuardedProc (b : ProcBundle) : Bool :=
+  b.cert.callerArgs.any (fun a => isGuardedCap a.slot.cap) ||
+  b.cert.invs.any (fun a => Reg.all.any (fun r => isGuardedCap (a.regCaps r)) ||
+    a.slots.any (fun s => isGuardedCap s.cap))
 
 def writableArgs (b : ProcBundle) (entry : AbsState) : List RegionId :=
   [Reg.rdi, .rsi, .rdx, .rcx, .r8, .r9].filterMap (writableArg ∘ entry.regCaps) ++
@@ -194,7 +207,7 @@ def guestInsn (m : ProgramModule) (b : ProcBundle) (a : AbsState)
   | _ => true
 
 def hermeticProc (m : ProgramModule) (b : ProcBundle) : Bool :=
-  !b.io && !b.transfers && match b.cert.invs[0]? with
+  !b.io && !b.transfers && !hasGuardedProc b && match b.cert.invs[0]? with
   | none => false
   | some e =>
     let allowed := writableArgs b e
@@ -206,7 +219,7 @@ def hermeticProc (m : ProgramModule) (b : ProcBundle) : Bool :=
 
 def checkHermetic (p : ModulePolicy) (m : ProgramModule) : Bool :=
   !p.hasUnsafe && p.imports.isEmpty && p.publicGlobals.all (!·.writable) &&
-  p.exports.all (!·.io) && m.imports.isEmpty && m.procs.all (hermeticProc m)
+  p.exports.all (fun x => !x.io && !hasGuardedExport x) && m.imports.isEmpty && m.procs.all (hermeticProc m)
 
 def checkProcPolicy (m : WireMachModule) (x : ProcPolicy) : Bool :=
   match x.fuelReg with
@@ -267,7 +280,14 @@ private def cap : WireDecode RegCap := do
     let wr ← bit
     let fs ← fields size
     return if tag == x86Ptr then .ptrRegion rid size wr fs else .optPtr rid size wr fs
-  | x86Slice => return .sliceRegion (← nat) (← nat) (← nat) (← bit)
+  | x86Slice => return .sliceRegion (← nat) (← nat) (← nat) (← bit) false
+  | x86GuardedSlice =>
+    let rid ← nat
+    let len ← nat
+    let es ← nat
+    let wr ← bit
+    guard ([1, 2, 4, 8].contains es)
+    return .sliceRegion rid len es wr true
   | _ => failure
 
 private def slot : WireDecode Slot := return ⟨← signed, ← nat, ← cap⟩

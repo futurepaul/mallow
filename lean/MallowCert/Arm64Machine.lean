@@ -229,7 +229,7 @@ def State.store (s : State) (p size : Nat) (a : Q) : State :=
 def Image.access (im : Image) (s : State) (p size : Nat) (write : Bool) : Bool :=
   (s.sp.toNat ≤ p && p + size ≤ im.stackHi &&
     (write || (List.range size).all fun i => s.initialized (p+i))) || im.regions.any fun r =>
-    r.alive && !r.inFlight && r.base.toNat ≤ p && p + size ≤ r.base.toNat + r.len &&
+    r.alive && !r.inFlight && r.base.toNat ≤ p && p + size ≤ r.base.toNat + r.span &&
     (!write || (r.writable && rawWriteOK r.fields (p-r.base.toNat) (p+size-r.base.toNat)))
 
 def address (im : Image) (s : State) (n : Arm64Reg) (off : Offset)

@@ -184,8 +184,9 @@ Both sessions interleaved the same binaries. The shared host was busier during t
 
 **Since that render**, [Cinema’s CPU kernels](pkg/cinema/src/cinema_tests.blood) reached **0 differing bits (0 ULP)** in a four-way comparison of pure Blood, scalar SSE2, AVX2 and AVX-512 on 1,048,579 inputs and a separate check of 70,439,397 sRGB floats. The table records the original end-to-end runs.
 
-### Paint and FFmpeg
+### Deterministic ray tracer, Paint and FFmpeg
 
+- **[7-target IEEE-754 `f32` physics + ray tracer](examples/deterministic_raytracer/README.md)** runs 5 bouncing reflective spheres across **x86-64 (Ryzen), ARM64 (Apple M4 Pro), Wasm32 (V8), NVIDIA PTX, Vulkan SPIR-V, Apple Metal, and WebGPU WGSL** with **0 differing bits across 300 frames (69,120,000 pixels, 2.21 billion bits, identical SHA-256)** — and shows a **+1 ULP** nudge on frame 0 exploding into 17% differing pixels by frame 195.
 - **[Paint](pkg/paint/README.md#bit-exact-verification)** drew the same 256×256 window on eight targets. We also compared each target with pure Blood after every one of 2,000 random commands. Across 26,616,000 fuzzed bytes, **0 bytes different**.
 - **[FFmpeg](benchmarks/ffmpeg_checkasm/README.md)** passed **22/22** `checkasm` checks on each of three seeds. Against handwritten NASM at the same vector width on a Ryzen 9 9950X3D, median cycles gave **2.70×** for PNG Paeth (8 bytes per pixel, five runs) and **1.67×** for audio `scalarproduct_int16` (4,096 samples, three runs).
 

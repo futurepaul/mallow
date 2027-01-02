@@ -1,0 +1,489 @@
+target x86_64, arm64, wasm32;
+
+import "common.mlw";
+
+// Pass 1 (CPU): Primary ray cast, 5-sphere intersection, studio checkerboard
+// floor, hard shadow ray, Blinn-Phong specular, and reflection ray setup.
+// Uses zero OpFDiv (pure fmul + Newton-Raphson frcp/frsqrt) -> 0-ULP bit-exact
+// across x86-64, ARM64, Wasm32, PTX, Vulkan SPIR-V, Apple Metal, and WGSL.
+export proc rt_primary(
+  hits: mut slice<f32>,
+  spheres: slice<f32>,
+  u2f: slice<f32>,
+  width: u32,
+  height: u32,
+  wf: f32,
+  hf: f32,
+  nz: f32,
+) {
+  if 0 < width && 0 < height && 60 <= spheres.len && 12 <= hits.len {
+    lease total_px: u64 = u64(width) * u64(height);
+    lease hit_limit: u64 = hits.len - 12;
+    if u64(width) <= u2f.len && u64(height) <= u2f.len {
+      lease inv_hf: f32 = 0.0027777778;
+      lease sun_x: f32 = 0.5;
+      lease sun_y: f32 = 0.75;
+      lease sun_z: f32 = -0.4330127;
+
+      lease idx: u64 = 0;
+      lease out_b: u64 = 0;
+      while idx < total_px && out_b <= hit_limit {
+        lease idx32: u32 = u32(idx);
+        lease py: u32 = idx32 / width;
+        lease px: u32 = idx32 - (py * width);
+
+        if u64(px) < u2f.len && u64(py) < u2f.len {
+          lease u: f32 = fmul(((fmul(u2f[u64(px)], 2.0, nz) + 1.0) - wf), inv_hf, nz);
+          lease v: f32 = fmul((hf - (fmul(u2f[u64(py)], 2.0, nz) + 1.0)), inv_hf, nz);
+
+          lease rx: f32 = u;
+          lease ry: f32 = fmul(v, 0.9701425, nz) + (-0.388057);
+          lease rz: f32 = fmul(v, 0.24253562, nz) + 1.552228;
+          lease inv_dlen: f32 = frsqrt_norm((fmul(rx, rx, nz) + fmul(ry, ry, nz)) + fmul(rz, rz, nz), nz);
+          lease dx: f32 = fmul(rx, inv_dlen, nz);
+          lease dy: f32 = fmul(ry, inv_dlen, nz);
+          lease dz: f32 = fmul(rz, inv_dlen, nz);
+
+          lease ox: f32 = 0.0;
+          lease oy: f32 = 2.35;
+          lease oz: f32 = -5.6;
+
+          lease best_t: f32 = 64.0;
+          lease sb: u64 = 0;
+          while sb <= 48 {
+            lease ocx: f32 = ox - spheres[sb];
+            lease ocy: f32 = oy - spheres[sb + 1];
+            lease ocz: f32 = oz - spheres[sb + 2];
+            lease sr: f32 = spheres[sb + 3];
+            lease b_dot: f32 = (fmul(ocx, dx, nz) + fmul(ocy, dy, nz)) + fmul(ocz, dz, nz);
+            lease c_val: f32 = ((fmul(ocx, ocx, nz) + fmul(ocy, ocy, nz)) + fmul(ocz, ocz, nz)) - fmul(sr, sr, nz);
+            lease disc: f32 = fmul(b_dot, b_dot, nz) - c_val;
+            if disc > 0.00001 {
+              lease t0: f32 = (0.0 - b_dot) - fmul(disc, frsqrt_disc(disc, nz), nz);
+              if t0 > 0.01 {
+                if t0 < best_t {
+                  best_t = t0;
+                }
+              }
+            }
+            sb += 12;
+          }
+
+          lease hit_kind: u32 = 0;
+          if best_t < 64.0 {
+            hit_kind = 1;
+          }
+
+          if dy < -0.02 {
+            lease t_fl: f32 = fmul(oy, frcp_01(0.0 - dy, nz), nz);
+            if t_fl > 0.01 {
+              if t_fl < best_t {
+                if t_fl < 25.0 {
+                  best_t = t_fl;
+                  hit_kind = 2;
+                }
+              }
+            }
+          }
+
+          if hit_kind == 0 {
+            lease ty: f32 = dy;
+            if ty < 0.0 { ty = 0.0; }
+            lease inv_ty: f32 = 1.0 - ty;
+            lease sr0: f32 = fmul(186.0, inv_ty, nz) + fmul(14.0, ty, nz);
+            lease sg0: f32 = fmul(198.0, inv_ty, nz) + fmul(24.0, ty, nz);
+            lease sb0: f32 = fmul(218.0, inv_ty, nz) + fmul(54.0, ty, nz);
+            lease sdot: f32 = (fmul(dx, sun_x, nz) + fmul(dy, sun_y, nz)) + fmul(dz, sun_z, nz);
+            if sdot > 0.90 {
+              lease sg: f32 = sdot;
+              lease n4: u32 = 4;
+              for gk in 0..n4 {
+                sg = sg * sg;
+              }
+              sr0 = sr0 + fmul(sg, 220.0, nz);
+              sg0 = sg0 + fmul(sg, 196.0, nz);
+              sb0 = sb0 + fmul(sg, 140.0, nz);
+            }
+            hits[out_b] = sr0;
+            hits[out_b + 1] = sg0;
+            hits[out_b + 2] = sb0;
+            hits[out_b + 3] = 0.0;
+          } else {
+            lease hx: f32 = ox + fmul(best_t, dx, nz);
+            lease hy: f32 = oy + fmul(best_t, dy, nz);
+            lease hz: f32 = oz + fmul(best_t, dz, nz);
+
+            lease nx: f32 = 0.0;
+            lease ny: f32 = 1.0;
+            lease nz_n: f32 = 0.0;
+            lease alb_r: f32 = 200.0;
+            lease alb_g: f32 = 200.0;
+            lease alb_b: f32 = 200.0;
+            lease refl: f32 = 0.34;
+
+            if hit_kind == 1 {
+              lease hit_b: u64 = 0;
+              lease kb: u64 = 0;
+              while kb <= 48 {
+                lease gx0: f32 = hx - spheres[kb];
+                lease gy0: f32 = hy - spheres[kb + 1];
+                lease gz0: f32 = hz - spheres[kb + 2];
+                lease r0: f32 = spheres[kb + 3];
+                lease err: f32 = ((fmul(gx0, gx0, nz) + fmul(gy0, gy0, nz)) + fmul(gz0, gz0, nz)) - fmul(r0, r0, nz);
+                if err > -0.015 {
+                  if err < 0.015 {
+                    hit_b = kb;
+                  }
+                }
+                kb += 12;
+              }
+              if hit_b <= 48 {
+                lease gx: f32 = hx - spheres[hit_b];
+                lease gy: f32 = hy - spheres[hit_b + 1];
+                lease gz: f32 = hz - spheres[hit_b + 2];
+                lease inv_n: f32 = frsqrt_norm((fmul(gx, gx, nz) + fmul(gy, gy, nz)) + fmul(gz, gz, nz), nz);
+                nx = fmul(gx, inv_n, nz);
+                ny = fmul(gy, inv_n, nz);
+                nz_n = fmul(gz, inv_n, nz);
+                refl = spheres[hit_b + 7];
+                alb_r = spheres[hit_b + 8];
+                alb_g = spheres[hit_b + 9];
+                alb_b = spheres[hit_b + 10];
+              }
+            } else {
+              hy = 0.0;
+              lease ax2: f32 = hx * hx;
+              lease az2: f32 = hz * hz;
+              lease chk: u32 = (floor_parity_cpu(hx) ^ floor_parity_cpu(hz)) & 1;
+
+              lease zone: u32 = 0;
+              if ax2 <= 8.1796 {
+                if az2 <= 5.5696 {
+                  zone = 1;
+                }
+              }
+              if ax2 <= 7.5625 {
+                if az2 <= 5.0625 {
+                  zone = 2;
+                }
+              }
+
+              if zone == 2 {
+                if chk == 0 {
+                  alb_r = 232.0; alb_g = 228.0; alb_b = 220.0;
+                } else {
+                  alb_r = 28.0; alb_g = 36.0; alb_b = 54.0;
+                }
+                refl = 0.34;
+              } else {
+                if zone == 1 {
+                  alb_r = 86.0; alb_g = 192.0; alb_b = 238.0;
+                  refl = 0.42;
+                } else {
+                  if chk == 0 {
+                    alb_r = 72.0; alb_g = 82.0; alb_b = 102.0;
+                  } else {
+                    alb_r = 20.0; alb_g = 26.0; alb_b = 40.0;
+                  }
+                  refl = 0.20;
+                }
+              }
+
+              lease fog: f32 = 0.0;
+              if best_t > 6.0 {
+                fog = fmul(best_t - (6.0 + nz), 0.0526, nz);
+              }
+              lease inv_f: f32 = (1.0 + nz) - fog;
+              alb_r = fmul(alb_r, inv_f, nz) + fmul(186.0, fog, nz);
+              alb_g = fmul(alb_g, inv_f, nz) + fmul(198.0, fog, nz);
+              alb_b = fmul(alb_b, inv_f, nz) + fmul(218.0, fog, nz);
+              refl = fmul(refl, inv_f, nz);
+            }
+
+            lease sh_ox: f32 = hx + fmul(nx, 0.015, nz);
+            lease sh_oy: f32 = hy + fmul(ny, 0.015, nz);
+            lease sh_oz: f32 = hz + fmul(nz_n, 0.015, nz);
+            lease in_shadow: u32 = 0;
+            lease jb: u64 = 0;
+            while jb <= 48 {
+              lease ocx2: f32 = sh_ox - spheres[jb];
+              lease ocy2: f32 = sh_oy - spheres[jb + 1];
+              lease ocz2: f32 = sh_oz - spheres[jb + 2];
+              lease sr2: f32 = spheres[jb + 3];
+              lease b2: f32 = (fmul(ocx2, sun_x, nz) + fmul(ocy2, sun_y, nz)) + fmul(ocz2, sun_z, nz);
+              lease c2: f32 = ((fmul(ocx2, ocx2, nz) + fmul(ocy2, ocy2, nz)) + fmul(ocz2, ocz2, nz)) - fmul(sr2, sr2, nz);
+              lease d2: f32 = fmul(b2, b2, nz) - c2;
+              if d2 > 0.0 {
+                if b2 < 0.0 { in_shadow = 1; }
+                if c2 < 0.0 { in_shadow = 1; }
+              }
+              jb += 12;
+            }
+
+            lease hemi: f32 = fmul(ny + 1.0, 0.5, nz);
+            lease amb_r: f32 = 0.14 + fmul(hemi, 0.16, nz);
+            lease amb_g: f32 = 0.16 + fmul(hemi, 0.18, nz);
+            lease amb_b: f32 = 0.20 + fmul(hemi, 0.24, nz);
+            lease lit_r: f32 = fmul(alb_r, amb_r, nz);
+            lease lit_g: f32 = fmul(alb_g, amb_g, nz);
+            lease lit_b: f32 = fmul(alb_b, amb_b, nz);
+
+            if in_shadow == 0 {
+              lease ndotl: f32 = (fmul(nx, sun_x, nz) + fmul(ny, sun_y, nz)) + fmul(nz_n, sun_z, nz);
+              if ndotl > 0.0 {
+                lease diff: f32 = fmul(ndotl, 0.88, nz);
+                lit_r = lit_r + fmul(alb_r, diff, nz);
+                lit_g = lit_g + fmul(alb_g, diff, nz);
+                lit_b = lit_b + fmul(alb_b, diff, nz);
+
+                if hit_kind == 1 {
+                  lease hvx: f32 = sun_x - dx;
+                  lease hvy: f32 = sun_y - dy;
+                  lease hvz: f32 = sun_z - dz;
+                  lease inv_hv: f32 = frsqrt_norm(((fmul(hvx, hvx, nz) + fmul(hvy, hvy, nz)) + fmul(hvz, hvz, nz)) + 0.0001, nz);
+                  lease ndoth: f32 = fmul(((fmul(nx, hvx, nz) + fmul(ny, hvy, nz)) + fmul(nz_n, hvz, nz)), inv_hv, nz);
+                  if ndoth > 0.0 {
+                    lease sp: f32 = ndoth;
+                    lease n5: u32 = 5;
+                    for sk2 in 0..n5 {
+                      sp = sp * sp;
+                    }
+                    lease spec: f32 = fmul(sp, 255.0, nz);
+                    lit_r = lit_r + spec;
+                    lit_g = lit_g + spec;
+                    lit_b = lit_b + fmul(spec, 0.94, nz);
+                  }
+                }
+              }
+            }
+
+            lease local_w: f32 = 1.0 - refl;
+            hits[out_b] = fmul(lit_r, local_w, nz);
+            hits[out_b + 1] = fmul(lit_g, local_w, nz);
+            hits[out_b + 2] = fmul(lit_b, local_w, nz);
+            hits[out_b + 3] = refl;
+
+            lease dn: f32 = (fmul(dx, nx, nz) + fmul(dy, ny, nz)) + fmul(dz, nz_n, nz);
+            lease two_dn: f32 = fmul(dn, 2.0, nz);
+            hits[out_b + 4] = sh_ox;
+            hits[out_b + 5] = sh_oy;
+            hits[out_b + 6] = sh_oz;
+            hits[out_b + 7] = dx - fmul(two_dn, nx, nz);
+            hits[out_b + 8] = dy - fmul(two_dn, ny, nz);
+            hits[out_b + 9] = dz - fmul(two_dn, nz_n, nz);
+          }
+        }
+        idx += 1;
+        out_b += 12;
+      }
+    }
+  }
+}
+
+// Pass 2 (CPU): 1-bounce mirror reflection ray trace over 5 spheres + studio floor + sky.
+export proc rt_reflect(
+  hits: mut slice<f32>,
+  spheres: slice<f32>,
+  total_px: u32,
+  nz: f32,
+) {
+  if 60 <= spheres.len && 12 <= hits.len {
+    lease n_px: u64 = u64(total_px);
+    lease hit_limit: u64 = hits.len - 12;
+    lease sun_x: f32 = 0.5;
+    lease sun_y: f32 = 0.75;
+    lease sun_z: f32 = -0.4330127;
+
+    lease idx: u64 = 0;
+    lease b: u64 = 0;
+    while idx < n_px && b <= hit_limit {
+      lease refl: f32 = hits[b + 3];
+      if refl > 0.001 {
+        lease rox: f32 = hits[b + 4];
+        lease roy: f32 = hits[b + 5];
+        lease roz: f32 = hits[b + 6];
+        lease rdx: f32 = hits[b + 7];
+        lease rdy: f32 = hits[b + 8];
+        lease rdz: f32 = hits[b + 9];
+
+        lease r_best_t: f32 = 64.0;
+        lease rsb: u64 = 0;
+        while rsb <= 48 {
+          lease rocx: f32 = rox - spheres[rsb];
+          lease rocy: f32 = roy - spheres[rsb + 1];
+          lease rocz: f32 = roz - spheres[rsb + 2];
+          lease rsr: f32 = spheres[rsb + 3];
+          lease rb_dot: f32 = (fmul(rocx, rdx, nz) + fmul(rocy, rdy, nz)) + fmul(rocz, rdz, nz);
+          lease rc_val: f32 = ((fmul(rocx, rocx, nz) + fmul(rocy, rocy, nz)) + fmul(rocz, rocz, nz)) - fmul(rsr, rsr, nz);
+          lease rdisc: f32 = fmul(rb_dot, rb_dot, nz) - rc_val;
+          if rdisc > 0.00001 {
+            lease rt0: f32 = (0.0 - rb_dot) - fmul(rdisc, frsqrt_disc(rdisc, nz), nz);
+            if rt0 > 0.01 {
+              if rt0 < r_best_t {
+                r_best_t = rt0;
+              }
+            }
+          }
+          rsb += 12;
+        }
+
+        lease r_hit_kind: u32 = 0;
+        if r_best_t < 64.0 {
+          r_hit_kind = 1;
+        }
+
+        if rdy < -0.02 {
+          if roy > 0.0 {
+            lease rt_fl: f32 = fmul(roy, frcp_01(0.0 - rdy, nz), nz);
+            if rt_fl > 0.01 {
+              if rt_fl < r_best_t {
+                if rt_fl < 25.0 {
+                  r_best_t = rt_fl;
+                  r_hit_kind = 2;
+                }
+              }
+            }
+          }
+        }
+
+        lease rr: f32 = 0.0;
+        lease rg: f32 = 0.0;
+        lease rb: f32 = 0.0;
+
+        if r_hit_kind == 0 {
+          lease rty: f32 = rdy;
+          if rty < 0.0 { rty = 0.0; }
+          lease rinv_ty: f32 = 1.0 - rty;
+          rr = fmul(186.0, rinv_ty, nz) + fmul(14.0, rty, nz);
+          rg = fmul(198.0, rinv_ty, nz) + fmul(24.0, rty, nz);
+          rb = fmul(218.0, rinv_ty, nz) + fmul(54.0, rty, nz);
+          lease rsdot: f32 = (fmul(rdx, sun_x, nz) + fmul(rdy, sun_y, nz)) + fmul(rdz, sun_z, nz);
+          if rsdot > 0.88 {
+            lease rsg: f32 = rsdot;
+            lease rn4: u32 = 4;
+            for rgk in 0..rn4 {
+              rsg = rsg * rsg;
+            }
+            rr = rr + fmul(rsg, 240.0, nz);
+            rg = rg + fmul(rsg, 220.0, nz);
+            rb = rb + fmul(rsg, 160.0, nz);
+          }
+        } else {
+          lease rhx: f32 = rox + fmul(r_best_t, rdx, nz);
+          lease rhy: f32 = roy + fmul(r_best_t, rdy, nz);
+          lease rhz: f32 = roz + fmul(r_best_t, rdz, nz);
+          lease rnx: f32 = 0.0;
+          lease rny: f32 = 1.0;
+          lease rnz: f32 = 0.0;
+          lease ralb_r: f32 = 200.0;
+          lease ralb_g: f32 = 200.0;
+          lease ralb_b: f32 = 200.0;
+
+          if r_hit_kind == 1 {
+            lease rhb: u64 = 0;
+            lease rkb: u64 = 0;
+            while rkb <= 48 {
+              lease rgx0: f32 = rhx - spheres[rkb];
+              lease rgy0: f32 = rhy - spheres[rkb + 1];
+              lease rgz0: f32 = rhz - spheres[rkb + 2];
+              lease rr0: f32 = spheres[rkb + 3];
+              lease rerr: f32 = ((fmul(rgx0, rgx0, nz) + fmul(rgy0, rgy0, nz)) + fmul(rgz0, rgz0, nz)) - fmul(rr0, rr0, nz);
+              if rerr > -0.015 {
+                if rerr < 0.015 {
+                  rhb = rkb;
+                }
+              }
+              rkb += 12;
+            }
+            if rhb <= 48 {
+              lease rgx: f32 = rhx - spheres[rhb];
+              lease rgy: f32 = rhy - spheres[rhb + 1];
+              lease rgz: f32 = rhz - spheres[rhb + 2];
+              lease rinv_n: f32 = frsqrt_norm((fmul(rgx, rgx, nz) + fmul(rgy, rgy, nz)) + fmul(rgz, rgz, nz), nz);
+              rnx = fmul(rgx, rinv_n, nz);
+              rny = fmul(rgy, rinv_n, nz);
+              rnz = fmul(rgz, rinv_n, nz);
+              ralb_r = spheres[rhb + 8];
+              ralb_g = spheres[rhb + 9];
+              ralb_b = spheres[rhb + 10];
+            }
+          } else {
+            lease rax2: f32 = rhx * rhx;
+            lease raz2: f32 = rhz * rhz;
+            lease rchk: u32 = (floor_parity_cpu(rhx) ^ floor_parity_cpu(rhz)) & 1;
+            lease rzone: u32 = 0;
+            if rax2 <= 7.5625 {
+              if raz2 <= 5.0625 {
+                rzone = 1;
+              }
+            }
+            if rzone == 1 {
+              if rchk == 0 {
+                ralb_r = 232.0; ralb_g = 228.0; ralb_b = 220.0;
+              } else {
+                ralb_r = 28.0; ralb_g = 36.0; ralb_b = 54.0;
+              }
+            } else {
+              if rchk == 0 {
+                ralb_r = 72.0; ralb_g = 82.0; ralb_b = 102.0;
+              } else {
+                ralb_r = 20.0; ralb_g = 26.0; ralb_b = 40.0;
+              }
+            }
+            lease rfog: f32 = 0.0;
+            if r_best_t > 6.0 {
+              rfog = fmul(r_best_t - (6.0 + nz), 0.0526, nz);
+            }
+            lease rinv_f: f32 = (1.0 + nz) - rfog;
+            ralb_r = fmul(ralb_r, rinv_f, nz) + fmul(186.0, rfog, nz);
+            ralb_g = fmul(ralb_g, rinv_f, nz) + fmul(198.0, rfog, nz);
+            ralb_b = fmul(ralb_b, rinv_f, nz) + fmul(218.0, rfog, nz);
+          }
+
+          lease rhemi: f32 = fmul(rny + 1.0, 0.5, nz);
+          lease ramb_r: f32 = 0.16 + fmul(rhemi, 0.16, nz);
+          lease ramb_g: f32 = 0.18 + fmul(rhemi, 0.18, nz);
+          lease ramb_b: f32 = 0.22 + fmul(rhemi, 0.24, nz);
+          rr = fmul(ralb_r, ramb_r, nz);
+          rg = fmul(ralb_g, ramb_g, nz);
+          rb = fmul(ralb_b, ramb_b, nz);
+          lease rndotl: f32 = (fmul(rnx, sun_x, nz) + fmul(rny, sun_y, nz)) + fmul(rnz, sun_z, nz);
+          if rndotl > 0.0 {
+            lease rdiff: f32 = fmul(rndotl, 0.85, nz);
+            rr = rr + fmul(ralb_r, rdiff, nz);
+            rg = rg + fmul(ralb_g, rdiff, nz);
+            rb = rb + fmul(ralb_b, rdiff, nz);
+          }
+        }
+
+        hits[b] = hits[b] + fmul(rr, refl, nz);
+        hits[b + 1] = hits[b + 1] + fmul(rg, refl, nz);
+        hits[b + 2] = hits[b + 2] + fmul(rb, refl, nz);
+      }
+      idx += 1;
+      b += 12;
+    }
+  }
+}
+
+// Pass 3 (CPU): Exact floor(clamp(v, 0, 255)) -> RGBA8 u32 framebuffer.
+export proc rt_pack(
+  fb: mut slice<u32>,
+  hits: slice<f32>,
+  total_px: u32,
+) {
+  lease n_px: u64 = u64(total_px);
+  if n_px <= fb.len && 12 <= hits.len {
+    lease hit_limit: u64 = hits.len - 12;
+    lease idx: u64 = 0;
+    lease b: u64 = 0;
+    while idx < n_px && b <= hit_limit {
+      lease ru: u32 = f32_to_u8_cpu(hits[b]);
+      lease gu: u32 = f32_to_u8_cpu(hits[b + 1]);
+      lease bu: u32 = f32_to_u8_cpu(hits[b + 2]);
+      fb[idx] = ru | (gu << 8) | (bu << 16) | 0xFF000000;
+      idx += 1;
+      b += 12;
+    }
+  }
+}

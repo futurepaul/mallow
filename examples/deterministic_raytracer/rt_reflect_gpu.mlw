@@ -1,0 +1,222 @@
+target ptx;
+
+import "common.mlw";
+
+// Pass 2 (GPU): 1-bounce mirror reflection ray trace over 5 spheres + studio
+// checkerboard floor + sky sun halo. Uses zero OpFDiv -> 0-ULP bit-exact.
+gpu proc rt_reflect_gpu(
+  hits: mut buffer<RayHit>,
+  spheres: buffer<Sphere>,
+  u2f: buffer<f32>,
+  total_px: u32,
+  nz: f32,
+) workgroup(256) {
+  lease idx: u32 = global_id.x;
+  if 4 < spheres.len {
+    if idx < total_px {
+      if idx < hits.len {
+        lease refl: f32 = hits[idx].refl;
+        if refl > 0.001 {
+          lease sun_x: f32 = 0.5;
+          lease sun_y: f32 = 0.75;
+          lease sun_z: f32 = -0.4330127;
+
+          lease rox: f32 = hits[idx].rox;
+          lease roy: f32 = hits[idx].roy;
+          lease roz: f32 = hits[idx].roz;
+          lease rdx: f32 = hits[idx].rdx;
+          lease rdy: f32 = hits[idx].rdy;
+          lease rdz: f32 = hits[idx].rdz;
+
+          lease n_sph: u32 = 5;
+          lease r_best_t: f32 = 64.0;
+          for rsi in 0..n_sph {
+            if rsi < spheres.len {
+              lease rocx: f32 = rox - spheres[rsi].px;
+              lease rocy: f32 = roy - spheres[rsi].py;
+              lease rocz: f32 = roz - spheres[rsi].pz;
+              lease rsr: f32 = spheres[rsi].r;
+              lease rb_dot: f32 = (fmul(rocx, rdx, nz) + fmul(rocy, rdy, nz)) + fmul(rocz, rdz, nz);
+              lease rc_val: f32 = ((fmul(rocx, rocx, nz) + fmul(rocy, rocy, nz)) + fmul(rocz, rocz, nz)) - fmul(rsr, rsr, nz);
+              lease rdisc: f32 = fmul(rb_dot, rb_dot, nz) - rc_val;
+              if rdisc > 0.00001 {
+                lease rt0: f32 = (0.0 - rb_dot) - fmul(rdisc, frsqrt_disc(rdisc, nz), nz);
+                if rt0 > 0.01 {
+                  if rt0 < r_best_t {
+                    r_best_t = rt0;
+                  }
+                }
+              }
+            }
+          }
+
+          lease r_hit_kind: u32 = 0;
+          if r_best_t < 64.0 {
+            r_hit_kind = 1;
+          }
+
+          if rdy < -0.02 {
+            if roy > 0.0 {
+              lease rt_fl: f32 = fmul(roy, frcp_01(0.0 - rdy, nz), nz);
+              if rt_fl > 0.01 {
+                if rt_fl < r_best_t {
+                  if rt_fl < 25.0 {
+                    r_best_t = rt_fl;
+                    r_hit_kind = 2;
+                  }
+                }
+              }
+            }
+          }
+
+          lease rr: f32 = 0.0;
+          lease rg: f32 = 0.0;
+          lease rb: f32 = 0.0;
+
+          if r_hit_kind == 0 {
+            lease rty: f32 = rdy;
+            if rty < 0.0 { rty = 0.0; }
+            lease rinv_ty: f32 = 1.0 - rty;
+            rr = fmul(186.0, rinv_ty, nz) + fmul(14.0, rty, nz);
+            rg = fmul(198.0, rinv_ty, nz) + fmul(24.0, rty, nz);
+            rb = fmul(218.0, rinv_ty, nz) + fmul(54.0, rty, nz);
+            lease rsdot: f32 = (fmul(rdx, sun_x, nz) + fmul(rdy, sun_y, nz)) + fmul(rdz, sun_z, nz);
+            if rsdot > 0.88 {
+              lease rsg: f32 = rsdot;
+              lease rn4: u32 = 4;
+              for rgk in 0..rn4 {
+                rsg = rsg * rsg;
+              }
+              rr = rr + fmul(rsg, 240.0, nz);
+              rg = rg + fmul(rsg, 220.0, nz);
+              rb = rb + fmul(rsg, 160.0, nz);
+            }
+          } else {
+            lease rhx: f32 = rox + fmul(r_best_t, rdx, nz);
+            lease rhy: f32 = roy + fmul(r_best_t, rdy, nz);
+            lease rhz: f32 = roz + fmul(r_best_t, rdz, nz);
+            lease rnx: f32 = 0.0;
+            lease rny: f32 = 1.0;
+            lease rnz: f32 = 0.0;
+            lease ralb_r: f32 = 200.0;
+            lease ralb_g: f32 = 200.0;
+            lease ralb_b: f32 = 200.0;
+
+            if r_hit_kind == 1 {
+              lease rhit_sph: u32 = 0;
+              for rsk in 0..n_sph {
+                if rsk < spheres.len {
+                  lease rgx0: f32 = rhx - spheres[rsk].px;
+                  lease rgy0: f32 = rhy - spheres[rsk].py;
+                  lease rgz0: f32 = rhz - spheres[rsk].pz;
+                  lease rr0: f32 = spheres[rsk].r;
+                  lease rerr: f32 = ((fmul(rgx0, rgx0, nz) + fmul(rgy0, rgy0, nz)) + fmul(rgz0, rgz0, nz)) - fmul(rr0, rr0, nz);
+                  if rerr > -0.015 {
+                    if rerr < 0.015 {
+                      rhit_sph = rsk;
+                    }
+                  }
+                }
+              }
+              if rhit_sph < spheres.len {
+                lease rgx: f32 = rhx - spheres[rhit_sph].px;
+                lease rgy: f32 = rhy - spheres[rhit_sph].py;
+                lease rgz: f32 = rhz - spheres[rhit_sph].pz;
+                lease rinv_n: f32 = frsqrt_norm((fmul(rgx, rgx, nz) + fmul(rgy, rgy, nz)) + fmul(rgz, rgz, nz), nz);
+                rnx = fmul(rgx, rinv_n, nz);
+                rny = fmul(rgy, rinv_n, nz);
+                rnz = fmul(rgz, rinv_n, nz);
+                ralb_r = spheres[rhit_sph].cr;
+                ralb_g = spheres[rhit_sph].cg;
+                ralb_b = spheres[rhit_sph].cb;
+              }
+            } else {
+              lease rax2: f32 = rhx * rhx;
+              lease raz2: f32 = rhz * rhz;
+
+              lease rx_f: f32 = rhx + 32.0;
+              lease rz_f: f32 = rhz + 32.0;
+              lease n8: u32 = 8;
+              lease xh: u32 = 0;
+              for hi in 0..n8 {
+                lease k8: u32 = hi * 8;
+                if k8 < u2f.len {
+                  if rx_f >= u2f[k8] { xh = hi; }
+                }
+              }
+              lease xl: u32 = 0;
+              for lo in 0..n8 {
+                lease k1: u32 = (xh * 8) + lo;
+                if k1 < u2f.len {
+                  if rx_f >= u2f[k1] { xl = lo; }
+                }
+              }
+              lease zh: u32 = 0;
+              for hi in 0..n8 {
+                lease k8: u32 = hi * 8;
+                if k8 < u2f.len {
+                  if rz_f >= u2f[k8] { zh = hi; }
+                }
+              }
+              lease zl: u32 = 0;
+              for lo in 0..n8 {
+                lease k1: u32 = (zh * 8) + lo;
+                if k1 < u2f.len {
+                  if rz_f >= u2f[k1] { zl = lo; }
+                }
+              }
+              lease rchk: u32 = (xl ^ zl) & 1;
+
+              lease rzone: u32 = 0;
+              if rax2 <= 7.5625 {
+                if raz2 <= 5.0625 {
+                  rzone = 1;
+                }
+              }
+              if rzone == 1 {
+                if rchk == 0 {
+                  ralb_r = 232.0; ralb_g = 228.0; ralb_b = 220.0;
+                } else {
+                  ralb_r = 28.0; ralb_g = 36.0; ralb_b = 54.0;
+                }
+              } else {
+                if rchk == 0 {
+                  ralb_r = 72.0; ralb_g = 82.0; ralb_b = 102.0;
+                } else {
+                  ralb_r = 20.0; ralb_g = 26.0; ralb_b = 40.0;
+                }
+              }
+              lease rfog: f32 = 0.0;
+              if r_best_t > 6.0 {
+                rfog = fmul(r_best_t - (6.0 + nz), 0.0526, nz);
+              }
+              lease rinv_f: f32 = (1.0 + nz) - rfog;
+              ralb_r = fmul(ralb_r, rinv_f, nz) + fmul(186.0, rfog, nz);
+              ralb_g = fmul(ralb_g, rinv_f, nz) + fmul(198.0, rfog, nz);
+              ralb_b = fmul(ralb_b, rinv_f, nz) + fmul(218.0, rfog, nz);
+            }
+
+            lease rhemi: f32 = fmul(rny + 1.0, 0.5, nz);
+            lease ramb_r: f32 = 0.16 + fmul(rhemi, 0.16, nz);
+            lease ramb_g: f32 = 0.18 + fmul(rhemi, 0.18, nz);
+            lease ramb_b: f32 = 0.22 + fmul(rhemi, 0.24, nz);
+            rr = fmul(ralb_r, ramb_r, nz);
+            rg = fmul(ralb_g, ramb_g, nz);
+            rb = fmul(ralb_b, ramb_b, nz);
+            lease rndotl: f32 = (fmul(rnx, sun_x, nz) + fmul(rny, sun_y, nz)) + fmul(rnz, sun_z, nz);
+            if rndotl > 0.0 {
+              lease rdiff: f32 = fmul(rndotl, 0.85, nz);
+              rr = rr + fmul(ralb_r, rdiff, nz);
+              rg = rg + fmul(ralb_g, rdiff, nz);
+              rb = rb + fmul(ralb_b, rdiff, nz);
+            }
+          }
+
+          hits[idx].acc_r = hits[idx].acc_r + fmul(rr, refl, nz);
+          hits[idx].acc_g = hits[idx].acc_g + fmul(rg, refl, nz);
+          hits[idx].acc_b = hits[idx].acc_b + fmul(rb, refl, nz);
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,150 @@
+target x86_64, arm64, wasm32;
+
+import "common.mlw";
+
+// Deterministic IEEE-754 f32 5-sphere rigid-body physics substep (dt = 1/128 s).
+// Uses zero OpFDiv (pure fmul + Newton-Raphson frcp/frsqrt) so all 7 targets
+// compute the exact same 32-bit IEEE-754 bit patterns on every substep.
+export proc physics_step(spheres: mut slice<f32>, nz: f32) {
+  if 60 <= spheres.len {
+    lease dt: f32 = 0.0078125;
+    lease grav_dt: f32 = fmul(9.8125, dt, nz);
+    lease rest_floor: f32 = 0.96875;
+    lease rest_wall: f32 = 0.984375;
+    lease one_plus_e: f32 = 1.984375;
+    lease x_lim: f32 = 2.75;
+    lease z_lim: f32 = 2.25;
+    lease neg_x_lim: f32 = 0.0 - x_lim;
+    lease neg_z_lim: f32 = 0.0 - z_lim;
+
+    // 1. Symplectic Euler integration + arena floor & wall bounces.
+    lease b: u64 = 0;
+    while b <= 48 {
+      lease px: f32 = spheres[b];
+      lease py: f32 = spheres[b + 1];
+      lease pz: f32 = spheres[b + 2];
+      lease r: f32 = spheres[b + 3];
+      lease vx: f32 = spheres[b + 4];
+      lease vy: f32 = spheres[b + 5] - grav_dt;
+      lease vz: f32 = spheres[b + 6];
+
+      px = px + fmul(vx, dt, nz);
+      py = py + fmul(vy, dt, nz);
+      pz = pz + fmul(vz, dt, nz);
+
+      if py < r {
+        py = r;
+        if vy < 0.0 {
+          vy = fmul(0.0 - vy, rest_floor, nz);
+        }
+      }
+      if (px - r) < neg_x_lim {
+        px = neg_x_lim + r;
+        if vx < 0.0 {
+          vx = fmul(0.0 - vx, rest_wall, nz);
+        }
+      }
+      if (px + r) > x_lim {
+        px = x_lim - r;
+        if vx > 0.0 {
+          vx = fmul(0.0 - vx, rest_wall, nz);
+        }
+      }
+      if (pz - r) < neg_z_lim {
+        pz = neg_z_lim + r;
+        if vz < 0.0 {
+          vz = fmul(0.0 - vz, rest_wall, nz);
+        }
+      }
+      if (pz + r) > z_lim {
+        pz = z_lim - r;
+        if vz > 0.0 {
+          vz = fmul(0.0 - vz, rest_wall, nz);
+        }
+      }
+
+      spheres[b] = px;
+      spheres[b + 1] = py;
+      spheres[b + 2] = pz;
+      spheres[b + 4] = vx;
+      spheres[b + 5] = vy;
+      spheres[b + 6] = vz;
+      b += 12;
+    }
+
+    // 2. Elastic 3D sphere-sphere collisions for all unordered pairs (bi < bj).
+    lease bi: u64 = 0;
+    while bi <= 48 {
+      lease bj: u64 = bi + 12;
+      while bj <= 48 {
+        lease xi: f32 = spheres[bi];
+        lease yi: f32 = spheres[bi + 1];
+        lease zi: f32 = spheres[bi + 2];
+        lease ri: f32 = spheres[bi + 3];
+        lease xj: f32 = spheres[bj];
+        lease yj: f32 = spheres[bj + 1];
+        lease zj: f32 = spheres[bj + 2];
+        lease rj: f32 = spheres[bj + 3];
+
+        lease dx: f32 = xj - xi;
+        lease dy: f32 = yj - yi;
+        lease dz: f32 = zj - zi;
+        lease d2: f32 = (fmul(dx, dx, nz) + fmul(dy, dy, nz)) + fmul(dz, dz, nz);
+        lease md: f32 = ri + rj;
+        lease md2: f32 = fmul(md, md, nz);
+
+        if d2 < md2 {
+          if d2 > 0.0001 {
+            lease inv_d: f32 = frsqrt_disc(d2, nz);
+            lease d: f32 = fmul(d2, inv_d, nz);
+            lease nx: f32 = fmul(dx, inv_d, nz);
+            lease ny: f32 = fmul(dy, inv_d, nz);
+            lease nzv: f32 = fmul(dz, inv_d, nz);
+            lease ov: f32 = md - d;
+
+            lease im1: f32 = frcp_pos(spheres[bi + 11], nz);
+            lease im2: f32 = frcp_pos(spheres[bj + 11], nz);
+            lease inv_ims: f32 = frcp_pos(im1 + im2, nz);
+            lease corr: f32 = fmul(ov, inv_ims, nz);
+            lease c1: f32 = fmul(corr, im1, nz);
+            lease c2: f32 = fmul(corr, im2, nz);
+
+            spheres[bi] = xi - fmul(nx, c1, nz);
+            spheres[bi + 1] = yi - fmul(ny, c1, nz);
+            spheres[bi + 2] = zi - fmul(nzv, c1, nz);
+            spheres[bj] = xj + fmul(nx, c2, nz);
+            spheres[bj + 1] = yj + fmul(ny, c2, nz);
+            spheres[bj + 2] = zj + fmul(nzv, c2, nz);
+
+            lease vxi: f32 = spheres[bi + 4];
+            lease vyi: f32 = spheres[bi + 5];
+            lease vzi: f32 = spheres[bi + 6];
+            lease vxj: f32 = spheres[bj + 4];
+            lease vyj: f32 = spheres[bj + 5];
+            lease vzj: f32 = spheres[bj + 6];
+
+            lease rvx: f32 = vxj - vxi;
+            lease rvy: f32 = vyj - vyi;
+            lease rvz: f32 = vzj - vzi;
+            lease rvn: f32 = (fmul(rvx, nx, nz) + fmul(rvy, ny, nz)) + fmul(rvz, nzv, nz);
+
+            if rvn < 0.0 {
+              lease jimp: f32 = fmul(0.0 - fmul(one_plus_e, rvn, nz), inv_ims, nz);
+              lease j1: f32 = fmul(jimp, im1, nz);
+              lease j2: f32 = fmul(jimp, im2, nz);
+
+              spheres[bi + 4] = vxi - fmul(nx, j1, nz);
+              spheres[bi + 5] = vyi - fmul(ny, j1, nz);
+              spheres[bi + 6] = vzi - fmul(nzv, j1, nz);
+              spheres[bj + 4] = vxj + fmul(nx, j2, nz);
+              spheres[bj + 5] = vyj + fmul(ny, j2, nz);
+              spheres[bj + 6] = vzj + fmul(nzv, j2, nz);
+            }
+          }
+        }
+        bj += 12;
+      }
+      bi += 12;
+    }
+  }
+}

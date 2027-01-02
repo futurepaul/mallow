@@ -1,0 +1,179 @@
+target x86_64, arm64, wasm32;
+
+// Shared IEEE-754 f32 physics + ray-tracer types and exact portable math.
+//
+// WHY ZERO OpFDiv AND EXPLICIT fmul(a, b, nz):
+//   1. Vulkan SPIR-V only requires 2.5 ULP accuracy for OpFDiv (measured 1-2 ULP
+//      deviations on RTX 5070 Ti), whereas OpFAdd, OpFSub, and OpFMul are 0-ULP
+//      IEEE-754 binary32 exact on every target.
+//   2. Downstream shader compilers (NVIDIA Vulkan SPIR-V, Naga WGSL->SPIR-V,
+//      Apple Metal) may contract (a * b) + c into FFMA unless separated by a
+//      runtime additive identity nz = -0.0f (0x80000000).
+//
+// By expressing reciprocal (frcp_*) and inverse square root (frsqrt_*) purely
+// via Newton-Raphson iterations over fmul + sub, every single operation across
+// all 7 targets (x86-64, ARM64, Wasm32, PTX, SPIR-V, Metal, WGSL) executes
+// bit-identically with 0 differing bits.
+
+const NUM_SPHERES = 5;
+
+layout Sphere align(16) {
+  px: f32,
+  py: f32,
+  pz: f32,
+  r: f32,
+  vx: f32,
+  vy: f32,
+  vz: f32,
+  refl: f32,
+  cr: f32,
+  cg: f32,
+  cb: f32,
+  mass: f32,
+}
+
+law sphere_layout_48 {
+  sizeof(Sphere) == 48 && offsetof(Sphere, mass) == 44
+}
+
+// Per-pixel intermediate state passed from primary ray pass to reflection pass
+// and RGBA8 pack pass (12 f32s = 48 bytes, 16-byte aligned).
+layout RayHit align(16) {
+  acc_r: f32,
+  acc_g: f32,
+  acc_b: f32,
+  refl: f32,
+  rox: f32,
+  roy: f32,
+  roz: f32,
+  rdx: f32,
+  rdy: f32,
+  rdz: f32,
+  pad0: f32,
+  pad1: f32,
+}
+
+law rayhit_layout_48 {
+  sizeof(RayHit) == 48 && offsetof(RayHit, pad1) == 44
+}
+
+// Algebraic FMA-contraction fence for IEEE-754 binary32 multiplication.
+// Caller supplies runtime nz = -0.0f (0x80000000), the exact IEEE-754 additive
+// identity for all finite floats (including both +0.0 and -0.0), so (1.0 + nz)
+// evaluates to runtime 1.0f. Because '+' and '*' do not reassociate across each
+// other, downstream shader compilers (NVIDIA Vulkan SPIR-V, Naga WGSL->SPIR-V,
+// Apple Metal) cannot contract fmul(a, b, nz) + c into FFMA(a, b, c): even if
+// the outer multiply contracts into FFMA(p, 1.0, c), p*1.0 + c == p + c bit-for-bit.
+inline proc fmul(a: f32, b: f32, nz: f32) -> f32 {
+  return ((a * b) + nz) * (1.0 + nz);
+}
+
+// Division-free Newton-Raphson reciprocal 1/x for x in [0.25, 4.0) (physics).
+// Uses ONLY fmul and subtraction -> 0-ULP bit-exact across all 7 targets.
+inline proc frcp_pos(x: f32, nz: f32) -> f32 {
+  lease m: f32 = x;
+  lease s: f32 = 1.0;
+  if m >= 1.0 {
+    m = m * 0.25;
+    s = 0.25;
+  }
+  lease r: f32 = 2.0 - m;
+  lease iters: u32 = 6;
+  for k in 0..iters {
+    r = fmul(r, 2.0 - fmul(m, r, nz), nz);
+  }
+  return fmul(r, s, nz);
+}
+
+// Division-free Newton-Raphson reciprocal 1/x for x in [0.015, 1.0] (floor rays).
+// Uses ONLY fmul and subtraction -> 0-ULP bit-exact across all 7 targets.
+inline proc frcp_01(x: f32, nz: f32) -> f32 {
+  lease m: f32 = x;
+  lease s: f32 = 1.0;
+  if m < 0.0625 {
+    m = m * 16.0;
+    s = s * 16.0;
+  }
+  if m < 0.25 {
+    m = m * 4.0;
+    s = s * 4.0;
+  }
+  lease r: f32 = 2.0 - m;
+  lease iters: u32 = 6;
+  for k in 0..iters {
+    r = fmul(r, 2.0 - fmul(m, r, nz), nz);
+  }
+  return fmul(r, s, nz);
+}
+
+// Zero-branch division-free Newton-Raphson 1/sqrt(x) for x in [0.15, 8.0]
+// (camera rays, sphere normals, Blinn-Phong half vectors, collision distances).
+// 9 iterations from y0 = 0.5 converge to full 24-bit IEEE-754 f32 precision.
+inline proc frsqrt_norm(x: f32, nz: f32) -> f32 {
+  lease hm: f32 = fmul(x, 0.5, nz);
+  lease y: f32 = 0.5;
+  lease iters: u32 = 9;
+  for k in 0..iters {
+    lease y2: f32 = fmul(y, y, nz);
+    y = fmul(y, 1.5 - fmul(hm, y2, nz), nz);
+  }
+  return y;
+}
+
+// Low-branch division-free Newton-Raphson 1/sqrt(x) for ray-sphere discriminant
+// disc in [1e-5, 2.0]. 11 iterations converge to full 24-bit IEEE-754 precision.
+inline proc frsqrt_disc(x: f32, nz: f32) -> f32 {
+  lease m: f32 = x;
+  lease s: f32 = 1.0;
+  if m < 0.015625 {
+    m = m * 256.0;
+    s = 16.0;
+  }
+  lease hm: f32 = fmul(m, 0.5, nz);
+  lease y: f32 = 0.75;
+  lease iters: u32 = 11;
+  for k in 0..iters {
+    lease y2: f32 = fmul(y, y, nz);
+    y = fmul(y, 1.5 - fmul(hm, y2, nz), nz);
+  }
+  return fmul(y, s, nz);
+}
+
+// Exact clamped floor(v) in 0..255 as u32 (CPU binary decomposition, equivalent to
+// the 2-level LUT nibble lookup used on GPU targets).
+inline proc f32_to_u8_cpu(v: f32) -> u32 {
+  lease rem: f32 = v;
+  lease out: u32 = 0;
+  if rem >= 255.0 {
+    out = 255;
+  } else {
+    if rem > 0.0 {
+      if rem >= 128.0 { out = out + 128; rem = rem - 128.0; }
+      if rem >= 64.0 { out = out + 64; rem = rem - 64.0; }
+      if rem >= 32.0 { out = out + 32; rem = rem - 32.0; }
+      if rem >= 16.0 { out = out + 16; rem = rem - 16.0; }
+      if rem >= 8.0 { out = out + 8; rem = rem - 8.0; }
+      if rem >= 4.0 { out = out + 4; rem = rem - 4.0; }
+      if rem >= 2.0 { out = out + 2; rem = rem - 2.0; }
+      if rem >= 1.0 { out = out + 1; }
+    }
+  }
+  return out;
+}
+
+// Exact floor(x) & 1 parity for x in [-32.0, 32.0) (CPU version).
+inline proc floor_parity_cpu(x: f32) -> u32 {
+  lease rem: f32 = x + 32.0;
+  lease bit: u32 = 0;
+  if rem >= 0.0 {
+    if rem < 64.0 {
+      if rem >= 32.0 { rem = rem - 32.0; }
+      if rem >= 16.0 { rem = rem - 16.0; }
+      if rem >= 8.0 { rem = rem - 8.0; }
+      if rem >= 4.0 { rem = rem - 4.0; }
+      if rem >= 2.0 { rem = rem - 2.0; }
+      if rem >= 1.0 { bit = 1; }
+    }
+  }
+  return bit;
+}

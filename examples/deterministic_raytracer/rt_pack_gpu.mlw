@@ -1,0 +1,75 @@
+target ptx;
+
+import "common.mlw";
+
+// Pass 3 (GPU): Exact floor(clamp(v, 0, 255)) -> RGBA8 u32 framebuffer using
+// a 2-level nibble LUT lookup over u2f[0..255] (zero float->int cast ambiguity,
+// zero branch explosion on PTX, O(1) expression cost on SPIR-V/Metal/WGSL).
+gpu proc rt_pack_gpu(
+  fb: mut buffer<u32>,
+  hits: buffer<RayHit>,
+  u2f: buffer<f32>,
+  total_px: u32,
+) workgroup(256) {
+  lease idx: u32 = global_id.x;
+  if idx < total_px {
+    if idx < fb.len {
+      if idx < hits.len {
+        lease n16: u32 = 16;
+
+        lease vr: f32 = hits[idx].acc_r;
+        lease rh: u32 = 0;
+        for hi in 0..n16 {
+          lease k16: u32 = hi * 16;
+          if k16 < u2f.len {
+            if vr >= u2f[k16] { rh = hi; }
+          }
+        }
+        lease rl: u32 = 0;
+        for lo in 0..n16 {
+          lease k1: u32 = (rh * 16) + lo;
+          if k1 < u2f.len {
+            if vr >= u2f[k1] { rl = lo; }
+          }
+        }
+        lease ru: u32 = (rh * 16) + rl;
+
+        lease vg: f32 = hits[idx].acc_g;
+        lease gh: u32 = 0;
+        for hi in 0..n16 {
+          lease k16: u32 = hi * 16;
+          if k16 < u2f.len {
+            if vg >= u2f[k16] { gh = hi; }
+          }
+        }
+        lease gl: u32 = 0;
+        for lo in 0..n16 {
+          lease k1: u32 = (gh * 16) + lo;
+          if k1 < u2f.len {
+            if vg >= u2f[k1] { gl = lo; }
+          }
+        }
+        lease gu: u32 = (gh * 16) + gl;
+
+        lease vb: f32 = hits[idx].acc_b;
+        lease bh: u32 = 0;
+        for hi in 0..n16 {
+          lease k16: u32 = hi * 16;
+          if k16 < u2f.len {
+            if vb >= u2f[k16] { bh = hi; }
+          }
+        }
+        lease bl: u32 = 0;
+        for lo in 0..n16 {
+          lease k1: u32 = (bh * 16) + lo;
+          if k1 < u2f.len {
+            if vb >= u2f[k1] { bl = lo; }
+          }
+        }
+        lease bu: u32 = (bh * 16) + bl;
+
+        fb[idx] = ru | (gu << 8) | (bu << 16) | 0xFF000000;
+      }
+    }
+  }
+}

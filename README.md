@@ -19,6 +19,8 @@ Put the [**prebuilt v0.2.0 binary from GitHub Releases**](https://github.com/fut
 
 From a clone, [`bash scripts/install.sh`](scripts/install.sh) checks the archive’s SHA-256 and installs the binary and both skills under `~/.local`.
 
+**v0.2.0 is the latest published binary release.** [Build `main` from source](#build-from-source) for the [new features](docs/status.md#what-shipped-on-main), including AVX-512 VBMI/VBMI2, dense `match` tables, `io_uring` and copy-and-patch JIT stencils.
+
 [Get started](#get-started) · [FAQ](docs/faq.md) · [Comparison](docs/comparison.md) · [Try to break it](#try-to-break-it)
 
 ## Keep your program
@@ -99,7 +101,7 @@ Every certified build runs the checker for you. Want to prove two different algo
 - **Use your own `.wasm` as the oracle.** Extract a pure Rust, Blood or C loop. Keep it as the fallback and race your Mallow kernels against it. Compile the reference to closed scalar Wasm and run `mallow import-wasm`. [The Rust demo](examples/wasm_oracle_demo/README.md) proves native code agrees with those exact bytes. No hand-transcribed math spec.
 - **Run physics in lockstep.** [One symplectic Euler step](examples/deterministic_sim/README.md) gives the same position bits on x86-64, ARM64, Wasm32 and NVIDIA PTX. **0 ULP** for every input with no NaN intermediate or result, using separate nearest-even `f32` operations and gradual underflow. Ryzen, Node Wasm32 and RTX 5070 Ti also agreed on **16,384 live states**. The [IEEE-754 hardware suite](tests/ieee754_golden/README.md) checked **2,786,076 results with 0 differing bits**.
 
-**Untrusted Blood compiler.** We wrote Mallow in Blood. About 22,000 lines of code generation, register allocation and emission sit outside the safety proof's trust boundary. Lean checks the exact bytes against the policy before Mallow writes the file. You still trust the front end and the [serialization of the policy and IR](docs/verification.md#trusted-computing-base).
+**Untrusted Blood compiler.** We wrote Mallow in Blood. Code generation, register allocation and emission sit outside the safety proof's trust boundary. Lean checks the exact bytes against the policy before Mallow writes the file. You still trust the front end and the [serialization of the policy and IR](docs/verification.md#trusted-computing-base).
 
 ## What a race proof unlocked
 
@@ -137,37 +139,68 @@ The same RFC 4180 CSV structural scanner ships for both **[Blood](examples/bench
 
 Across 31 interleaved pairs per buffer size (1, 4 and 16 MiB), the Lean-certified SIMD kernels beat pure Blood (`blood run --release`) by **20.2×–23.3×** on a Ryzen 9 9950X3D and **13.3×–14.7×** on an Apple M4 Pro, and beat pure Rust (`cargo run --release`, `rustc -C target-cpu=native`) by **12.0×–16.3×** on Ryzen and **16.2×–17.9×** on M4 Pro. **0 bytes different**.
 
+### Validate UTF-8 and decode Base64
+
+[`pkg/utf8`](pkg/utf8/README.md) finds the first bad byte sequence. [`pkg/base64`](pkg/base64/README.md) rejects even nonzero padding bits. The Mallow kernels cover scalar, AVX2 and AVX-512 VBMI on x86-64, NEON on ARM64 and scalar Wasm32. All pass `--deny-unsafe --require-tv-all` with 100% of front-end bounds checks elided. [11,876,320 differential checks](pkg/README.md#utf-8-and-base64) found **zero discrepancies**.
+
+On a Ryzen 9 9950X3D, the AVX-512 tier used [byte lookups and opmasks](docs/status.md#avx-512-byte-operations) to beat upstream `simdutf` (`icelake`) on small buffers. These are warm medians of 15 samples on one pinned core, in input GB/s.
+
+| Operation | 64 B | vs. `simdutf` | 4 KB | vs. `simdutf` | 1 MB vs. `simdutf` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Validate ASCII as UTF-8 | 66.3 | **1.53×** | 550.6 | **1.19×** | 0.95× |
+| Decode Base64 | 21.7 | **3.01×** | 119.9 | **1.14×** | 0.89× |
+| Encode Base64 | 19.6 | 1.00× | 80.0 | 0.62× | 0.98× |
+
+Lookup tables can now use raw `\x80` through `\xFF` escapes. The [linker](docs/status.md#dispatch-and-data-layout) deduplicates identical immutable `rodata` and drops unreachable dependency procedures on x86-64.
+
+### Dispatch a VM opcode
+
+A runtime integer [`match`](docs/verification.md#dense-integer-match) with at least four case values spanning at most 4,096 entries gets a bounds-checked jump table on x86-64 ELF and ARM64 ELF or Mach-O. Wasm32 uses `br_table` for up to 512 non-default arms. [CFG-TV catches swapped entries](compiler/src/emit/jump_table_tests.blood), and the constant-time checker rejects a secret index.
+
+With 120 arms and 4,096 uniformly distributed pseudorandom opcodes, dispatch beat an `if/else` ladder by **3.46×** on Ryzen 9 9950X3D (4.810 vs. 16.627 ns/op) and **3.08×** on Apple M4 Pro (5.185 vs. 15.956 ns/op).
+
 ### We kept your `bgrep`
 
-Same Blood `apps/bgrep`, same CLI. We [swapped the literal-counting loop](benchmarks/bgrep/bgrep_mallow.patch). Set `MALLOW_BGREP=0` to get the original back.
+Same Blood `apps/bgrep`, same CLI. The [patch](benchmarks/bgrep/bgrep_mallow.patch) adds SIMD literal counting, batches small files through [`pkg/iouring`](pkg/iouring/README.md) on one thread and gives parallel workers private file descriptor tables with `CLOSE_RANGE_UNSHARE`. Set `MALLOW_IOURING=0` for synchronous reads or `MALLOW_BGREP=0` for pure Blood.
 
-**[Ryzen 9 9950X3D](benchmarks/bgrep/README.md).** On three compute-bound scans, **1.22×–1.27×** over `kgrep 0.1.3` with its faster native `+crt-static` build. Medians in milliseconds over 51 randomized, interleaved runs with `BGREP_NO_CACHE=1`.
+**[Fastest median on all nine literal workloads](benchmarks/bgrep/README.md)** against stock `bgrep`, native static `kgrep 0.1.3` and `rg 16.0.0` on Linux (Ryzen 9 9950X3D). Times in milliseconds over 51 randomized, interleaved runs per workload with `BGREP_NO_CACHE=1`. The last column gives the speedup and paired bootstrap interval.
 
-| Workload | Stock | Mallow | `kgrep` | `rg 16.0.0` | vs. `kgrep` (95% CI) |
+| Workload | Stock | Mallow | `kgrep` | `rg` | vs. `kgrep` (95% CI) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `ERROR` | 3.20 | **2.64** | 3.34 | 4.26 | 1.27× [0.96, 1.47] |
-| `INFO` | 4.27 | **3.61** | 4.40 | 12.75 | 1.22× [1.16, 1.29] |
-| `2026-12-10` | 3.50 | **2.89** | 3.65 | 13.90 | 1.26× [1.08, 1.51] |
-| Absent | **2.02** | 2.08 | 2.09 | 2.87 | 1.00× [0.99, 1.04] |
-| 10,000 files, multithreaded | 5.92 | 6.00 | **2.35** | 8.42 | 0.39× [0.38, 0.41] |
+| `log_count_1t (ERROR)` | 3.37 | **3.15** | 3.47 | 4.48 | **1.10×** [1.01, 1.19] |
+| `log_rare_1t (NEEDLE_A)` | 2.91 | **2.30** | 2.36 | 3.48 | **1.03×** [0.81, 1.35] |
+| `log_absent_1t (ABSENT)` | 2.80 | **2.75** | 3.03 | 3.80 | **1.10×** [1.07, 1.25] |
+| `log_common_1t (INFO)` | 4.25 | **3.68** | 4.44 | 12.40 | **1.20×** [1.02, 1.41] |
+| `log_dense_1t (2026-12-10)` | 3.80 | **2.82** | 3.85 | 13.34 | **1.37×** [1.09, 1.64] |
+| `tree_count_1t (10k)` | 15.00 | **12.79** | 15.10 | 24.87 | **1.18×** [1.11, 1.25] |
+| `tree_count_mt (10k)` | 5.79 | **1.94** | 2.17 | 8.36 | **1.12×** [1.08, 1.16] |
+| `repo_count_1t (137MB INFO)` | 17.99 | **16.73** | 18.92 | 26.28 | **1.13×** [1.08, 1.17] |
+| `repo_count_mt (137MB INFO)` | 4.70 | **3.26** | 3.41 | 7.22 | **1.04×** [1.02, 1.08] |
+| `log_regex_1t (ERR\|WARN)` *(control)* | 4.23 | 4.27 | 4.23 | 7.50 | 0.99× [0.90, 1.04] |
 
-The `ERROR` interval includes a tie. `kgrep` wins multithreaded small-file walks. Its Rust walker uses Linux `close_range` to give each worker a private file descriptor table. We kept the Blood walker too.
+The single-threaded tree walk made **644 syscalls** against stock's 30,594 (**47.5× fewer**) but used more process CPU time. The dense log scan beat `rg` by **4.73×**. Stock and `kgrep` both edged out Mallow on the regex control by 0.04 ms. The intervals against `kgrep` include a tie on the rare match and the regex control.
 
-**0 bytes different** on 10 workloads and 60 edge cases. Exit statuses matched. We sorted directory output. On x86-64, [CFG-TV](#what-to-watch-for) compared 14/14 procedures, Mallow elided 360/360 bounds checks and 239,622 `PROT_NONE` guard-page tests found no mismatches or overreads.
+**0 bytes different** on all ten workloads, 60 single-file and 16 directory edge cases. We sorted directory output and checked exit statuses. CFG-TV compared all 14 CPU search procedures and 17 ring procedures. The CPU search kernels passed 239,622 guard-page tests with no mismatches or overreads.
 
 **[Apple M4 Pro, NEON](benchmarks/bgrep/arm64/README.md).** Over 31 interleaved runs, **2.39×** on dense `2026-12-10`, **1.76×** on common `INFO` and **1.08×** on `ERROR` versus stock `bgrep`. Up to **3.23×** versus `rg 14.1.1`. Linux and macOS produced bit-identical Mach-O objects with the same SHA-256. 39,112 guard-page calls, no overreads. **0 bytes different** on all eight workloads.
 
 ### We paid for the whole computer
 
-[`bgrep --gpu-resident`](benchmarks/bgrep/README.md#all-legal-grids) uploads `log50m.txt` once and keeps all 48.01 MiB in RTX 5070 Ti VRAM. [`bgrep_ptx.mlw`](benchmarks/bgrep/bgrep_ptx.mlw) now passes `--require-ptx-race-static` with `ptx-race: all legal grids`.
+[`bgrep --gpu-resident`](benchmarks/bgrep/README.md#part-b--we-paid-for-the-whole-computer--do-not-evict-resident-vram-gpu-escalation) uploads `log50m.txt` once and keeps all 48.01 MiB in RTX 5070 Ti VRAM. [`bgrep_ptx.mlw`](benchmarks/bgrep/bgrep_ptx.mlw) passes `--require-ptx-race-static` with `ptx-race: all legal grids`.
 
-An absent search took **0.096 ms** (525.0 GB/s). The stream of 200 interleaved queries took **41.19 ms** (244.5 GB/s). We timed warm Ryzen AVX-512 in the same process. **0 bytes different** on 200/200 queries and 108 edge cases.
+The median absent query took **0.093 ms** (540.5 GB/s). The 200-query stream took **42.66 ms** (236.0 GB/s) versus 333.31 ms for warm Ryzen AVX-512 in the same process. **0 bytes different** on 200/200 queries.
 
 | What you pay for | Speedup over 200 queries | Crossover |
 | --- | ---: | ---: |
-| Already resident | **14.14×** | 1 query |
-| Add the 3.75 ms upload | **12.96×** | 3 queries |
-| Also add 123.69 ms for cold CUDA init and PTX JIT | **3.45×** | 58 queries |
+| Already resident | **7.81×** | 1 query |
+| Include the upload | **7.26×** | 5 queries |
+| Include cold CUDA startup, PTX JIT and upload | **2.01×** | 95 queries |
+
+### Serve HTTP without C
+
+[`mallow-httpd`](showcases/mallow-httpd/README.md) replaced the 605-line `server_runner.c` with Blood and `pkg/iouring`. Lean certified all 56 x86-64 procedures in `server_core`, `kv_store`, `httpd_ring_ops` and `ring_ops`. The Blood event loop, raw syscall wrappers and Linux remain trusted.
+
+On Ryzen 9 9950X3D, a single server thread handled **485,352 requests/s** for an 11-byte KV value at 64 connections. The home page peaked at **1,054.6 MiB/s** at 16 connections. Across three-second HTTP/1.1 keep-alive loopback runs, **8,472,932 requests** finished with zero errors. The final probe found no leaked connection slots and all **64/64 buffers** back in the pool.
 
 ### Bloodshot
 
@@ -227,7 +260,7 @@ mallow build --deny-unsafe --emit spv skills/mallow/examples/gpu_add.mlw -o add.
 | [FAQ](docs/faq.md) | What Lean proves, what you still have to test and how to start with an agent |
 | [Agent skill](skills/mallow/SKILL.md) | The language on one page, with six small kernels, each error and its fix |
 | [`examples/`](examples/find_byte.mlw), [`examples/interop/`](examples/interop/README.md) | Kernels to read, and one called from C11, Rust and Blood |
-| [`pkg/`](pkg/README.md) | Seven packages for bytes, search, audio, blur, bloom, film grading and [bit-exact 2D painting](pkg/paint/README.md) across all CPU & GPU targets, plus [`pkg/jit`](pkg/jit/README.md) for sandboxed native guests. They ship the exact bytes Lean accepted. |
+| [`pkg/`](pkg/README.md) | Nine kernel packages including [UTF-8](pkg/utf8/README.md), [Base64](pkg/base64/README.md) and [2D painting](pkg/paint/README.md), plus Linux x86-64 [asynchronous I/O](pkg/iouring/README.md) and [sandboxed JIT](pkg/jit/README.md) support. |
 | [Trust ledger](docs/verification.md) | Proofs, tests and trust boundaries by target |
 | [Principles](docs/principles.md), [porting](docs/porting.md), [status](docs/status.md), [wishlist](WISHLIST.md) | How we build it, how to add a target, what is done and what is next |
 | [Colab benchmarks](benchmarks/colab/README.md) | Scripts that run the GPU kernels on a rented L4, A100 or H100 |
@@ -272,19 +305,20 @@ The last four rows cover compared procedures and supported operations. A proof a
 
 ### Proof audits
 
-**17 audits** cover **27,571** environment theorems. **Four worked demos** add **527**, for **28,098** including Lean-generated helpers. **0 `sorry`**, **0 `bv_decide`**, [heartbeat ratchet](lean/ratchet.txt) **29/29**. The only allowed axioms are `[propext, Classical.choice, Quot.sound]`.
+**[30,567 audited Lean theorems](docs/verification.md#counting-theorems)** on `main`. The 19 audits count 30,050 and four demos add 517, including Lean-generated helpers. **0 `sorry`**, 0 forbidden axioms. The [ratchet](lean/ratchet.txt) reports `bv_decide` **0/0** and `maxHeartbeats` **29/29**. Only `[propext, Classical.choice, Quot.sound]` are allowed.
 
 | Audit | Theorems | Audit | Theorems | Audit or demo | Theorems |
 | --- | ---: | --- | ---: | --- | ---: |
-| [x86-64](lean/MallowCert/Audit.lean) | 10,451 | [Syscall & GPU guards](lean/MallowCert/GuardAudit.lean) | 730 | [Wasm oracle import](lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
-| [ARM64](lean/MallowCert/Arm64Audit.lean) | 5,828 | [PTX CFG-TV](lean/MallowCert/Ptx/CfgTvAudit.lean) | 594 | [Integer SIMD](lean/MallowCert/Core/SimdAudit.lean) | 174 |
-| [PTX](lean/MallowCert/PtxAudit.lean) | 2,967 | [Language](lean/MallowCert/LangAudit.lean) | 377 | [IEEE-754](lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
-| [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,808 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 322 | [Spec & BumperCars](examples/lean_spec_demo/BumperCars.lean) | 290 |
-| [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,150 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 | [CrossTarget](examples/lean_spec_demo/CrossTarget.lean) | 63 |
-| [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,112 | [Metal](lean/MallowCert/Metal/Audit.lean) | 262 | [WasmOracleDemo](examples/wasm_oracle_demo/Equiv.lean) | 74 |
-| [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 989 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 200 | [DeterministicSimDemo](examples/deterministic_sim/DeterministicSim.lean) | 100 |
+| [x86-64](lean/MallowCert/Audit.lean) | 10,899 | [PTX CFG-TV](lean/MallowCert/Ptx/CfgTvAudit.lean) | 610 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 200 |
+| [ARM64](lean/MallowCert/Arm64Audit.lean) | 6,029 | [io_uring](lean/MallowCert/Core/IoRingAudit.lean) | 472 | [Wasm oracle import](lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
+| [PTX](lean/MallowCert/PtxAudit.lean) | 2,967 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 448 | [IEEE-754](lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
+| [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,864 | [Language](lean/MallowCert/LangAudit.lean) | 377 | [Spec & BumperCars](examples/lean_spec_demo/BumperCars.lean) | 310 |
+| [Syscall, I/O & GPU guards](lean/MallowCert/GuardAudit.lean) | 1,442 | [JIT stencils](lean/MallowCert/Core/StencilAudit.lean) | 300 | [DeterministicSim](examples/deterministic_sim/DeterministicSim.lean) | 100 |
+| [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,180 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 | [Wasm oracle](examples/wasm_oracle_demo/Equiv.lean) | 74 |
+| [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,112 | [Metal](lean/MallowCert/Metal/Audit.lean) | 262 | [CrossTarget](examples/lean_spec_demo/CrossTarget.lean) | 33 |
+| [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 1,057 | [Integer SIMD](lean/MallowCert/Core/SimdAudit.lean) | 224 | **Total** | **30,567** |
 
-Run `(cd lean && lake build)` to reproduce the audit counts. Eight Blood modules come from Lean, including instruction encoders, policy formats, scalar and layout rules, calling conventions and the seccomp filter compiler. Run `(cd lean && lake exe mw-gen-blood --check)` to check that they match.
+Run `(cd lean && lake build)` to reproduce the counts. [Three generators](docs/verification.md#blood-code-generated-from-lean) keep the compiler, seccomp filter, `io_uring` ABI and JIT stencil catalog in sync with Lean.
 
 ### What to watch for
 
@@ -301,8 +335,9 @@ Run `(cd lean && lake build)` to reproduce the audit counts. Eight Blood modules
 
 - **Limit effects.** On x86-64, ARM64 and Wasm32, `--hermetic` rejects writable globals, externs, I/O and `unsafe`. It puts no limit on running time.
 - **Limit execution.** An `export bounded(fuel) proc` charges one unit per loop iteration and returns zero when fuel runs out. Lean proves termination across non-recursive internal calls on x86-64, ARM64 and Wasm32.
-- **Isolate the process.** On x86-64 Linux, [`pkg/jit`](pkg/jit/README.md) maps trap-filled executable slots before receiving untrusted input. A [seccomp filter](lean/MallowCert/Core/SeccompBpf.lean) then blocks new `PROT_EXEC` mappings. A separate broker checks, writes and seals each guest with `verify_and_publish`.
-- **Guard sequences of calls.** The [syscall](lean/MallowCert/Core/Guard.lean), [x86-64](lean/MallowCert/X86/Guard.lean) and [GPU launch](lean/MallowCert/Core/GpuLaunchGuard.lean) proofs cover ordering across repeated calls, including lock-before-read, write/execute separation and launches tied to a certified policy.
+- **Isolate the process.** On x86-64 Linux, [`pkg/jit`](pkg/jit/README.md) maps trap-filled executable slots before receiving untrusted input. A [seccomp filter](lean/MallowCert/Core/SeccompBpf.lean) then blocks new `PROT_EXEC` mappings. A separate broker checks, writes and seals each ELF guest with `verify_and_publish`.
+- **Compile in the broker.** [Copy-and-patch stencils](pkg/README.md#copy-and-patch-jit) turn VM bytecode into x86-64 code in process with no C shim or CLI spawn. The [release-mode Ryzen 9 9950X3D array-sum benchmark](pkg/jit/src/stencil_jit_tests.blood) took **0.1 µs** to validate and stitch, **0.7 µs** including publication with four seals. Execution in the locked-down tab was **6.4×** as fast as the Blood interpreter.
+- **Guard sequences of calls.** The [syscall](lean/MallowCert/Core/Guard.lean), [x86-64](lean/MallowCert/X86/Guard.lean) and [GPU launch](lean/MallowCert/Core/GpuLaunchGuard.lean) proofs cover ordering across repeated calls, including lock-before-read, write/execute separation and launches tied to a certified policy. [`IoRingGuard`](docs/verification.md#linux-io_uring) checks buffer and direct descriptor lifetimes across calls.
 
 ## Build from source
 

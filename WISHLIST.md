@@ -4,6 +4,9 @@ The next step for each proof is a program we can accept, a bad rewrite we can re
 
 ## Shipped
 
+- **Dense integer jump tables.** Runtime [`match`](docs/verification.md#dense-integer-match) uses checked dispatch on x86-64 ELF, ARM64 ELF and Mach-O, and Wasm32 (`br_table`). CFG-TV rejects swapped arms and the constant-time checker rejects secret selectors.
+- **Linux `io_uring` lifetimes.** [`Core/IoRing`](lean/MallowCert/Core/IoRing.lean) models buffers and direct descriptors. [`Core/IoRingGuard`](lean/MallowCert/Core/IoRingGuard.lean) and [`X86/IoRingGuard`](lean/MallowCert/X86/IoRingGuard.lean) prove multi-call guard safety down to the syscall bytes. [`pkg/iouring`](pkg/iouring/README.md) uses hard-linked closes after short reads.
+- **In-process VM guests.** [Copy-and-patch stencils](docs/verification.md#copy-and-patch-jit) let a Blood broker validate, stitch and publish VM bytecode to a sealed [JIT slot](pkg/jit/README.md) without spawning the CLI.
 - **Fuel across calls.** [`bounded(fuel)`](docs/verification.md#bounded-and-hermetic-guests) proves termination across non-recursive internal calls on x86-64, ARM64 and Wasm32. Each loop iteration spends one unit. Exhaustion returns zero.
 - **Guest isolation.** `--hermetic` excludes writable globals, external calls, I/O and unsafe code on x86-64, ARM64 and Wasm32. x86-64 also supports saved certificates (`--emit-cert` and `verify --cert`) and [a Linux JIT](pkg/jit/README.md) with pre-mapped executable slots, a seccomp filter that denies new executable mappings, and checked publication of multi-procedure guests.
 - **Invariant inference in Lean.** x86-64 joined ARM64, Wasm32 and PTX. [The x86 proposer](lean/MallowCert/X86/Infer.lean) replaced 2,117 lines of duplicate analysis in [`lean_cert.blood`](compiler/src/emit/lean_cert.blood). Blood still writes the wire format. The checker validates each proposed invariant.
@@ -20,7 +23,7 @@ The next step for each proof is a program we can accept, a bad rewrite we can re
 - **More procedures.** Cover local storage, views and runtime guards in CFG-TV. Prove in Lean that a caller can split a slice into disjoint subregions and pass them to one callee.
 - **A smaller trusted front end.** Prove that the shared source policy faithfully captures the source contracts. Compare the machine models with reproducible instruction traces from hardware.
 - **Spectre-v1 hardening.** Define a speculative execution model for software fault isolation, then check the masks or fences needed before loads through untrusted offsets.
-- **In-process guests.** Let a Blood host compile a guest to verified bytes without spawning the CLI.
+- **In-process source compilation.** Extend the Blood host API beyond VM stencils and prebuilt ELF guests to compile `.mlw` source directly.
 
 ## GPU and portable compute
 
@@ -34,6 +37,6 @@ The next step for each proof is a program we can accept, a bad rewrite we can re
 
 - Split [`emit/x86.blood`](compiler/src/emit/x86.blood) by pass and compare the emitted bytes across the corpus.
 - Map Lean rejections to the source instruction, the buffer and the missing bound. Make front-end and checker disagreements easy to reproduce.
-- Add vector spilling, labelled loop exits, dense integer jump tables and a bound on total stack use for depth-limited recursion.
+- Add vector spilling, labelled loop exits and a bound on total stack use for depth-limited recursion.
 - Retire production uses of `--emit gas` in favor of certified objects and archives. Keep `--emit asm` as an explicitly uncertified listing.
-- Check buffer lifetimes across outstanding `io_uring` and `kqueue` operations.
+- Check buffer lifetimes across outstanding `kqueue` operations.

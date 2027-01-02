@@ -1,12 +1,27 @@
 # Mallow Build Status & Roadmap
 
-This page tracks `main`. [Build from source](../README.md#build-from-source) for the changes since v0.1.0.
+[v0.2.0](https://github.com/futurepaul/mallow/releases/tag/v0.2.0) is the latest published binary release. [Build from source](../README.md#build-from-source) for the changes on `main`.
 
 ## What shipped on main
 
-**[17 Lean audits](verification.md#counting-theorems) cover 27,571 environment theorems. Four demos add 527, for 28,098 total.** The audits include Lean-generated helpers. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`, 0 `bv_decide`**, [heartbeat ratchet](../lean/ratchet.txt) **29/29**.
+**[19 Lean audits](verification.md#counting-theorems) cover 30,050 environment theorems. Four demos add 517, for 30,567 total.** The counts include Lean-generated helpers. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`**, [`bv_decide` **0/0**, `maxHeartbeats` **29/29**](../lean/ratchet.txt).
 
-The uncached compiler suite passed **848/848** on Linux with Blood 0.0.30, up from **846/846** in the previous run. [Smoke tests](../tests/smoke.sh) passed for 42 package kernels, seven guard suites and 40 workspace tests. Both [Mallow](../skills/mallow/check.sh) and [Benchmax](../skills/benchmax/check.sh) skill checks passed.
+### AVX-512 byte operations
+
+[`Core/Simd`](../lean/MallowCert/Core/Simd.lean) models VBMI byte permutations (`vpermb`, `vpermi2b`), VBMI2 compression and expansion (`vpcompressb`, `vpexpandb`) and opmask operations. `vpmovb2m`, `vpcmpeqb` and `vpcmpgtb` produce masks. Combine them with `kand`, `kor`, `kxor` or `knot` and move them into general-purpose registers with [`kmovToGpr`](../lean/MallowCert/Mach.lean). The [Zen 5 suite](../tests/simd_vbmi_golden/run.sh) compared 3,556 hardware results with Lean and found **0 differing bits**.
+
+[UTF-8 and Base64](../pkg/README.md#utf-8-and-base64) use CPUID dispatch to select the VBMI tier on supported x86-64 CPUs. Across native and Wasm32 tiers, 11,876,320 differential checks found no discrepancies.
+
+### Dispatch and data layout
+
+- [Dense runtime integer `match`](verification.md#dense-integer-match) uses bounds-checked tables on x86-64 ELF, ARM64 ELF and Mach-O, and `br_table` on Wasm32. CFG-TV checks destinations and the constant-time checker rejects secret selectors.
+- [Raw `\x80` through `\xFF` escapes](../compiler/src/emit/elf_x86_tests.blood) preserve their bytes in string literals, `rodata` and `emit u8`. `mallow fmt` round-trips them without inserting Unicode replacement characters.
+- On x86-64, ARM64 and Wasm32 the linker deduplicates identical immutable `rodata` at the strongest requested alignment. Mutable globals stay separate. The x86-64 workspace linker now drops unreachable dependency procedures and their dead private data.
+
+### Linux x86-64 hosts
+
+- [`pkg/iouring`](../pkg/iouring/README.md) ships a zero-C proactor. [`IoRingGuard`](verification.md#linux-io_uring) proves buffer and direct descriptor lifetime rules across calls to checked guard code. [`mallow-httpd`](../showcases/mallow-httpd/README.md) uses the ring package for HTTP keep-alive. [`bgrep`](../benchmarks/bgrep/README.md) uses it for single-threaded small-file walks.
+- [`pkg/jit`](../pkg/README.md#copy-and-patch-jit) compiles VM bytecode from certified stencils and publishes it to pre-mapped slots without spawning a compiler. [The proof](verification.md#copy-and-patch-jit) covers the patch rules. The broker and Linux remain trusted.
 
 ### What the checker covers
 
@@ -37,7 +52,9 @@ The uncached compiler suite passed **848/848** on Linux with Blood 0.0.30, up fr
 
 ### Compiler and regression checks
 
-The [Blood compiler](../compiler/src/) has about 53,000 non-test lines. Roughly 22,000 implement code generation and emission, 15,000 the front end and IR, 12,000 verification and driver logic, and 4,000 the CLI and runtime. Lean generates another 7,300 lines in [eight modules](verification.md#blood-code-generated-from-lean). Run `(cd lean && lake exe mw-gen-blood --check)` to check for drift.
+The uncached compiler suite passed **866/866** tests. Both [Mallow](../skills/mallow/check.sh) and [Benchmax](../skills/benchmax/check.sh) skill checks passed. [Smoke tests](../tests/smoke.sh) passed for 50 package kernels, seven guard suites and 40 workspace tests. The separate [ring](../pkg/iouring/build.sh) and [JIT](../pkg/jit/build.sh) suites passed 6/6 and 39/39 tests respectively on Linux x86-64 with Blood 0.0.30.
+
+Lean generates [ten Blood modules](verification.md#blood-code-generated-from-lean). [Check all three generators](verification.md#reproduce-it) when changing the compiler, `io_uring` ABI or JIT stencil catalog.
 
 The CPU emitters record definitions, uses and clobbers for the shared allocator. An independent forward dataflow pass checks the allocation. Lean checks the final artifact against the policy, keeping register allocation and object construction [outside the safety trust boundary](verification.md#trusted-computing-base). Lean also proposes and checks invariants for x86-64, ARM64, Wasm32 and PTX.
 

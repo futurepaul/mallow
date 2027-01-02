@@ -1,16 +1,10 @@
 # Mallow Standard Library (`pkg/`)
 
-The seven kernel packages provide **Blood** and **C11** interfaces. The kernels are written in Mallow with no `unsafe`, and a runtime dispatcher picks the best tier for the machine:
-
-```
-GPU (NVIDIA PTX) -> AVX-512 -> AVX2+FMA3 -> Base x86-64 -> ARM64 -> C11 / Pure Blood Scalar
-```
-
-Not every package has every tier.
+On `main`, seven [Blood workspace](../workspace.blood) packages expose Blood and C11 interfaces. [UTF-8 and Base64](#utf-8-and-base64) add two C APIs with portable Mallow sources. The [Linux `io_uring`](#linux-io_uring) and [JIT](#copy-and-patch-jit) packages use Blood and Mallow without C shims. [Build from source](../README.md#build-from-source) for additions since the v0.2.0 binary release.
 
 ## What is verified
 
-**All seven kernel packages ship Lean-certified objects via `mallow pack --vendor`.** Each `vendor/*.S` file holds the exact machine code that Lean checked, written out as bytes. No package ships compiler assembly text or a handwritten CPU dispatcher.
+**All nine kernel packages ship Lean-certified objects via `mallow pack --vendor`.** Each `vendor/*.S` file holds the exact machine code that Lean checked, written out as bytes. Each package supplies its own set of tiers. The dispatcher picks a supported implementation at runtime.
 
 | Piece | What you can rely on |
 | --- | --- |
@@ -24,7 +18,7 @@ For [compared procedures](../docs/verification.md#translation-validation-cfg-tv-
 
 Run `pkg/<name>/build_pack.sh` after changing a kernel or the compiler. It certifies the kernels again, compares `vendor/` with the result down to the machine code, and runs the guard-page tests at every tier. `--update` replaces the generated files. Object files and archives are never committed.
 
-## Overview of Stdlib Packages (7 Packages + `pkg/jit`)
+## Blood workspace packages
 
 | # | Package | Blood Service | Domain | Kernels | Tiers | One-Liner Blood DI |
 | ---: | --- | --- | --- | ---: | --- | --- |
@@ -35,9 +29,8 @@ Run `pkg/<name>/build_pack.sh` after changing a kernel or the compiler. It certi
 | 5 | [`pkg/bloom`](bloom/README.md) | `mallow_bloom.BloomRgba` | `RGBA f32` Moffat-PSF & Dual-Kawase bloom | 5 (+5 PTX) | PTX GPU, AVX-512, AVX2+FMA3, Base x86-64 + Scalar | `provide { mallow_bloom.BloomRgba.Auto }` |
 | 6 | [`pkg/cinema`](cinema/README.md) | `mallow_cinema.Cinema` | CinemaGrade sRGB/vignette/grain + OCIO AgX | 4 (+7 PTX) | Resident-VRAM PTX GPU, AVX-512, AVX2+FMA3, Base x86-64 + Scalar | `provide { mallow_cinema.Cinema.Auto }` |
 | 7 | [`pkg/paint`](paint/README.md) | `mallow_paint.Paint` | Bit-exact 2D RGBA8888 mini-Skia (0-bit-diff on all 9 targets) | 5 (all CPU & GPU) | PTX, SPIR-V, Metal, WGSL, AVX2, Base x86-64, ARM64, Wasm32 + Scalar | `provide { mallow_paint.Paint.Auto }` |
-| — | [`pkg/jit`](jit/README.md) | `mallow_jit` | Zero-C zero-`PROT_EXEC` Broker+Tab proof-carrying guest loader | 22 Linux syscalls | x86-64 Linux (Lean-generated `seccomp-bpf`, `INT3`-filled slots, `ThreeSlices`, atomic `verify_and_publish`) | `mallow_jit.SlotPool` + `CodeSlots` |
 
-The timings below predate `mallow pack`. They used compiler assembly text and an AVX1 base tier, and have not been repeated.
+The historical timings in the workspace tables below predate `mallow pack`. They used compiler assembly text and an AVX1 base tier, and have not been repeated.
 
 ---
 
@@ -141,9 +134,39 @@ provide { mallow_cinema.Cinema.Auto } {
 
 [`Paint`](paint/README.md) draws rectangles, gradients, images and glyph masks using integer RGBA8888 arithmetic. The Blood API dispatches to CPU kernels. The [cross-target tests](paint/README.md#bit-exact-verification) compare framebuffer bytes across CPU, Wasm32 and GPU implementations.
 
-### 8. `pkg/jit`
+## UTF-8 and Base64
 
-The [Linux x86-64 loader](jit/README.md) lets a broker verify and publish a guest into slots mapped before the tab enters its sandbox. The default seccomp filter denies new executable mappings. The package uses Blood and Mallow without a C shim.
+- [`pkg/utf8`](utf8/README.md) validates RFC 3629. `mw_utf8_validate_with_errors` returns the byte offset of the first invalid sequence, or the input length on success.
+- [`pkg/base64`](base64/README.md) encodes standard padded RFC 4648 Base64. `mw_base64_decode` rejects whitespace, misplaced padding and nonzero trailing pad bits. It returns the decoded length or `MW_BASE64_ERR`.
+
+Both provide scalar Mallow for x86-64, ARM64 and Wasm32. Native vector tiers use AVX2 or AVX-512 VBMI on x86-64 and NEON on ARM64. The [generated dispatcher](utf8/vendor/utf8_pack_dispatch.c) checks CPUID and XGETBV before selecting VBMI. The Mallow kernels pass `--deny-unsafe --require-tv-all` with **100% CFG-TV coverage and 100% of front-end bounds checks elided**. This excludes the C fallback and dispatcher.
+
+**11,876,320 differential checks, zero discrepancies.** The native tests used upstream `simdutf` on Linux and macOS. The Wasm32 tests used Node's `TextDecoder` and `Buffer` with RFC reference checks.
+
+| Operation on Ryzen 9 9950X3D | Input | AVX-512 VBMI | `simdutf` (`icelake`) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| UTF-8 validation, ASCII | 64 B | 66.33 GB/s | 43.25 GB/s | **1.53×** |
+| UTF-8 validation, ASCII | 4 KB | 550.61 GB/s | 461.17 GB/s | **1.19×** |
+| UTF-8 validation, dense CJK/emoji | 4 KB | 69.79 GB/s | 82.91 GB/s | 0.84× |
+| Base64 decode | 64 B | 21.69 GB/s | 7.21 GB/s | **3.01×** |
+| Base64 decode | 4 KB | 119.89 GB/s | 105.23 GB/s | **1.14×** |
+| Base64 encode | 4 KB | 79.99 GB/s | 129.07 GB/s | 0.62× |
+
+Warm medians of 15 samples on one pinned Linux core, measured in decimal input GB/s. On Apple M4 Pro, NEON Base64 decode reached 1.82× upstream at 64 B and 0.87× at 4 KB. See the [UTF-8](utf8/README.md) and [Base64](base64/README.md) results for larger inputs, other scripts and reproduction commands.
+
+## Linux `io_uring`
+
+[`pkg/iouring`](iouring/README.md) batches Linux x86-64 I/O without C. [`ring_ops.mlw`](iouring/src/ring_ops.mlw) manages `volatile` rings, tracks buffer and direct descriptor ownership and hard-links `READ_FIXED` to `CLOSE_DIRECT` so a short read still closes the file. CFG-TV compared **17/17** procedures and the front end elided **93/93** bounds checks.
+
+The [Lean audits](../docs/verification.md#linux-io_uring) count 472 theorems for the ring model and another 712 for the ownership protocol and x86-64 guard bytes. The [raw syscall edge](iouring/edge/linux_iouring_syscalls.mlw), Blood host and Linux remain trusted. See [`bgrep`](../benchmarks/bgrep/README.md) for batched file reads and [`mallow-httpd`](../showcases/mallow-httpd/README.md) for a zero-C HTTP server.
+
+## Copy-and-patch JIT
+
+[`pkg/jit`](jit/README.md) runs native guests in Linux x86-64 tabs. A tab maps trap-filled slots before lockdown. Seccomp then denies new executable mappings. The broker can verify an ELF guest or compile VM bytecode from [14 certified stencils](jit/stencils/vm_stencils.mlw) with no C shim or CLI spawn.
+
+[`StencilCompiler`](jit/src/stencil_jit.blood) validates operands and branch targets, then patches the templates. [`SlotPool.compile_and_publish_stitched`](jit/src/slots.blood) writes and seals a fresh slot. [Lean proves](../docs/verification.md#copy-and-patch-jit) that the modeled stitcher preserves every opcode and guard byte outside the declared holes.
+
+In a [release-mode array-sum run](jit/src/stencil_jit_tests.blood) on Ryzen 9 9950X3D, validation and stitching averaged **0.1 µs** over 1,000 runs. Including the write and all four seals brought the average to **0.7 µs** over 64 slots. In the zero-`PROT_EXEC` tab, 819,200 loop iterations took **791 µs** against **5,132 µs** for the Blood interpreter (**6.4×**).
 
 ## Workspace Testing
 
@@ -151,7 +174,9 @@ The [Linux x86-64 loader](jit/README.md) lets a broker verify and publish a gues
 BLOOD_JOBS=2 blood check
 BLOOD_JOBS=2 blood lint
 BLOOD_JOBS=2 blood test
-bash tests/smoke.sh       # rebuilds every kernel and compares it with vendor/, then runs all of the tests
+bash tests/smoke.sh target/mallow  # nine pack scripts and the Blood workspace
+bash pkg/iouring/build.sh          # Linux x86-64
+bash pkg/jit/build.sh              # Linux x86-64
 ```
 
 The GPU tests run if there is an NVIDIA GPU. Without one, or with `MALLOW_GPU=0`, they check that the CPU takes over.

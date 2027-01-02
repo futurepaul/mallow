@@ -10,9 +10,9 @@ Keep the [Rust, C or Blood app](../examples/interop/README.md). Pick the instruc
 
 ## Do I have to install Lean 4 to run Mallow?
 
-No. The [v0.1.0 downloads](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) are about 6 MB for Linux x86-64 and 7 MB for Apple Silicon macOS, compressed. The compiled Lean checker runs inside `mallow`. Your kernel doesn't link it.
+No. The [v0.2.0 downloads](https://github.com/futurepaul/mallow/releases/tag/v0.2.0) include the compiled Lean checker. It runs inside `mallow`. Your kernel doesn't link it.
 
-Linux needs glibc 2.36 or newer and `libgmp.so.10`. The macOS 15+ archive [includes GMP](../THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases). [Building from source](../README.md#build-from-source) or working on proofs takes Lean 4.37.0. The proofs and commands below describe `main`, including additions since v0.1.0.
+Linux needs glibc 2.36 or newer and `libgmp.so.10`. The macOS 15+ archive [includes GMP](../THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases). [Building from source](../README.md#build-from-source) or working on proofs takes Lean 4.37.0. These docs track [`main`](status.md#what-shipped-on-main). Build it for VBMI/VBMI2, dense integer `match`, `io_uring` guards and copy-and-patch stencils.
 
 ## What's in the trusted computing base (TCB)? What if the compiler or Lean has a bug?
 
@@ -22,7 +22,7 @@ You trust the front end and policy serializer, Lean's kernel, compiler and runti
 
 [CFG-TV](../lean/MallowCert/Core/CfgTv.lean) separately compares eligible x86-64, ARM64, Wasm32 and PTX procedures with the compiler's IR. You trust the IR serializer. Read `--tv-report` and use `--require-tv-all` to fail on a skip.
 
-The [17 audits and four demos](../README.md#proof-audits) cover **27,571 + 527 = 28,098 environment theorems**, including Lean-generated helpers. **0 `sorry`**, [**0 `bv_decide`**](../lean/ratchet.txt). Allowed axioms are `[propext, Classical.choice, Quot.sound]`.
+The [19 audits and four demos](../README.md#proof-audits) cover **30,050 + 517 = 30,567 environment theorems**, including Lean-generated helpers. **0 `sorry`**, [**0 `bv_decide`**](../lean/ratchet.txt). Allowed axioms are `[propext, Classical.choice, Quot.sound]`.
 
 ## Does Lean prove my loop computes the right answer?
 
@@ -35,6 +35,12 @@ To prove the algorithm, run `mallow export-lean` for eligible x86-64, ARM64, Was
 ## Can I limit a guest's effects and running time?
 
 On x86-64, ARM64 and Wasm32, `--hermetic` rejects writable globals, externs, I/O and `unsafe`. Add `bounded(fuel)` for termination across non-recursive internal calls. [Process isolation](verification.md#bounded-and-hermetic-guests) is a separate job.
+
+On Linux x86-64, a [`pkg/jit`](../pkg/README.md#copy-and-patch-jit) broker can compile VM bytecode after the tab has lost permission to create executable mappings. The tab runs the code from an existing slot. The broker still has to validate the program and seal the slot before announcing it.
+
+## When can I reuse a buffer after asynchronous I/O?
+
+Submission alone is insufficient. [`pkg/iouring`](../pkg/iouring/README.md) drains completions and reclaims buffers before returning them to the CPU. [`IoRingGuard`](verification.md#linux-io_uring) proves that checked guards deny CPU access while the kernel owns a buffer. Your host must still follow the protocol. A plain I/O completion annotation does not wait for Linux.
 
 ## How fast is certification? Doesn't formal verification take hours?
 
@@ -64,7 +70,7 @@ Use `--require-ptx-race-static` on `build` or `check` to reject both scopes. It 
 
 ## Why not stay on the CPU? Why PTX, SPIR-V, Metal and WGSL too?
 
-For one cold search, stay on the CPU. With [`bgrep` on an RTX 5070 Ti](../benchmarks/bgrep/README.md#all-legal-grids), it took **58 queries** to pay for CUDA startup, JIT and upload. With 48.01 MiB resident, an absent search took **0.096 ms**. The 200-query stream beat warm Ryzen AVX-512 by **3.45×** including startup and upload, with **0 bytes different**.
+For one cold search, stay on the CPU. With [`bgrep` on an RTX 5070 Ti](../benchmarks/bgrep/README.md#part-b--we-paid-for-the-whole-computer--do-not-evict-resident-vram-gpu-escalation), it took **95 queries** to pay for CUDA startup, JIT and upload. With 48.01 MiB resident, an absent search took **0.093 ms**. The 200-query stream beat warm Ryzen AVX-512 by **2.01×** including startup and upload, with **0 bytes different**.
 
 [One source file](../skills/mallow/examples/gpu_add.mlw) builds for all four formats. They share [race checks](../lean/MallowCert/Core/RaceFree.lean). PTX can prove XOR swizzles and quotient/remainder tile grids [under layout and overflow bounds](verification.md#write-and-read-write-races). SPIR-V, Metal and WGSL accept a smaller language with up to 32 [`u32` or `f32` scalar parameters](../lean/MallowCert/Core/GpuScalar.lean). Lean checks the PTX text, SPIR-V bytes or shader source. You trust the downstream compiler and driver.
 
@@ -74,7 +80,7 @@ Change only the `secret` inputs of an eligible x86-64, ARM64 or Wasm32 procedure
 
 ## How do I try this with my coding agent right now?
 
-Point your agent at [the repo](https://github.com/futurepaul/mallow) or a local clone. Use the [v0.1.0 binary](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) with its bundled skills. For the current checkout, [build `main`](../README.md#build-from-source) and put `target/mallow` on `PATH`. Give it [Mallow](../skills/mallow/SKILL.md), [Benchmax](../skills/benchmax/SKILL.md) and a workload.
+Point your agent at [the repo](https://github.com/futurepaul/mallow) or a local clone. Use the [v0.2.0 binary](https://github.com/futurepaul/mallow/releases/tag/v0.2.0) with its bundled skills. For the current checkout, [build `main`](../README.md#build-from-source) and put `target/mallow` on `PATH`. Give it [Mallow](../skills/mallow/SKILL.md), [Benchmax](../skills/benchmax/SKILL.md) and a workload.
 
 > Read `skills/mallow/SKILL.md` and `skills/benchmax/SKILL.md`. Profile my app. Benchmax one hot loop. Keep the fallback. Require `--deny-unsafe`. Diff the outputs and benchmark the whole app. Keep the change only if the bytes match and the app gets faster.
 

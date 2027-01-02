@@ -1,0 +1,496 @@
+// Pure safe, 100% Lean-certified io_uring SQE/CQE ring and proactor operations.
+//
+// Zero `unsafe` blocks. Checked with:
+//   mallow check --deny-unsafe --certify-inproc --require-tv-all src/ring_ops.mlw
+//
+// Every constant and layout offset matches `lean/MallowCert/Core/IoRing.lean`.
+
+target x86_64;
+
+// ---- Linux x86-64 io_uring ABI constants (from Core/IoRing.lean) ----
+
+const IORING_OP_NOP: u8 = 0;
+const IORING_OP_READ_FIXED: u8 = 4;
+const IORING_OP_OPENAT: u8 = 18;
+const IORING_OP_CLOSE: u8 = 19;
+const IORING_OP_SEND: u8 = 26;
+const IORING_OP_RECV: u8 = 27;
+
+const IOSQE_FIXED_FILE: u8 = 0x01;
+const IOSQE_IO_LINK: u8 = 0x04;
+const IOSQE_IO_HARDLINK: u8 = 0x08;
+
+// ---- Proactor ownership state codes (from Core/IoRing.lean) ----
+
+const STATE_OWNED: u8 = 0;
+const STATE_SQ_QUEUED: u8 = 1;
+const STATE_IN_FLIGHT: u8 = 2;
+const STATE_COMPLETED: u8 = 3;
+const STATE_RECLAIMED: u8 = 4;
+
+const FD_CLOSED: u8 = 0;
+const FD_OPENING: u8 = 1;
+const FD_OPEN: u8 = 2;
+const FD_CLOSING: u8 = 3;
+
+// ---- User-data tagging convention ----
+// [63:56] = kind, [55:44] = buf_slot (0xfff = none), [43:32] = fd_slot (0xfff = none), [31:0] = req_id
+
+const TAG_KIND_NOP: u64 = 0;
+const TAG_KIND_OPEN_DIRECT: u64 = 1;
+const TAG_KIND_READ_FIXED: u64 = 2;
+const TAG_KIND_CLOSE_DIRECT: u64 = 3;
+const TAG_KIND_RECV: u64 = 4;
+const TAG_KIND_SEND: u64 = 5;
+const TAG_SLOT_NONE: u64 = 0xfff;
+
+// ---- Verified ABI layouts ----
+
+layout IoUringSqe align(64) {
+  opcode: u8,
+  flags: u8,
+  ioprio: u16,
+  fd: i32,
+  off: u64,
+  addr: u64,
+  len: u32,
+  op_flags: u32,
+  user_data: u64,
+  buf_index: u16,
+  personality: u16,
+  file_index: u32,
+  addr3: u64,
+  _pad2: u64,
+}
+
+layout IoUringCqe align(16) {
+  user_data: u64,
+  res: i32,
+  flags: u32,
+}
+
+layout ChainSubmitArgs align(8) {
+  sq_head: u32,
+  sq_tail: u32,
+  sq_cap: u32,
+  sq_mask: u32,
+  fd_slot: u32,
+  buf_slot: u32,
+  dirfd: i32,
+  open_flags: u32,
+  path_addr: u64,
+  buf_addr: u64,
+  read_len: u32,
+  req_id: u32,
+  read_off: u64,
+}
+
+layout DrainCfg align(8) {
+  cq_head_word: u32,
+  cq_tail_word: u32,
+  cq_mask: u32,
+  max_events: u32,
+}
+
+layout PrepArgs align(8) {
+  fd: i32,
+  flags: u32,
+  addr: u64,
+  off: u64,
+  len: u32,
+  slot: u32,
+  user_data: u64,
+}
+
+law iouring_abi_matches_lean {
+  sizeof(IoUringSqe) == 64 && alignof(IoUringSqe) == 64 && offsetof(IoUringSqe, opcode) == 0 && offsetof(IoUringSqe, flags) == 1 && offsetof(IoUringSqe, ioprio) == 2 && offsetof(IoUringSqe, fd) == 4 && offsetof(IoUringSqe, off) == 8 && offsetof(IoUringSqe, addr) == 16 && offsetof(IoUringSqe, len) == 24 && offsetof(IoUringSqe, op_flags) == 28 && offsetof(IoUringSqe, user_data) == 32 && offsetof(IoUringSqe, buf_index) == 40 && offsetof(IoUringSqe, personality) == 42 && offsetof(IoUringSqe, file_index) == 44 && offsetof(IoUringSqe, addr3) == 48 && sizeof(IoUringCqe) == 16 && alignof(IoUringCqe) == 16 && offsetof(IoUringCqe, user_data) == 0 && offsetof(IoUringCqe, res) == 8 && offsetof(IoUringCqe, flags) == 12 && sizeof(ChainSubmitArgs) == 64 && sizeof(DrainCfg) == 16 && sizeof(PrepArgs) == 40
+}
+
+// ---- Wrapping 32-bit ring arithmetic (proved in Core/IoRing.lean) ----
+
+export proc ring_sq_avail(head: u32, tail: u32, cap: u32) -> u32 {
+  lease used: u32 = tail - head;
+  if used >= cap {
+    return 0;
+  }
+  return cap - used;
+}
+
+export proc ring_cq_ready(head: u32, tail: u32) -> u32 {
+  return tail - head;
+}
+
+// ---- Volatile ring control-word accessors ----
+
+export proc ring_load_u32(ring: volatile slice<u32>, word_idx: u32) -> u32 {
+  lease idx: u64 = u64(word_idx);
+  if idx >= ring.len {
+    return 0;
+  }
+  return ring[idx];
+}
+
+export proc ring_store_u32(ring: volatile mut slice<u32>, word_idx: u32, val: u32) -> u32 {
+  lease idx: u64 = u64(word_idx);
+  if idx >= ring.len {
+    return 0;
+  }
+  ring[idx] = val;
+  return 1;
+}
+
+export proc ring_init_sq_array(
+  ring: volatile mut slice<u32>,
+  array_word_off: u32,
+  sq_entries: u32,
+) -> u32 {
+  lease base: u64 = u64(array_word_off);
+  lease count: u64 = u64(sq_entries);
+  if base > ring.len || count > ring.len - base {
+    return 0;
+  }
+  lease i: u64 = 0;
+  while i < count {
+    lease pos: u64 = base + i;
+    if pos >= ring.len {
+      return 0;
+    }
+    ring[pos] = u32(i);
+    i += 1;
+  }
+  return 1;
+}
+
+// ---- Internal SQE zero & tag helpers ----
+
+proc sqe_zero_slot(sqes: mut pool<IoUringSqe>, idx: u64) {
+  if idx >= sqes.len {
+    return;
+  }
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = 0;
+  sqes[si].flags = 0;
+  sqes[si].ioprio = 0;
+  sqes[si].fd = 0;
+  sqes[si].off = 0;
+  sqes[si].addr = 0;
+  sqes[si].len = 0;
+  sqes[si].op_flags = 0;
+  sqes[si].user_data = 0;
+  sqes[si].buf_index = 0;
+  sqes[si].personality = 0;
+  sqes[si].file_index = 0;
+  sqes[si].addr3 = 0;
+  sqes[si]._pad2 = 0;
+}
+
+proc pack_user_data(kind: u64, buf_slot: u64, fd_slot: u64, req_id: u32) -> u64 {
+  lease k: u64 = (kind & 0xff) << 56;
+  lease b: u64 = (buf_slot & 0xfff) << 44;
+  lease f: u64 = (fd_slot & 0xfff) << 32;
+  return k | b | f | u64(req_id);
+}
+
+// ---- SQE preparation procedures ----
+
+export proc sqe_prep_nop(sqes: volatile mut pool<IoUringSqe>, slot_idx: u32, user_data: u64) -> u32 {
+  lease idx: u64 = u64(slot_idx);
+  if idx >= sqes.len {
+    return 0;
+  }
+  sqe_zero_slot(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_NOP;
+  sqes[si].user_data = user_data;
+  return 1;
+}
+
+export proc sqe_prep_openat_direct(
+  sqes: volatile mut pool<IoUringSqe>,
+  slot_idx: u32,
+  args: ptr<PrepArgs>,
+  sqe_flags: u32,
+) -> u32 {
+  lease idx: u64 = u64(slot_idx);
+  if idx >= sqes.len {
+    return 0;
+  }
+  sqe_zero_slot(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_OPENAT;
+  sqes[si].flags = u8(sqe_flags & 0xff);
+  sqes[si].fd = args.fd;
+  sqes[si].addr = args.addr;
+  sqes[si].len = args.len;
+  sqes[si].op_flags = args.flags;
+  sqes[si].user_data = args.user_data;
+  sqes[si].file_index = args.slot + 1;
+  return 1;
+}
+
+export proc sqe_prep_read_fixed(
+  sqes: volatile mut pool<IoUringSqe>,
+  slot_idx: u32,
+  args: ptr<PrepArgs>,
+  hardlink: u32,
+) -> u32 {
+  lease idx: u64 = u64(slot_idx);
+  if idx >= sqes.len {
+    return 0;
+  }
+  sqe_zero_slot(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  lease fl: u8 = IOSQE_FIXED_FILE;
+  if hardlink != 0 {
+    fl = IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
+  } else if args.flags == u32(IOSQE_IO_LINK) {
+    fl = IOSQE_FIXED_FILE | IOSQE_IO_LINK;
+  }
+  sqes[si].opcode = IORING_OP_READ_FIXED;
+  sqes[si].flags = fl;
+  sqes[si].fd = args.fd;
+  sqes[si].off = args.off;
+  sqes[si].addr = args.addr;
+  sqes[si].len = args.len;
+  sqes[si].user_data = args.user_data;
+  sqes[si].buf_index = u16(args.slot & 0xffff);
+  return 1;
+}
+
+export proc sqe_prep_close_direct(
+  sqes: volatile mut pool<IoUringSqe>,
+  slot_idx: u32,
+  fd_slot: u32,
+  user_data: u64,
+) -> u32 {
+  lease idx: u64 = u64(slot_idx);
+  if idx >= sqes.len {
+    return 0;
+  }
+  sqe_zero_slot(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_CLOSE;
+  sqes[si].fd = 0;
+  sqes[si].user_data = user_data;
+  sqes[si].file_index = fd_slot + 1;
+  return 1;
+}
+
+export proc sqe_prep_recv(
+  sqes: volatile mut pool<IoUringSqe>,
+  slot_idx: u32,
+  args: ptr<PrepArgs>,
+) -> u32 {
+  lease idx: u64 = u64(slot_idx);
+  if idx >= sqes.len {
+    return 0;
+  }
+  sqe_zero_slot(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_RECV;
+  sqes[si].fd = args.fd;
+  sqes[si].addr = args.addr;
+  sqes[si].len = args.len;
+  sqes[si].op_flags = args.flags;
+  sqes[si].user_data = args.user_data;
+  return 1;
+}
+
+export proc sqe_prep_send(
+  sqes: volatile mut pool<IoUringSqe>,
+  slot_idx: u32,
+  args: ptr<PrepArgs>,
+) -> u32 {
+  lease idx: u64 = u64(slot_idx);
+  if idx >= sqes.len {
+    return 0;
+  }
+  sqe_zero_slot(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_SEND;
+  sqes[si].fd = args.fd;
+  sqes[si].addr = args.addr;
+  sqes[si].len = args.len;
+  sqes[si].op_flags = args.flags;
+  sqes[si].user_data = args.user_data;
+  return 1;
+}
+
+// ---- Proactor 3-SQE chain submission & CQE drain ----
+
+// Enforces `buf_state[buf_slot] == STATE_OWNED` and `fd_state[fd_slot] == FD_CLOSED`,
+// checks SQ space >= 3, transitions ownership states, and writes the 3-SQE chain:
+//   SQE 0: OPENAT_DIRECT (IOSQE_IO_LINK)
+//   SQE 1: READ_FIXED    (IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK)
+//   SQE 2: CLOSE_DIRECT  (0)
+// Returns 3 on success (caller advances sq_tail += 3), or 0 on rejection.
+export proc proactor_try_submit_read_chain(
+  sqes: volatile mut pool<IoUringSqe>,
+  buf_state: mut slice<u8>,
+  fd_state: mut slice<u8>,
+  args: ptr<ChainSubmitArgs>,
+) -> u32 {
+  lease avail: u32 = ring_sq_avail(args.sq_head, args.sq_tail, args.sq_cap);
+  if avail < 3 {
+    return 0;
+  }
+  lease b_idx: u64 = u64(args.buf_slot);
+  lease f_idx: u64 = u64(args.fd_slot);
+  if b_idx >= buf_state.len || f_idx >= fd_state.len {
+    return 0;
+  }
+  if b_idx >= TAG_SLOT_NONE || f_idx >= TAG_SLOT_NONE {
+    return 0;
+  }
+  if buf_state[b_idx] != STATE_OWNED || fd_state[f_idx] != FD_CLOSED {
+    return 0;
+  }
+  lease mask: u32 = args.sq_mask;
+  lease tail: u32 = args.sq_tail;
+  lease i0: u64 = u64(tail & mask);
+  lease i1: u64 = u64((tail + 1) & mask);
+  lease i2: u64 = u64((tail + 2) & mask);
+  if i0 >= sqes.len || i1 >= sqes.len || i2 >= sqes.len {
+    return 0;
+  }
+
+  // Transition ownership states before exposing SQEs to the kernel.
+  buf_state[b_idx] = STATE_SQ_QUEUED;
+  fd_state[f_idx] = FD_OPENING;
+
+  // SQE 0: OPENAT_DIRECT into fd_slot (soft-linked: -ENOENT cancels READ and CLOSE).
+  sqe_zero_slot(sqes, i0);
+  lease s0: index<u64 in IoUringSqe> = index<IoUringSqe>(i0);
+  sqes[s0].opcode = IORING_OP_OPENAT;
+  sqes[s0].flags = IOSQE_IO_LINK;
+  sqes[s0].fd = args.dirfd;
+  sqes[s0].addr = args.path_addr;
+  sqes[s0].len = 0;
+  sqes[s0].op_flags = args.open_flags;
+  sqes[s0].user_data = pack_user_data(TAG_KIND_OPEN_DIRECT, TAG_SLOT_NONE, f_idx, args.req_id);
+  sqes[s0].file_index = args.fd_slot + 1;
+
+  // SQE 1: READ_FIXED on direct fd_slot into fixed buf_slot (HARDLINKED to CLOSE!).
+  sqe_zero_slot(sqes, i1);
+  lease s1: index<u64 in IoUringSqe> = index<IoUringSqe>(i1);
+  sqes[s1].opcode = IORING_OP_READ_FIXED;
+  sqes[s1].flags = IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
+  sqes[s1].fd = i32(args.fd_slot);
+  sqes[s1].off = args.read_off;
+  sqes[s1].addr = args.buf_addr;
+  sqes[s1].len = args.read_len;
+  sqes[s1].user_data = pack_user_data(TAG_KIND_READ_FIXED, b_idx, f_idx, args.req_id);
+  sqes[s1].buf_index = u16(args.buf_slot & 0xffff);
+
+  // SQE 2: CLOSE_DIRECT releasing fd_slot (always runs on short read thanks to HARDLINK).
+  sqe_zero_slot(sqes, i2);
+  lease s2: index<u64 in IoUringSqe> = index<IoUringSqe>(i2);
+  sqes[s2].opcode = IORING_OP_CLOSE;
+  sqes[s2].flags = 0;
+  sqes[s2].fd = 0;
+  sqes[s2].user_data = pack_user_data(TAG_KIND_CLOSE_DIRECT, TAG_SLOT_NONE, f_idx, args.req_id);
+  sqes[s2].file_index = args.fd_slot + 1;
+
+  return 3;
+}
+
+// Drain up to `min(cfg.max_events, out_events.len)` ready CQEs from the kernel's
+// volatile CQ ring, advancing the volatile `cq_head` word and updating `buf_state`
+// and `fd_state` according to the Lean-proved state machine.
+export proc proactor_drain_cqes(
+  cqes: volatile pool<IoUringCqe>,
+  cq_ctrl: volatile mut slice<u32>,
+  buf_state: mut slice<u8>,
+  fd_state: mut slice<u8>,
+  out_events: mut pool<IoUringCqe>,
+  cfg: ptr<DrainCfg>,
+) -> u32 {
+  lease head_w: u64 = u64(cfg.cq_head_word);
+  lease tail_w: u64 = u64(cfg.cq_tail_word);
+  if head_w >= cq_ctrl.len || tail_w >= cq_ctrl.len {
+    return 0;
+  }
+  lease head: u32 = cq_ctrl[head_w];
+  lease tail: u32 = cq_ctrl[tail_w];
+  lease ready: u32 = ring_cq_ready(head, tail);
+  lease limit: u64 = u64(ready);
+  lease max_ev: u64 = u64(cfg.max_events);
+  if max_ev < limit {
+    limit = max_ev;
+  }
+  if out_events.len < limit {
+    limit = out_events.len;
+  }
+  lease mask: u32 = cfg.cq_mask;
+  lease count: u64 = 0;
+  while count < limit {
+    lease cidx: u64 = u64(head & mask);
+    if cidx >= cqes.len {
+      break;
+    }
+    lease ci: index<u64 in IoUringCqe> = index<IoUringCqe>(cidx);
+    lease ud: u64 = cqes[ci].user_data;
+    lease res: i32 = cqes[ci].res;
+    lease fl: u32 = cqes[ci].flags;
+
+    lease oi: index<u64 in IoUringCqe> = index<IoUringCqe>(count);
+    out_events[oi].user_data = ud;
+    out_events[oi].res = res;
+    out_events[oi].flags = fl;
+
+    lease kind: u64 = (ud >> 56) & 0xff;
+    lease b_slot: u64 = (ud >> 44) & 0xfff;
+    lease f_slot: u64 = (ud >> 32) & 0xfff;
+
+    if kind == TAG_KIND_OPEN_DIRECT {
+      if f_slot < fd_state.len {
+        if res >= 0 {
+          fd_state[f_slot] = FD_OPEN;
+        } else {
+          fd_state[f_slot] = FD_CLOSING;
+        }
+      }
+    } else if kind == TAG_KIND_READ_FIXED || kind == TAG_KIND_RECV || kind == TAG_KIND_SEND {
+      if b_slot < buf_state.len {
+        buf_state[b_slot] = STATE_RECLAIMED;
+      }
+    } else if kind == TAG_KIND_CLOSE_DIRECT {
+      if f_slot < fd_state.len {
+        if res == 0 || fd_state[f_slot] == FD_CLOSING {
+          fd_state[f_slot] = FD_CLOSED;
+        }
+      }
+    }
+
+    head = head + 1;
+    count += 1;
+  }
+  cq_ctrl[head_w] = head;
+  return u32(count);
+}
+
+// Transition a reclaimed buffer back to CPU-owned state (`reclaimed -> owned`).
+export proc proactor_finish_reclaimed(buf_state: mut slice<u8>, buf_slot: u32) -> u32 {
+  lease idx: u64 = u64(buf_slot);
+  if idx >= buf_state.len {
+    return 0;
+  }
+  if buf_state[idx] != STATE_RECLAIMED {
+    return 0;
+  }
+  buf_state[idx] = STATE_OWNED;
+  return 1;
+}
+
+// Returns 1 iff the CPU is permitted to access buffer `buf_slot` (`owned` or `reclaimed`).
+export proc proactor_buf_cpu_allowed(buf_state: slice<u8>, buf_slot: u32) -> u32 {
+  lease idx: u64 = u64(buf_slot);
+  if idx >= buf_state.len {
+    return 0;
+  }
+  lease st: u8 = buf_state[idx];
+  if st == STATE_OWNED || st == STATE_RECLAIMED {
+    return 1;
+  }
+  return 0;
+}

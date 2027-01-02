@@ -1,0 +1,474 @@
+namespace mallow_iouring
+
+@overflow(wrap)
+priv fn pattern_bytes(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let x = seed ^ 0x9e3779b97f4a7c15
+    for i in 0..len {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        out.push(((x + i) & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn c_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len() + 1)
+    for ch in b { out.push(ch) }
+    out.push(0u8)
+    out
+}
+
+// Run a single-file 3-SQE chain and return (open_res, read_res, close_res, payload).
+priv fn run_single_chain(
+    mut ring: IoRing,
+    fd_slot: u32,
+    buf_slot: u32,
+    dirfd: i32,
+    path: str,
+    read_len: u32,
+    read_off: u64,
+    req_id: u32,
+) -> (i32, i32, i32, Vec<u8>) needs { LinuxIoUring, RingOps } fails { IoRingError } {
+    assert ring.try_submit_read_chain(fd_slot, buf_slot, dirfd, path, read_len, read_off, req_id)?
+    // While kernel-owned (`sq_queued`), CPU access must be denied by `proactor_buf_cpu_allowed`.
+    assert RingOps.proactor_buf_cpu_allowed(ring.buf_state, buf_slot) == 0
+    assert !ring.try_submit_read_chain(fd_slot, buf_slot, dirfd, path, read_len, read_off, req_id)?
+
+    let submitted = ring.submit_and_wait(3)?
+    assert submitted == 3
+
+    let events: Vec<IoUringCqe> = Vec.filled(8, IoUringCqe {})
+    let seen: u32 = 0
+    let open_res: i32 = -9999
+    let read_res: i32 = -9999
+    let close_res: i32 = -9999
+    while seen < 3 {
+        let n = ring.drain_cqes(mut events)
+        if n == 0 {
+            let _ = ring.submit_and_wait(3 - seen)?
+            continue
+        }
+        for i in 0..n.to_u64() {
+            let ev = events[i]
+            let tag = decode_user_data(ev.user_data)
+            assert tag.req_id == req_id
+            if tag.kind == TAG_KIND_OPEN_DIRECT { open_res = ev.res }
+            else if tag.kind == TAG_KIND_READ_FIXED { read_res = ev.res }
+            else if tag.kind == TAG_KIND_CLOSE_DIRECT { close_res = ev.res }
+            seen += 1
+        }
+    }
+
+    let payload: Vec<u8> = []
+    if read_res > 0 {
+        payload = ring.read_buf_copy(buf_slot, read_res.to_u64())
+    }
+    assert ring.finish_reclaimed(buf_slot)
+    assert !ring.finish_reclaimed(buf_slot) // No double finish/reclaim.
+    (open_res, read_res, close_res, move payload)
+}
+
+test "ABI layouts and wrapping 32-bit ring arithmetic match Lean" {
+    provide { RingOps } {
+        verify_abi_layouts()
+        assert RingOps.ring_sq_avail(0, 0, 64) == 64
+        assert RingOps.ring_sq_avail(0, 64, 64) == 0
+        assert RingOps.ring_sq_avail(0xfffffffd, 0xffffffff, 4) == 2
+        assert RingOps.ring_sq_avail(0xfffffffd, 0x00000001, 4) == 0
+        assert RingOps.ring_cq_ready(0xfffffffe, 0x00000002) == 4
+
+        let sqes: [IoUringSqe; 2] = [IoUringSqe {}, IoUringSqe {}]
+        let recv_args = PrepArgs { fd: 7, flags: 0x4000, addr: 0x10000, off: 0, len: 512, slot: 0, user_data: 0xabc }
+        let send_args = PrepArgs { fd: 9, flags: 0x4000, addr: 0x20000, off: 0, len: 256, slot: 0, user_data: 0xdef }
+        assert RingOps.sqe_prep_recv_slice(mut sqes, 0, recv_args) == 1
+        assert RingOps.sqe_prep_send_slice(mut sqes, 1, send_args) == 1
+        assert RingOps.sqe_prep_send_slice(mut sqes, 2, send_args) == 0 // OOB rejected safely
+        assert sqes[0].opcode == IORING_OP_RECV && sqes[0].fd == 7 && sqes[0].addr == 0x10000 && sqes[0].len == 512 && sqes[0].op_flags == 0x4000 && sqes[0].user_data == 0xabc
+        assert sqes[1].opcode == IORING_OP_SEND && sqes[1].fd == 9 && sqes[1].addr == 0x20000 && sqes[1].len == 256 && sqes[1].op_flags == 0x4000 && sqes[1].user_data == 0xdef
+    }
+}
+
+test "live Linux kernel: NOP batch and directory syscall edge" {
+    provide { std.sys.Host, LinuxIoUring, RingOps } {
+        let tmp = std.r#test.TempDir.with_prefix("mallow_iouring_nop_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write(tmp.join("hello.txt")?, std.bytes.of_str("hi"))?
+
+        // Exercise raw edge syscalls: sys_openat, sys_getdents64, sys_read, sys_close.
+        let dir_path = c_bytes(tmp.path())
+        let dfd = LinuxIoUring.openat(AT_FDCWD.to_i64(), dir_path, (O_RDONLY | O_DIRECTORY | O_CLOEXEC).to_u64(), 0)
+        assert dfd >= 0
+        defer LinuxIoUring.close(dfd)
+
+        let dents: Vec<u8> = Vec.filled(4096, 0u8)
+        let dbytes = LinuxIoUring.getdents64(dfd, mut dents)
+        assert dbytes > 0
+
+        let fpath = c_bytes("hello.txt")
+        let ffd = LinuxIoUring.openat(dfd, fpath, (O_RDONLY | O_CLOEXEC).to_u64(), 0)
+        assert ffd >= 0
+        let rbuf: Vec<u8> = Vec.filled(16, 0u8)
+        let rbytes = LinuxIoUring.read(ffd, mut rbuf)
+        assert rbytes == 2 && rbuf[0] == 104 && rbuf[1] == 105
+        assert LinuxIoUring.close(ffd) == 0
+
+        // Exercise live io_uring_setup + NOP batch + drain.
+        let ring = IoRing.create(32, 64, 8, 8, 4096)?
+        defer IoRing.close(move ring)
+        assert LinuxIoUring.address_u8(ring.buf_slab) == ring.buf_slab_addr
+
+        for i in 0..8u64 {
+            assert ring.queue_nop(0x55aa0000 + i)
+        }
+        assert ring.submit_and_wait(8)? == 8
+
+        let cqes: Vec<IoUringCqe> = Vec.filled(16, IoUringCqe {})
+        let got = ring.drain_cqes(mut cqes)
+        assert got == 8
+        for i in 0..8u64 {
+            assert cqes[i].res == 0
+            assert cqes[i].user_data == 0x55aa0000 + i
+        }
+    }
+}
+
+test "live Linux kernel: 0B empty, 40B short read, 4096B exact, 12KiB multi-chunk, and -ENOENT" {
+    provide { std.sys.Host, LinuxIoUring, RingOps } {
+        let tmp = std.r#test.TempDir.with_prefix("mallow_iouring_cases_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let empty_want: Vec<u8> = []
+        let short_want = pattern_bytes(40, 101)
+        let exact_want = pattern_bytes(4096, 202)
+        let multi_want = pattern_bytes(12288, 303)
+
+        std.sys.Fs.write(tmp.join("empty.bin")?, empty_want)?
+        std.sys.Fs.write(tmp.join("short40.bin")?, short_want)?
+        std.sys.Fs.write(tmp.join("exact4k.bin")?, exact_want)?
+        std.sys.Fs.write(tmp.join("multi12k.bin")?, multi_want)?
+
+        let dir_path = c_bytes(tmp.path())
+        let dfd = LinuxIoUring.openat(AT_FDCWD.to_i64(), dir_path, (O_RDONLY | O_DIRECTORY | O_CLOEXEC).to_u64(), 0)
+        assert dfd >= 0
+        defer LinuxIoUring.close(dfd)
+
+        let ring = IoRing.create(64, 128, 8, 8, 4096)?
+        defer IoRing.close(move ring)
+
+        // 1. 0 B empty file: 0 < 4096 short read; HARDLINK still closes slot 0 (res == 0).
+        let (o0, r0, c0, p0) = run_single_chain(mut ring, 0, 0, dfd.to_i32(), "empty.bin", 4096, 0, 1)?
+        assert o0 == 0 && r0 == 0 && c0 == 0 && p0 == empty_want
+
+        // 2. 40 B short read on the SAME slot 0 (proving zero slot leak!).
+        let (o1, r1, c1, p1) = run_single_chain(mut ring, 0, 0, dfd.to_i32(), "short40.bin", 4096, 0, 2)?
+        assert o1 == 0 && r1 == 40 && c1 == 0 && p1 == short_want
+
+        // 3. 4096 B exact read on the SAME slot 0.
+        let (o2, r2, c2, p2) = run_single_chain(mut ring, 0, 0, dfd.to_i32(), "exact4k.bin", 4096, 0, 3)?
+        assert o2 == 0 && r2 == 4096 && c2 == 0 && p2 == exact_want
+
+        // 4. 12 KiB multi-chunk read (offsets 0, 4096, 8192, and 12288 EOF).
+        let assembled: Vec<u8> = Vec.with_capacity(12288)
+        for chunk in 0..4u64 {
+            let off = chunk * 4096
+            let (om, rm, cm, pm) = run_single_chain(mut ring, 1, 1, dfd.to_i32(), "multi12k.bin", 4096, off, 10 + chunk.to_u32())?
+            assert om == 0 && cm == 0
+            if chunk < 3 {
+                assert rm == 4096
+                for b in pm { assembled.push(b) }
+            } else {
+                assert rm == 0
+            }
+        }
+        assert assembled == multi_want
+
+        // 5. Non-existent file (-ENOENT): READ and CLOSE canceled (-ECANCELED), zero slot leak!
+        let (oe, re, ce, _) = run_single_chain(mut ring, 0, 0, dfd.to_i32(), "does_not_exist.bin", 4096, 0, 99)?
+        assert oe == 0 - ERRNO_ENOENT
+        assert re == 0 - ERRNO_ECANCELED
+        assert ce == 0 - ERRNO_ECANCELED
+
+        // Immediately reuse slot 0 after -ENOENT to prove zero poisoning!
+        let (o3, r3, c3, p3) = run_single_chain(mut ring, 0, 0, dfd.to_i32(), "short40.bin", 4096, 0, 100)?
+        assert o3 == 0 && r3 == 40 && c3 == 0 && p3 == short_want
+
+        let bc = ring.buf_conservation()
+        let fc = ring.fd_conservation()
+        assert bc.owned == 8 && bc.sq_queued == 0 && bc.in_flight == 0 && bc.completed == 0 && bc.reclaimed == 0
+        assert fc.closed == 8 && fc.opening == 0 && fc.open == 0 && fc.closing == 0
+    }
+}
+
+test "live Linux kernel: 256 files batched across 32 slots (8 full reuse cycles)" {
+    provide { std.sys.Host, LinuxIoUring, RingOps } {
+        let tmp = std.r#test.TempDir.with_prefix("mallow_iouring_batch256_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let total_files: u64 = 256
+        let num_slots: u32 = 32
+        let expected: Vec<Vec<u8>> = Vec.with_capacity(total_files)
+        let names: Vec<str> = Vec.with_capacity(total_files)
+
+        // Mix of 0B, short reads (1..4095B), and 4096B exact files.
+        for i in 0..total_files {
+            let sz: u64 = if i % 16 == 0 {
+                0
+            } else if i % 16 == 1 {
+                40
+            } else if i % 16 == 2 {
+                4096
+            } else {
+                ((i * 173 + 29) % 4095) + 1
+            }
+            let data = pattern_bytes(sz, 1000 + i)
+            let name = "file_$i.bin"
+            std.sys.Fs.write(tmp.join(name)?, data)?
+            names.push(move name)
+            expected.push(move data)
+        }
+
+        let dir_path = c_bytes(tmp.path())
+        let dfd = LinuxIoUring.openat(AT_FDCWD.to_i64(), dir_path, (O_RDONLY | O_DIRECTORY | O_CLOEXEC).to_u64(), 0)
+        assert dfd >= 0
+        defer LinuxIoUring.close(dfd)
+
+        // 32 slots * 3 SQEs/chain = 96 SQEs per full wave; SQ=128, CQ=256 holds an entire wave!
+        let ring = IoRing.create(128, 256, num_slots, num_slots, 4096)?
+        defer IoRing.close(move ring)
+
+        let next_file: u64 = 0
+        let completed_files: u64 = 0
+        let in_flight_chains: u32 = 0
+        let slot_read_done: Vec<bool> = Vec.filled(num_slots.to_u64(), false)
+        let slot_close_done: Vec<bool> = Vec.filled(num_slots.to_u64(), false)
+        let slot_file_id: Vec<u64> = Vec.filled(num_slots.to_u64(), 0)
+        let slot_read_len: Vec<i32> = Vec.filled(num_slots.to_u64(), -1)
+        let cqes: Vec<IoUringCqe> = Vec.filled(128, IoUringCqe {})
+
+        while completed_files < total_files {
+            // Fill every free (buf_slot == fd_slot == s) slot with a 3-SQE chain.
+            for s in 0..num_slots {
+                if next_file >= total_files { break }
+                if ring.buf_state[s.to_u64()] == BUF_STATE_OWNED && ring.fd_state[s.to_u64()] == FD_STATE_CLOSED {
+                    if ring.sq_avail() < 3 { break }
+                    let fid = next_file
+                    let pushed = ring.try_submit_read_chain(s, s, dfd.to_i32(), names[fid], 4096, 0, fid.to_u32())?
+                    assert pushed
+                    slot_file_id[s.to_u64()] = fid
+                    slot_read_done[s.to_u64()] = false
+                    slot_close_done[s.to_u64()] = false
+                    slot_read_len[s.to_u64()] = -1
+                    next_file += 1
+                    in_flight_chains += 1
+                }
+            }
+
+            assert in_flight_chains > 0
+            // Wait for at least 1 CQE (never more than remaining in-flight CQEs!).
+            let _ = ring.submit_and_wait(1)?
+
+            let n = ring.drain_cqes(mut cqes)
+            for i in 0..n.to_u64() {
+                let ev = cqes[i]
+                let tag = decode_user_data(ev.user_data)
+                let s = tag.fd_slot.to_u64()
+                assert s < num_slots.to_u64()
+                assert tag.req_id.to_u64() == slot_file_id[s]
+
+                if tag.kind == TAG_KIND_OPEN_DIRECT {
+                    assert ev.res == 0 // Zero -EBUSY slot collisions!
+                } else if tag.kind == TAG_KIND_READ_FIXED {
+                    assert ev.res >= 0 // Zero -ECANCELED!
+                    slot_read_len[s] = ev.res
+                    slot_read_done[s] = true
+                } else if tag.kind == TAG_KIND_CLOSE_DIRECT {
+                    assert ev.res == 0 // HARDLINK guarantees CLOSE executes even on short reads!
+                    slot_close_done[s] = true
+                }
+            }
+
+            // Reclaim and verify every slot whose READ + CLOSE have both completed.
+            for s in 0..num_slots {
+                let su = s.to_u64()
+                if slot_read_done[su] && slot_close_done[su] {
+                    let fid = slot_file_id[su]
+                    let got_len = slot_read_len[su]
+                    assert got_len.to_u64() == expected[fid].len()
+                    let got_bytes = ring.read_buf_copy(s, got_len.to_u64())
+                    assert got_bytes == expected[fid]
+                    assert ring.finish_reclaimed(s)
+                    assert ring.fd_state[su] == FD_STATE_CLOSED
+                    assert ring.buf_state[su] == BUF_STATE_OWNED
+                    slot_read_done[su] = false
+                    slot_close_done[su] = false
+                    in_flight_chains -= 1
+                    completed_files += 1
+                }
+            }
+        }
+
+        assert completed_files == total_files
+        assert in_flight_chains == 0
+        let bc = ring.buf_conservation()
+        let fc = ring.fd_conservation()
+        assert bc.owned == num_slots.to_u64()
+        assert bc.sq_queued == 0 && bc.in_flight == 0 && bc.completed == 0 && bc.reclaimed == 0
+        assert fc.closed == num_slots.to_u64()
+        assert fc.opening == 0 && fc.open == 0 && fc.closing == 0
+    }
+}
+
+test "live Linux kernel: IOSQE_IO_LINK short read cancels CLOSE (-ECANCELED) while HARDLINK closes cleanly" {
+    provide { std.sys.Host, LinuxIoUring, RingOps } {
+        let tmp = std.r#test.TempDir.with_prefix("mallow_iouring_link_contrast_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let short_want = pattern_bytes(40, 777)
+        std.sys.Fs.write(tmp.join("short40.bin")?, short_want)?
+
+        let dir_path = c_bytes(tmp.path())
+        let dfd = LinuxIoUring.openat(AT_FDCWD.to_i64(), dir_path, (O_RDONLY | O_DIRECTORY | O_CLOEXEC).to_u64(), 0)
+        assert dfd >= 0
+        defer LinuxIoUring.close(dfd)
+
+        let ring = IoRing.create(32, 64, 4, 4, 4096)?
+        defer IoRing.close(move ring)
+
+        // 1. Reproduce the soft-link short-read bug live on Linux 7.3:
+        //    OPENAT_DIRECT(IOSQE_IO_LINK) -> READ_FIXED(IOSQE_IO_LINK, 40B < 4096B) -> CLOSE_DIRECT.
+        //    Kernel cancels CLOSE_DIRECT with -ECANCELED (-125) and leaks direct slot 0!
+        let pbytes = std.bytes.of_str("short40.bin")
+        for i in 0..pbytes.len() { ring.path_slab[i] = pbytes[i] }
+        ring.path_slab[pbytes.len()] = 0u8
+
+        let s0 = ring.sq_tail & ring.sq_mask
+        let s1 = (ring.sq_tail + 1) & ring.sq_mask
+        let s2 = (ring.sq_tail + 2) & ring.sq_mask
+
+        let soft_open = PrepArgs {
+            fd: dfd.to_i32()
+            flags: O_RDONLY
+            addr: ring.path_slab_addr
+            off: 0
+            len: 0
+            slot: 0
+            user_data: encode_user_data(TAG_KIND_OPEN_DIRECT, TAG_SLOT_NONE.to_u32(), 0, 1)
+        }
+        let soft_read = PrepArgs {
+            fd: 0
+            flags: IOSQE_IO_LINK.to_u32()
+            addr: ring.buf_slab_addr
+            off: 0
+            len: 4096
+            slot: 0
+            user_data: encode_user_data(TAG_KIND_READ_FIXED, 0, 0, 1)
+        }
+        assert RingOps.sqe_prep_openat_direct(ring.sqes_addr, ring.sq_entries.to_u64(), s0, soft_open, IOSQE_IO_LINK.to_u32()) == 1
+        assert RingOps.sqe_prep_read_fixed(ring.sqes_addr, ring.sq_entries.to_u64(), s1, soft_read, 0) == 1
+        assert RingOps.sqe_prep_close_direct(ring.sqes_addr, ring.sq_entries.to_u64(), s2, 0, encode_user_data(TAG_KIND_CLOSE_DIRECT, TAG_SLOT_NONE.to_u32(), 0, 1)) == 1
+
+        ring.buf_state[0] = BUF_STATE_SQ_QUEUED
+        ring.fd_state[0] = FD_STATE_OPENING
+        ring.sq_tail += 3
+        ring.sq_pending += 3
+        assert ring.submit_and_wait(3)? == 3
+
+        let evs: Vec<IoUringCqe> = Vec.filled(8, IoUringCqe {})
+        assert ring.drain_cqes(mut evs) == 3
+        assert evs[0].res == 0
+        assert evs[1].res == 40
+        assert evs[2].res == 0 - ERRNO_ECANCELED // Live kernel canceled CLOSE_DIRECT!
+        assert ring.fd_state[0] == FD_STATE_OPEN // Direct fd slot 0 leaked open!
+        assert ring.read_buf_copy(0, 40) == short_want
+        assert ring.finish_reclaimed(0)
+
+        // Confirm on the live Linux 7.3 kernel that slot 0 is STILL OPEN (leaked!)
+        // because READ_FIXED on slot 0 still succeeds (40 bytes) instead of -EBADF!
+        let probe_read = PrepArgs {
+            fd: 0
+            flags: 0
+            addr: ring.buf_slab_addr
+            off: 0
+            len: 4096
+            slot: 0
+            user_data: encode_user_data(TAG_KIND_READ_FIXED, 0, 0, 2)
+        }
+        let probe_idx = ring.sq_tail & ring.sq_mask
+        assert RingOps.sqe_prep_read_fixed(ring.sqes_addr, ring.sq_entries.to_u64(), probe_idx, probe_read, 0) == 1
+        ring.buf_state[0] = BUF_STATE_SQ_QUEUED
+        ring.sq_tail += 1
+        ring.sq_pending += 1
+        assert ring.submit_and_wait(1)? == 1
+        assert ring.drain_cqes(mut evs) == 1
+        assert evs[0].res == 40 // Slot 0 is STILL OPEN on the kernel after soft-link short read!
+        assert ring.finish_reclaimed(0)
+
+        // Explicitly close leaked slot 0 to restore it cleanly.
+        let fix_idx = ring.sq_tail & ring.sq_mask
+        assert RingOps.sqe_prep_close_direct(ring.sqes_addr, ring.sq_entries.to_u64(), fix_idx, 0, encode_user_data(TAG_KIND_CLOSE_DIRECT, TAG_SLOT_NONE.to_u32(), 0, 2)) == 1
+        ring.sq_tail += 1
+        ring.sq_pending += 1
+        assert ring.submit_and_wait(1)? == 1
+        assert ring.drain_cqes(mut evs) == 1
+        assert evs[0].res == 0
+        assert ring.fd_state[0] == FD_STATE_CLOSED
+
+        // 2. Now run the same 40B short read with `IOSQE_IO_HARDLINK` (`hardlink = 1`):
+        //    CLOSE_DIRECT executes cleanly (res == 0) and slot 0 is truly closed (-EBADF on probe)!
+        let t0 = ring.sq_tail & ring.sq_mask
+        let t1 = (ring.sq_tail + 1) & ring.sq_mask
+        let t2 = (ring.sq_tail + 2) & ring.sq_mask
+
+        let hard_open = PrepArgs {
+            fd: dfd.to_i32()
+            flags: O_RDONLY
+            addr: ring.path_slab_addr
+            off: 0
+            len: 0
+            slot: 0
+            user_data: encode_user_data(TAG_KIND_OPEN_DIRECT, TAG_SLOT_NONE.to_u32(), 0, 3)
+        }
+        let hard_read = PrepArgs {
+            fd: 0
+            flags: 0
+            addr: ring.buf_slab_addr
+            off: 0
+            len: 4096
+            slot: 0
+            user_data: encode_user_data(TAG_KIND_READ_FIXED, 0, 0, 3)
+        }
+        assert RingOps.sqe_prep_openat_direct(ring.sqes_addr, ring.sq_entries.to_u64(), t0, hard_open, IOSQE_IO_LINK.to_u32()) == 1
+        assert RingOps.sqe_prep_read_fixed(ring.sqes_addr, ring.sq_entries.to_u64(), t1, hard_read, 1) == 1
+        assert RingOps.sqe_prep_close_direct(ring.sqes_addr, ring.sq_entries.to_u64(), t2, 0, encode_user_data(TAG_KIND_CLOSE_DIRECT, TAG_SLOT_NONE.to_u32(), 0, 3)) == 1
+
+        ring.buf_state[0] = BUF_STATE_SQ_QUEUED
+        ring.fd_state[0] = FD_STATE_OPENING
+        ring.sq_tail += 3
+        ring.sq_pending += 3
+        assert ring.submit_and_wait(3)? == 3
+
+        assert ring.drain_cqes(mut evs) == 3
+        assert evs[0].res == 0
+        assert evs[1].res == 40
+        assert evs[2].res == 0 // HARDLINK ran CLOSE_DIRECT despite 40 < 4096 short read!
+        assert ring.read_buf_copy(0, 40) == short_want
+        assert ring.finish_reclaimed(0)
+        assert ring.fd_state[0] == FD_STATE_CLOSED
+        assert ring.buf_state[0] == BUF_STATE_OWNED
+
+        // Confirm on the live kernel that slot 0 is genuinely closed (-EBADF = -9)!
+        let closed_probe_idx = ring.sq_tail & ring.sq_mask
+        assert RingOps.sqe_prep_read_fixed(ring.sqes_addr, ring.sq_entries.to_u64(), closed_probe_idx, hard_read, 0) == 1
+        ring.buf_state[0] = BUF_STATE_SQ_QUEUED
+        ring.sq_tail += 1
+        ring.sq_pending += 1
+        assert ring.submit_and_wait(1)? == 1
+        assert ring.drain_cqes(mut evs) == 1
+        assert evs[0].res == 0 - ERRNO_EBADF
+        assert ring.finish_reclaimed(0)
+        assert ring.fd_state[0] == FD_STATE_CLOSED
+        assert ring.buf_state[0] == BUF_STATE_OWNED
+    }
+}

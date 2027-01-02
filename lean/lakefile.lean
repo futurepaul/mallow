@@ -106,3 +106,10 @@ lean_lib WasmOracleDemo where
 lean_lib DeterministicSimDemo where
   srcDir := "../examples/deterministic_sim"
   roots := #[`X86Step, `Arm64Step, `WasmStep, `PtxStep, `DeterministicSim]
+
+@[default_target]
+lean_lib IoRingAudit where
+  roots := #[`MallowCert.Core.IoRingAudit]
+
+lean_exe «mw-gen-iouring» where
+  root := `MallowCert.ExportIoRingBlood

@@ -1,0 +1,146 @@
+// Linux x86-64 raw syscall edge for pkg/iouring. Zero libc and zero C.
+//
+// Every proc here is `unsafe`: Lean checks none of it, so every line is tiny
+// and audited directly. Build with `mallow build --emit elf --allow-unsafe`.
+//
+// SysV64 passes args in rdi, rsi, rdx, rcx, r8, r9 and returns in rax.
+// Linux x86-64 syscalls take nr in eax and args in rdi, rsi, rdx, r10, r8, r9
+// (clobbering rcx and r11, both caller-saved under SysV64). Each wrapper moves
+// rcx -> r10 only when >= 4 arguments are present, loads eax, executes syscall,
+// and returns the raw kernel result (value >= 0, or -errno in [-4095, -1]).
+
+target x86_64;
+
+// ---- io_uring syscalls ----
+
+// SYS_io_uring_setup = 425 (rdi entries, rsi params)
+export unsafe proc sys_io_uring_setup(entries: rdi as u64, params: rsi as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 425;
+  syscall;
+  ret;
+}
+
+// SYS_io_uring_enter = 426 (rdi fd, rsi to_submit, rdx min_complete, r10 flags, r8 sig, r9 sigsz)
+export unsafe proc sys_io_uring_enter(
+  fd: rdi as i64,
+  to_submit: rsi as u64,
+  min_complete: rdx as u64,
+  flags: rcx as u64,
+  sig: r8 as u64,
+  sigsz: r9 as u64,
+) -> rax as i64
+abi sysv64
+{
+  mov r10, rcx;
+  mov eax, 426;
+  syscall;
+  ret;
+}
+
+// SYS_io_uring_register = 427 (rdi fd, rsi opcode, rdx arg, r10 nr_args)
+export unsafe proc sys_io_uring_register(
+  fd: rdi as i64,
+  opcode: rsi as u64,
+  arg: rdx as u64,
+  nr_args: rcx as u64,
+) -> rax as i64
+abi sysv64
+{
+  mov r10, rcx;
+  mov eax, 427;
+  syscall;
+  ret;
+}
+
+// ---- Memory mappings ----
+
+// SYS_mmap = 9 (rdi addr, rsi len, rdx prot, r10 flags, r8 fd, r9 offset)
+export unsafe proc sys_mmap(
+  addr: rdi as u64,
+  len: rsi as u64,
+  prot: rdx as u64,
+  flags: rcx as u64,
+  fd: r8 as i64,
+  offset: r9 as u64,
+) -> rax as i64
+abi sysv64
+{
+  mov r10, rcx;
+  mov eax, 9;
+  syscall;
+  ret;
+}
+
+// SYS_munmap = 11 (rdi addr, rsi len)
+export unsafe proc sys_munmap(addr: rdi as u64, len: rsi as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 11;
+  syscall;
+  ret;
+}
+
+// ---- Filesystem & descriptor syscalls ----
+
+// SYS_openat = 257 (rdi dirfd, rsi path, rdx flags, r10 mode)
+export unsafe proc sys_openat(
+  dirfd: rdi as i64,
+  path: rsi as u64,
+  flags: rdx as u64,
+  mode: rcx as u64,
+) -> rax as i64
+abi sysv64
+{
+  mov r10, rcx;
+  mov eax, 257;
+  syscall;
+  ret;
+}
+
+// SYS_getdents64 = 217 (rdi fd, rsi dirp, rdx count)
+export unsafe proc sys_getdents64(fd: rdi as i64, dirp: rsi as u64, count: rdx as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 217;
+  syscall;
+  ret;
+}
+
+// SYS_read = 0 (rdi fd, rsi buf, rdx count)
+export unsafe proc sys_read(fd: rdi as i64, buf: rsi as u64, count: rdx as u64) -> rax as i64
+abi sysv64
+{
+  xor eax, eax;
+  syscall;
+  ret;
+}
+
+// SYS_close = 3 (rdi fd)
+export unsafe proc sys_close(fd: rdi as i64) -> rax as i64
+abi sysv64
+{
+  mov eax, 3;
+  syscall;
+  ret;
+}
+
+// SYS_close_range = 436 (rdi first, rsi last, rdx flags)
+export unsafe proc sys_close_range(first: rdi as u64, last: rsi as u64, flags: rdx as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 436;
+  syscall;
+  ret;
+}
+
+// ---- Borrowed buffer address helper ----
+
+// Returns the address of a buffer that Blood lends, for io_uring iovec / path pointers.
+export unsafe proc mw_iouring_address(ptr: rdi as u64) -> rax as u64
+abi sysv64
+{
+  mov rax, rdi;
+  ret;
+}

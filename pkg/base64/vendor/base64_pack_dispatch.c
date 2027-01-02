@@ -45,7 +45,8 @@ static unsigned mw_xcr0(void) {
 }
 #endif
 enum { MW_READY = 1, MW_AVX2 = 2, MW_AVX512 = 4, MW_FMA = 8, MW_VL = 16,
-       MW_POPCNT = 32, MW_CRC32 = 64, MW_BMI1 = 128, MW_LZCNT = 256 };
+       MW_POPCNT = 32, MW_CRC32 = 64, MW_BMI1 = 128, MW_LZCNT = 256,
+       MW_VBMI = 512, MW_VBMI2 = 1024 };
 static unsigned mw_detect(void) {
     unsigned b, c, caps = MW_READY;
     if (mw_cpuid(0, &b, &c) < 7) return caps;
@@ -68,6 +69,8 @@ static unsigned mw_detect(void) {
     const unsigned zmm = (1u << 16) | (1u << 30);
     if ((state & 0xE6u) == 0xE6u && (b & zmm) == zmm) caps |= MW_AVX512;
     if (b & (1u << 31)) caps |= MW_VL;
+    if (c & (1u << 1)) caps |= MW_VBMI;
+    if (c & (1u << 6)) caps |= MW_VBMI2;
     return caps;
 }
 static unsigned mw_caps(mw_dispatch_tier best) {
@@ -94,7 +97,7 @@ mw_dispatch_tier mw_base64_pack_select_base64_decode(mw_dispatch_tier best) {
     (void)best;
 #if defined(__x86_64__) || defined(_M_X64)
     unsigned caps = mw_caps(best);
-    if ((caps & (MW_AVX512 | MW_AVX2 | MW_VL)) == (MW_AVX512 | MW_AVX2 | MW_VL)) {
+    if ((caps & (MW_AVX512 | MW_AVX2 | MW_VL | MW_VBMI)) == (MW_AVX512 | MW_AVX2 | MW_VL | MW_VBMI)) {
     return MW_TIER_AVX512;
     }
     if ((caps & (MW_AVX2)) == (MW_AVX2)) {
@@ -117,7 +120,7 @@ static uint64_t mw_run_base64_decode(mw_dispatch_tier best, const uint8_t *ptr_s
     (void)best;
 #if defined(__x86_64__) || defined(_M_X64)
     unsigned caps = mw_caps(best);
-    if ((caps & (MW_AVX512 | MW_AVX2 | MW_VL)) == (MW_AVX512 | MW_AVX2 | MW_VL)) {
+    if ((caps & (MW_AVX512 | MW_AVX2 | MW_VL | MW_VBMI)) == (MW_AVX512 | MW_AVX2 | MW_VL | MW_VBMI)) {
     extern uint64_t mw_base64_decode_avx512(const uint8_t *ptr_src, size_t len_src, uint8_t *ptr_dst, size_t len_dst);
     uint64_t result = mw_base64_decode_avx512(ptr_src, len_src, ptr_dst, len_dst);
     mw_last = MW_TIER_AVX512;
@@ -171,7 +174,7 @@ mw_dispatch_tier mw_base64_pack_select_base64_encode(mw_dispatch_tier best) {
     (void)best;
 #if defined(__x86_64__) || defined(_M_X64)
     unsigned caps = mw_caps(best);
-    if ((caps & (MW_AVX512 | MW_AVX2 | MW_VL)) == (MW_AVX512 | MW_AVX2 | MW_VL)) {
+    if ((caps & (MW_AVX512 | MW_AVX2 | MW_VL | MW_VBMI)) == (MW_AVX512 | MW_AVX2 | MW_VL | MW_VBMI)) {
     return MW_TIER_AVX512;
     }
     if ((caps & (MW_AVX2)) == (MW_AVX2)) {
@@ -194,7 +197,7 @@ static uint64_t mw_run_base64_encode(mw_dispatch_tier best, const uint8_t *ptr_s
     (void)best;
 #if defined(__x86_64__) || defined(_M_X64)
     unsigned caps = mw_caps(best);
-    if ((caps & (MW_AVX512 | MW_AVX2 | MW_VL)) == (MW_AVX512 | MW_AVX2 | MW_VL)) {
+    if ((caps & (MW_AVX512 | MW_AVX2 | MW_VL | MW_VBMI)) == (MW_AVX512 | MW_AVX2 | MW_VL | MW_VBMI)) {
     extern uint64_t mw_base64_encode_avx512(const uint8_t *ptr_src, size_t len_src, uint8_t *ptr_dst, size_t len_dst);
     uint64_t result = mw_base64_encode_avx512(ptr_src, len_src, ptr_dst, len_dst);
     mw_last = MW_TIER_AVX512;

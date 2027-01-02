@@ -1,23 +1,17 @@
-// Mallow Stdlib (`pkg/base64` — AVX-512F + AVX-512BW + AVX-512VL tier):
+// Mallow Stdlib (`pkg/base64` — AVX-512 VBMI + Opmask tier):
 // Lean-certified RFC 4648 Standard Base64 encode & strict decode in PURE 512-bit ZMM:
-//   - Encode: 48 B -> 64 B/iter (2x unrolled 96 B -> 128 B) using `vpermd` + `vpshufb`
-//     ([b2,b1,b0,b2] 3-shift bitfield split) + 2-table `vpshufb` (`x+102`/`x+204`) ZMM LUT
-//     + masked `12/24/36 B` ZMM tail cleanup (zero over-read/over-write)!
-//   - Decode: 64 B -> 48 B/iter (2x unrolled 128 B -> 96 B) using 4x`vpshufb` strict RFC 4648
-//     validation & mapping + `vpmaddubsw` + `vpmaddwd` + `vpshufb` + `vpermd` + masked 48B store!
+//   - Encode: 384 B -> 512 B/iter (8x unrolled 48 B -> 64 B) using an 8-instruction VBMI kernel:
+//     `vpermb` unpack `[b2,b1,b1,b0]` + `vpmaddwd` (`c1,c2`) + maskless `vpsrld 26`/`vpslld 24`
+//     (`c0,c3`) + single-instruction `vpermb` 64-byte ASCII LUT, plus single-pass masked 1..47 B tail!
+//   - Decode: 512 B -> 384 B/iter (8x unrolled 64 B -> 48 B) using `vpermi2b` 128-byte ASCII
+//     validation/mapping LUT + `vpmaddubsw` + `vpmaddwd` + single-instruction `vpermb` 48-byte pack
+//     + plain overlapping 64 B stores + single `vpmovb2m` error check!
 // 0 unsafe, 100% bounds-elided, direct Lean-verified ELF64 emission.
 
-target x86_64(+avx2, +bmi2, +avx512f, +avx512bw, +avx512vl);
+target x86_64(+avx2, +bmi2, +avx512f, +avx512bw, +avx512vl, +avx512vbmi);
 
 const B64_ERR: u64 = 18446744073709551615;
 const B64_MAX_SRC: u64 = 4611686018427387900;
-
-rodata b64_enc_scalar_lut: [u8; 64] = [
-  65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
-  81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102,
-  103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
-  119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 43, 47,
-];
 
 rodata b64_dec_scalar_lut: [u8; 256] = [
   255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
@@ -38,481 +32,276 @@ rodata b64_dec_scalar_lut: [u8; 256] = [
   255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
 ];
 
-// 64-byte aligned ZMM encode constants (12 x 64B = 768B):
-//   +0:   enc_perm  ([0,1,2,0, 3,4,5,0, 6,7,8,0, 9,10,11,0] u32x16)
-//   +64:  enc_shuf  ([2,1,0,2, 5,4,3,5, 8,7,6,8, 11,10,9,11] x 4 -> [b2,b1,b0,b2])
-//   +128: m_g0      (0x0000003F x 16)
-//   +192: m_g1      (0x00003F00 x 16)
-//   +256: m_g2      (0x003F0000 x 16)
-//   +320: m_g3      (0x3F000000 x 16)
-//   +384: c_102     (102 x 64 -> bit7=0 iff x in 0..25)
-//   +448: c_204     (204 x 64 -> 0..11 iff x in 52..63, else bit7=1)
-//   +512: c_71      (71 x 64)
-//   +576: all_m6    (250 (-6) x 64)
-//   +640: lut_tail  ([181(-75)x10, 166(-90), 169(-87), 0,0,0,0] x 4)
-//   +704: c_1024    (1024 x 16 u32 -> offloads `<< 10` from shift port to FP0/FP1 `vpmulld`!)
-rodata b64_enc_avx512_consts align(64) {
-  emit u32(0);
-  emit u32(1);
-  emit u32(2);
-  emit u32(0);
-  emit u32(3);
-  emit u32(4);
-  emit u32(5);
-  emit u32(0);
-  emit u32(6);
-  emit u32(7);
-  emit u32(8);
-  emit u32(0);
-  emit u32(9);
-  emit u32(10);
-  emit u32(11);
-  emit u32(0);
-  comptime for lane in range(0, 4) {
-    emit u8(2);
-    emit u8(1);
-    emit u8(0);
-    emit u8(2);
-    emit u8(5);
-    emit u8(4);
-    emit u8(3);
-    emit u8(5);
-    emit u8(8);
-    emit u8(7);
-    emit u8(6);
-    emit u8(8);
-    emit u8(11);
-    emit u8(10);
-    emit u8(9);
-    emit u8(11);
+// 64-byte aligned ZMM VBMI encode constants (4 x 64 B = 256 B):
+//   +0:   z_unpack   ([2,1,1,0, 5,4,4,3, ..., 47,46,46,45] -> 16 x [b2,b1,b1,b0])
+//   +64:  m_c1c2     (0x03F00FC0 x 16 -> isolates c2 in Word0 bits 11..6 and c1 in Word1 bits 9..4)
+//   +128: k_c1c2     (0x00100400 x 16 -> `vpmaddwd` places c1 in byte1 and c2 in byte2 in 1 op!)
+//   +192: z_alphabet ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+rodata b64_enc_vbmi_consts align(64) {
+  // +0: z_unpack ([b2, b1, b1, b0] per 3-byte triple)
+  comptime for t in range(0, 16) {
+    emit u8(t * 3 + 2);
+    emit u8(t * 3 + 1);
+    emit u8(t * 3 + 1);
+    emit u8(t * 3);
   }
+  // +64: m_c1c2 (0x03F00FC0 = 66064320)
   comptime for k in range(0, 16) {
-    emit u32(63);
+    emit u32(66064320);
   }
+  // +128: k_c1c2 (0x00100400 = 1049600)
   comptime for k in range(0, 16) {
-    emit u32(16128);
+    emit u32(1049600);
   }
-  comptime for k in range(0, 16) {
-    emit u32(4128768);
+  // +192: z_alphabet
+  comptime for k in range(0, 26) {
+    emit u8(65 + k);
   }
-  comptime for k in range(0, 16) {
-    emit u32(1056964608);
+  comptime for k in range(0, 26) {
+    emit u8(97 + k);
   }
-  comptime for k in range(0, 64) {
-    emit u8(102);
+  comptime for k in range(0, 10) {
+    emit u8(48 + k);
   }
-  comptime for k in range(0, 64) {
-    emit u8(204);
-  }
-  comptime for k in range(0, 64) {
-    emit u8(71);
-  }
-  comptime for k in range(0, 64) {
-    emit u8(250);
-  }
-  comptime for lane in range(0, 4) {
-    emit u8(181);
-    emit u8(181);
-    emit u8(181);
-    emit u8(181);
-    emit u8(181);
-    emit u8(181);
-    emit u8(181);
-    emit u8(181);
-    emit u8(181);
-    emit u8(181);
-    emit u8(166);
-    emit u8(169);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-  }
-  comptime for k in range(0, 16) {
-    emit u32(1024);
-  }
+  emit u8(43);
+  emit u8(47);
 }
 
-// 64-byte aligned ZMM strict RFC 4648 decode constants:
-//   +0:   z_0f       (15 x 64)
-//   +64:  z_lut_lo   (low-nibble error bitmask x 4)
-//   +128: z_lut_hi   (high-nibble error bitmask x 4)
-//   +192: z_lut_loF  ([0x15, 1] x 4 -> 1 iff lo == 0xF)
-//   +256: z_roll_lut (6-bit offset LUT indexed by hi_nib - is_slash x 4)
-//   +320: z_mul1     (0x01400140 x 16)
-//   +384: z_mul2     (0x00011000 x 16)
-//   +448: z_pack     ([2,1,0, 6,5,4, 10,9,8, 14,13,12, 255x4] x 4)
-//   +512: z_perm     ([0,1,2, 4,5,6, 8,9,10, 12,13,14, 0,0,0,0] u32x16)
-rodata b64_dec_avx512_consts align(64) {
-  comptime for k in range(0, 64) {
-    emit u8(15);
+// 64-byte aligned ZMM VBMI strict RFC 4648 decode constants (5 x 64 B = 320 B):
+//   +0:   z_lut0 (ASCII 0..63 -> 6-bit value or 0x80 invalid)
+//   +64:  z_lut1 (ASCII 64..127 -> 6-bit value or 0x80 invalid)
+//   +128: z_mul1 (0x01400140 x 16)
+//   +192: z_mul2 (0x00011000 x 16)
+//   +256: z_pack ([2,1,0, 6,5,4, ..., 62,61,60, 0 x 16] -> 48 packed bytes in lanes 0..47)
+rodata b64_dec_vbmi_consts align(64) {
+  // +0: z_lut0 (ASCII 0..63)
+  comptime for k in range(0, 43) {
+    emit u8(128);
   }
-  comptime for lane in range(0, 4) {
-    emit u8(21);
-    emit u8(17);
-    emit u8(17);
-    emit u8(17);
-    emit u8(17);
-    emit u8(17);
-    emit u8(17);
-    emit u8(17);
-    emit u8(17);
-    emit u8(17);
-    emit u8(19);
-    emit u8(26);
-    emit u8(27);
-    emit u8(27);
-    emit u8(27);
-    emit u8(26);
+  emit u8(62); // '+' (43)
+  emit u8(128);
+  emit u8(128);
+  emit u8(128);
+  emit u8(63); // '/' (47)
+  comptime for k in range(0, 10) {
+    emit u8(52 + k); // '0'..'9' (48..57)
   }
-  comptime for lane in range(0, 4) {
-    emit u8(16);
-    emit u8(16);
-    emit u8(1);
-    emit u8(2);
-    emit u8(4);
-    emit u8(8);
-    emit u8(4);
-    emit u8(8);
-    emit u8(16);
-    emit u8(16);
-    emit u8(16);
-    emit u8(16);
-    emit u8(16);
-    emit u8(16);
-    emit u8(16);
-    emit u8(16);
+  comptime for k in range(0, 6) {
+    emit u8(128);
   }
-  comptime for lane in range(0, 4) {
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(1);
+  // +64: z_lut1 (ASCII 64..127)
+  emit u8(128); // '@' (64)
+  comptime for k in range(0, 26) {
+    emit u8(k); // 'A'..'Z' (65..90)
   }
-  comptime for lane in range(0, 4) {
-    emit u8(0);
-    emit u8(16);
-    emit u8(19);
-    emit u8(4);
-    emit u8(191);
-    emit u8(191);
-    emit u8(185);
-    emit u8(185);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
-    emit u8(0);
+  comptime for k in range(0, 6) {
+    emit u8(128); // 91..96
   }
+  comptime for k in range(0, 26) {
+    emit u8(26 + k); // 'a'..'z' (97..122)
+  }
+  comptime for k in range(0, 5) {
+    emit u8(128); // 123..127
+  }
+  // +128: z_mul1 (0x01400140 = 20971840)
   comptime for k in range(0, 16) {
     emit u32(20971840);
   }
+  // +192: z_mul2 (0x00011000 = 69632)
   comptime for k in range(0, 16) {
     emit u32(69632);
   }
-  comptime for lane in range(0, 4) {
-    emit u8(2);
-    emit u8(1);
-    emit u8(0);
-    emit u8(6);
-    emit u8(5);
-    emit u8(4);
-    emit u8(10);
-    emit u8(9);
-    emit u8(8);
-    emit u8(14);
-    emit u8(13);
-    emit u8(12);
-    emit u8(255);
-    emit u8(255);
-    emit u8(255);
-    emit u8(255);
+  // +256: z_pack
+  comptime for g in range(0, 16) {
+    emit u8(g * 4 + 2);
+    emit u8(g * 4 + 1);
+    emit u8(g * 4);
   }
-  emit u32(0);
-  emit u32(1);
-  emit u32(2);
-  emit u32(4);
-  emit u32(5);
-  emit u32(6);
-  emit u32(8);
-  emit u32(9);
-  emit u32(10);
-  emit u32(12);
-  emit u32(13);
-  emit u32(14);
-  emit u32(0);
-  emit u32(0);
-  emit u32(0);
-  emit u32(0);
+  comptime for k in range(0, 16) {
+    emit u8(0);
+  }
 }
 
+// 8-instruction VBMI Base64 encode (only 4 constant ZMMs, zero `vpmulld`, maskless c0 & c3!):
+// 48 input bytes -> 64 Base64 ASCII bytes.
+// Relies on `vpermb` masking every index byte modulo 64 (bits 7..6 ignored by hardware).
 inline proc enc_zmm_48_to_64(
   mut v: v512,
-  enc_perm: v512,
-  enc_shuf: v512,
-  m_g0: v512,
-  m_g1: v512,
-  m_g2: v512,
-  m_g3: v512,
-  c_102: v512,
-  c_204: v512,
-  c_71: v512,
-  all_m6: v512,
-  lut_tail: v512,
-  c_1024: v512,
+  z_unpack: v512,
+  m_c1c2: v512,
+  k_c1c2: v512,
+  z_alphabet: v512,
 ) {
   lease t0: v512;
   lease t1: v512;
   lease t2: v512;
-  vpermd v, enc_perm, v;
-  vpshufb v, v, enc_shuf;
-  vpsrld t0, v, 18;
-  vpandd t0, t0, m_g0;
-  vpsrld t1, v, 4;
-  vpandd t1, t1, m_g1;
-  vpord t0, t0, t1;
-  vpmulld t2, v, c_1024;
-  vpandd t2, t2, m_g2;
+  vpermb v, z_unpack, v;
+  vpandd t1, v, m_c1c2;
+  vpmaddwd t1, t1, k_c1c2;
+  vpsrld t0, v, 26;
+  vpslld t2, v, 24;
   vpord t0, t0, t2;
-  vpandd t1, v, m_g3;
   vpord v, t0, t1;
-
-  // 2-table ZMM 6-bit -> Base64 ASCII mapping (only 2 vpshufb + 5 vpaddb!).
-  vpaddb t0, v, c_102;
-  vpaddb t1, v, c_204;
-  vpaddb v, v, c_71;
-  vpshufb t0, all_m6, t0;
-  vpshufb t1, lut_tail, t1;
-  vpaddb t0, t0, t1;
-  vpaddb v, v, t0;
+  vpermb v, v, z_alphabet;
 }
 
-// Encode `src` into RFC 4648 Standard Base64 in `dst` using pure 512-bit ZMM.
+// Encode `src` into RFC 4648 Standard Base64 in `dst` using pure 512-bit AVX-512 VBMI.
 export proc mw_base64_encode_avx512(src: slice<u8>, dst: mut slice<u8>) -> u64 {
   lease n: u64 = src.len;
   if n == 0 || n > B64_MAX_SRC {
     return 0;
   }
-  lease out_len: u64 = ((n + 2) / 3) * 4;
+  lease out_len: u64 = 0;
+  if n <= 2147483645 {
+    out_len = (((n + 2) * 1431655766) >> 32) << 2;
+  } else {
+    out_len = ((n + 2) / 3) * 4;
+  }
   if out_len > dst.len {
     return 0;
   }
+
+  lease pc = &b64_enc_vbmi_consts;
+  lease z_unpack: v512;
+  lease m_c1c2: v512;
+  lease k_c1c2: v512;
+  lease z_alphabet: v512;
+  vmovdqa64 z_unpack, [pc];
+  vmovdqa64 m_c1c2, [pc + 64];
+  vmovdqa64 k_c1c2, [pc + 128];
+  vmovdqa64 z_alphabet, [pc + 192];
+
+  lease v0: v512;
+  lease v1: v512;
+  lease v2: v512;
+  lease v3: v512;
+  lease k1: mask;
+
   lease i: u64 = 0;
   lease o: u64 = 0;
 
-  if n >= 12 {
-    lease pc = &b64_enc_avx512_consts;
-    lease enc_perm: v512;
-    lease enc_shuf: v512;
-    lease m_g0: v512;
-    lease m_g1: v512;
-    lease m_g2: v512;
-    lease m_g3: v512;
-    lease c_102: v512;
-    lease c_204: v512;
-    lease c_71: v512;
-    lease all_m6: v512;
-    lease lut_tail: v512;
-    lease c_1024: v512;
-    vmovdqa64 enc_perm, [pc];
-    vmovdqa64 enc_shuf, [pc + 64];
-    vmovdqa64 m_g0, [pc + 128];
-    vmovdqa64 m_g1, [pc + 192];
-    vmovdqa64 m_g2, [pc + 256];
-    vmovdqa64 m_g3, [pc + 320];
-    vmovdqa64 c_102, [pc + 384];
-    vmovdqa64 c_204, [pc + 448];
-    vmovdqa64 c_71, [pc + 512];
-    vmovdqa64 all_m6, [pc + 576];
-    vmovdqa64 lut_tail, [pc + 640];
-    vmovdqa64 c_1024, [pc + 704];
-
-    lease v0: v512;
-    lease v1: v512;
-
-    // 2x unrolled 96 B -> 128 B/iter loop (unmasked 64B loads when >= 112B remain).
-    loop {
-      if i >= n || o >= dst.len {
-        break;
-      }
-      lease sr: u64 = n - i;
-      lease dr: u64 = dst.len - o;
-      if sr < 112 || dr < 128 {
-        break;
-      }
-      vmovdqu8 v0, [src.ptr + i];
-      vmovdqu8 v1, [src.ptr + i + 48];
-      enc_zmm_48_to_64(v0, enc_perm, enc_shuf, m_g0, m_g1, m_g2, m_g3, c_102, c_204, c_71, all_m6, lut_tail, c_1024);
-      enc_zmm_48_to_64(v1, enc_perm, enc_shuf, m_g0, m_g1, m_g2, m_g3, c_102, c_204, c_71, all_m6, lut_tail, c_1024);
-      vmovdqu8 [dst.ptr + o], v0;
-      vmovdqu8 [dst.ptr + o + 64], v1;
-      i += 96;
-      o += 128;
+  // 8x unrolled 384 B -> 512 B/iter loop (plain 64 B loads while >= 400 B remain).
+  loop {
+    if i >= n || o >= dst.len {
+      break;
     }
+    lease sr8: u64 = n - i;
+    lease dr8: u64 = dst.len - o;
+    if sr8 < 400 || dr8 < 512 {
+      break;
+    }
+    vmovdqu8 v0, [src.ptr + i];
+    vmovdqu8 v1, [src.ptr + i + 48];
+    vmovdqu8 v2, [src.ptr + i + 96];
+    vmovdqu8 v3, [src.ptr + i + 144];
+    enc_zmm_48_to_64(v0, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    enc_zmm_48_to_64(v1, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    enc_zmm_48_to_64(v2, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    enc_zmm_48_to_64(v3, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    vmovdqu8 [dst.ptr + o], v0;
+    vmovdqu8 [dst.ptr + o + 64], v1;
+    vmovdqu8 [dst.ptr + o + 128], v2;
+    vmovdqu8 [dst.ptr + o + 192], v3;
 
-    // Masked 48 B -> 64 B cleanup (handles 48..111 B with zero over-read!).
-    loop {
-      if i >= n || o >= dst.len {
-        break;
-      }
-      lease sr48: u64 = n - i;
-      lease dr64: u64 = dst.len - o;
-      if sr48 < 48 || dr64 < 64 {
-        break;
-      }
+    vmovdqu8 v0, [src.ptr + i + 192];
+    vmovdqu8 v1, [src.ptr + i + 240];
+    vmovdqu8 v2, [src.ptr + i + 288];
+    vmovdqu8 v3, [src.ptr + i + 336];
+    enc_zmm_48_to_64(v0, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    enc_zmm_48_to_64(v1, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    enc_zmm_48_to_64(v2, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    enc_zmm_48_to_64(v3, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    vmovdqu8 [dst.ptr + o + 256], v0;
+    vmovdqu8 [dst.ptr + o + 320], v1;
+    vmovdqu8 [dst.ptr + o + 384], v2;
+    vmovdqu8 [dst.ptr + o + 448], v3;
+
+    i += 384;
+    o += 512;
+  }
+
+  // Plain-load 48 B -> 64 B loop (handles 64..399 B without masked loads!).
+  loop {
+    if i >= n || o >= dst.len {
+      break;
+    }
+    lease srp: u64 = n - i;
+    lease drp: u64 = dst.len - o;
+    if srp < 64 || drp < 64 {
+      break;
+    }
+    vmovdqu8 v0, [src.ptr + i];
+    enc_zmm_48_to_64(v0, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+    vmovdqu8 [dst.ptr + o], v0;
+    i += 48;
+    o += 64;
+  }
+
+  // Masked 48 B -> 64 B cleanup (handles 48..63 B with zero over-read).
+  if i < n && o < dst.len {
+    lease sr48: u64 = n - i;
+    lease dr64: u64 = dst.len - o;
+    if sr48 >= 48 && dr64 >= 64 {
       lease c48: u64 = 48;
-      lease km48: mask;
-      prefix_mask km48, c48;
-      vmovdqu8 v0 {km48} {z}, [src.ptr + i];
-      enc_zmm_48_to_64(v0, enc_perm, enc_shuf, m_g0, m_g1, m_g2, m_g3, c_102, c_204, c_71, all_m6, lut_tail, c_1024);
+      prefix_mask k1, c48;
+      vmovdqu8 v0 {k1} {z}, [src.ptr + i];
+      enc_zmm_48_to_64(v0, z_unpack, m_c1c2, k_c1c2, z_alphabet);
       vmovdqu8 [dst.ptr + o], v0;
       i += 48;
       o += 64;
     }
-
-    // Single-pass masked 12/24/36 B -> 16/32/48 B tail (handles short inputs & 64B tail cleanly!).
-    if i < n && o < dst.len {
-      lease srt: u64 = n - i;
-      lease drt: u64 = dst.len - o;
-      if srt >= 36 && drt >= 48 {
-        lease c36: u64 = 36;
-        lease km36: mask;
-        prefix_mask km36, c36;
-        vmovdqu8 v0 {km36} {z}, [src.ptr + i];
-        enc_zmm_48_to_64(v0, enc_perm, enc_shuf, m_g0, m_g1, m_g2, m_g3, c_102, c_204, c_71, all_m6, lut_tail, c_1024);
-        lease c48o: u64 = 48;
-        lease km48o: mask;
-        prefix_mask km48o, c48o;
-        vmovdqu8 [dst.ptr + o] {km48o}, v0;
-        i += 36;
-        o += 48;
-      } else if srt >= 24 && drt >= 32 {
-        lease c24: u64 = 24;
-        lease km24: mask;
-        prefix_mask km24, c24;
-        vmovdqu8 v0 {km24} {z}, [src.ptr + i];
-        enc_zmm_48_to_64(v0, enc_perm, enc_shuf, m_g0, m_g1, m_g2, m_g3, c_102, c_204, c_71, all_m6, lut_tail, c_1024);
-        lease c32o: u64 = 32;
-        lease km32o: mask;
-        prefix_mask km32o, c32o;
-        vmovdqu8 [dst.ptr + o] {km32o}, v0;
-        i += 24;
-        o += 32;
-      } else if srt >= 12 && drt >= 16 {
-        lease c12: u64 = 12;
-        lease km12: mask;
-        prefix_mask km12, c12;
-        vmovdqu8 v0 {km12} {z}, [src.ptr + i];
-        enc_zmm_48_to_64(v0, enc_perm, enc_shuf, m_g0, m_g1, m_g2, m_g3, c_102, c_204, c_71, all_m6, lut_tail, c_1024);
-        lease c16o: u64 = 16;
-        lease km16o: mask;
-        prefix_mask km16o, c16o;
-        vmovdqu8 [dst.ptr + o] {km16o}, v0;
-        i += 12;
-        o += 16;
-      }
-    }
-
-    vzeroupper;
   }
 
-  // Scalar tail.
-  while i < n && o < dst.len {
-    lease srem: u64 = n - i;
-    lease drem: u64 = dst.len - o;
-    if srem < 3 || drem < 4 {
-      break;
-    }
-    lease b0: u64 = u64(src[i]);
-    lease b1: u64 = u64(src[i + 1]);
-    lease b2: u64 = u64(src[i + 2]);
-    dst[o] = b64_enc_scalar_lut[(b0 >> 2) & 63];
-    dst[o + 1] = b64_enc_scalar_lut[(((b0 & 3) << 4) | (b1 >> 4)) & 63];
-    dst[o + 2] = b64_enc_scalar_lut[(((b1 & 15) << 2) | (b2 >> 6)) & 63];
-    dst[o + 3] = b64_enc_scalar_lut[b2 & 63];
-    i += 3;
-    o += 4;
-  }
+  // Single-pass masked 1..47 B zero-padded ZMM tail + 0/1/2 '=' padding bytes (div-free!).
   if i < n && o < dst.len {
-    lease srem: u64 = n - i;
+    lease rem: u64 = n - i;
     lease drem: u64 = dst.len - o;
-    if drem >= 4 {
-      if srem == 1 {
-        lease b0: u64 = u64(src[i]);
-        dst[o] = b64_enc_scalar_lut[(b0 >> 2) & 63];
-        dst[o + 1] = b64_enc_scalar_lut[((b0 & 3) << 4) & 63];
-        dst[o + 2] = 61;
-        dst[o + 3] = 61;
-      } else if srem >= 2 {
-        lease b0: u64 = u64(src[i]);
-        lease b1: u64 = u64(src[i + 1]);
-        dst[o] = b64_enc_scalar_lut[(b0 >> 2) & 63];
-        dst[o + 1] = b64_enc_scalar_lut[(((b0 & 3) << 4) | (b1 >> 4)) & 63];
-        dst[o + 2] = b64_enc_scalar_lut[((b1 & 15) << 2) & 63];
-        dst[o + 3] = 61;
+    if rem < 48 {
+      lease triples: u64 = (rem * 43691) >> 17;
+      lease r3: u64 = rem - triples * 3;
+      lease out_t: u64 = (((rem + 2) * 43691) >> 17) << 2;
+      if out_t >= 4 && out_t <= 64 && drem >= out_t {
+        prefix_mask k1, rem;
+        vmovdqu8 v0 {k1} {z}, [src.ptr + i];
+        enc_zmm_48_to_64(v0, z_unpack, m_c1c2, k_c1c2, z_alphabet);
+        if r3 == 0 {
+          prefix_mask k1, out_t;
+          vmovdqu8 [dst.ptr + o] {k1}, v0;
+        } else if r3 == 1 {
+          lease np1: u64 = out_t - 2;
+          prefix_mask k1, np1;
+          vmovdqu8 [dst.ptr + o] {k1}, v0;
+          lease eq1: u64 = o + np1;
+          if eq1 < dst.len && (dst.len - eq1) >= 2 {
+            dst[eq1] = 61;
+            dst[eq1 + 1] = 61;
+          }
+        } else {
+          lease np2: u64 = out_t - 1;
+          prefix_mask k1, np2;
+          vmovdqu8 [dst.ptr + o] {k1}, v0;
+          lease eq2: u64 = o + np2;
+          if eq2 < dst.len {
+            dst[eq2] = 61;
+          }
+        }
       }
     }
   }
+
+  vzeroupper;
   return out_len;
 }
 
-inline proc dec_zmm_64_to_48(
-  mut v: v512,
-  z_0f: v512,
-  z_lut_lo: v512,
-  z_lut_hi: v512,
-  z_lut_loF: v512,
-  z_roll: v512,
-  z_mul1: v512,
-  z_mul2: v512,
-  z_pack: v512,
-  z_perm: v512,
-  mut z_err: v512,
-) {
-  lease hi: v512;
-  lease lo: v512;
-  lease e0: v512;
-  lease e1: v512;
-  vpsrld hi, v, 4;
-  vpandd hi, hi, z_0f;
-  vpandd lo, v, z_0f;
-  vpshufb e0, z_lut_lo, lo;
-  vpshufb e1, z_lut_hi, hi;
-  vpandd e0, e0, e1;
-  vpord z_err, z_err, e0;
-  vpshufb e0, z_lut_loF, lo;
-  vpandd e0, e0, e1;
-  vpsubb hi, hi, e0;
-  vpshufb e0, z_roll, hi;
-  vpaddb v, v, e0;
-  vpmaddubsw v, v, z_mul1;
-  vpmaddwd v, v, z_mul2;
-  vpshufb v, v, z_pack;
-  vpermd v, z_perm, v;
-}
-
-// Strict RFC 4648 Standard Base64 decode from `src` into `dst` using pure 512-bit ZMM.
-export proc mw_base64_decode_avx512(src: slice<u8>, dst: mut slice<u8>) -> u64 {
+// Cold scalar tail for remaining quartets + canonical RFC 4648 padding check.
+proc decode_scalar_tail(
+  src: slice<u8>,
+  dst: mut slice<u8>,
+  start_i: u64,
+  start_o: u64,
+) -> u64 {
   lease n: u64 = src.len;
-  if n == 0 {
-    return 0;
-  }
-  if (n & 3) != 0 || n < 4 {
+  if n < 4 || (n & 3) != 0 {
     return B64_ERR;
   }
   lease pad: u64 = 0;
@@ -530,93 +319,11 @@ export proc mw_base64_decode_avx512(src: slice<u8>, dst: mut slice<u8>) -> u64 {
   if pad != 0 {
     full_end = n - 4;
   }
+  lease i: u64 = start_i;
+  lease o: u64 = start_o;
   if full_end > n {
     return B64_ERR;
   }
-
-  lease i: u64 = 0;
-  lease o: u64 = 0;
-
-  if full_end >= 64 && dst.len >= 48 {
-    lease pc = &b64_dec_avx512_consts;
-    lease z_0f: v512;
-    lease z_lut_lo: v512;
-    lease z_lut_hi: v512;
-    lease z_lut_loF: v512;
-    lease z_roll: v512;
-    lease z_mul1: v512;
-    lease z_mul2: v512;
-    lease z_pack: v512;
-    lease z_perm: v512;
-    lease z_err: v512;
-    lease v0: v512;
-    lease v1: v512;
-    vmovdqa64 z_0f, [pc];
-    vmovdqa64 z_lut_lo, [pc + 64];
-    vmovdqa64 z_lut_hi, [pc + 128];
-    vmovdqa64 z_lut_loF, [pc + 192];
-    vmovdqa64 z_roll, [pc + 256];
-    vmovdqa64 z_mul1, [pc + 320];
-    vmovdqa64 z_mul2, [pc + 384];
-    vmovdqa64 z_pack, [pc + 448];
-    vmovdqa64 z_perm, [pc + 512];
-    vpxord z_err, z_err, z_err;
-
-    // 2x unrolled 128 B -> 96 B/iter loop (unmasked 64B stores when >= 112B writable room).
-    loop {
-      if i >= full_end || o >= dst.len {
-        break;
-      }
-      lease sr128: u64 = full_end - i;
-      lease dr112: u64 = dst.len - o;
-      if sr128 < 128 || dr112 < 112 {
-        break;
-      }
-      vmovdqu8 v0, [src.ptr + i];
-      vmovdqu8 v1, [src.ptr + i + 64];
-      dec_zmm_64_to_48(v0, z_0f, z_lut_lo, z_lut_hi, z_lut_loF, z_roll, z_mul1, z_mul2, z_pack, z_perm, z_err);
-      dec_zmm_64_to_48(v1, z_0f, z_lut_lo, z_lut_hi, z_lut_loF, z_roll, z_mul1, z_mul2, z_pack, z_perm, z_err);
-      vmovdqu8 [dst.ptr + o], v0;
-      vmovdqu8 [dst.ptr + o + 48], v1;
-      i += 128;
-      o += 96;
-    }
-
-    // Masked 64 B -> 48 B cleanup (exact 48B write via `vmovdqu8 {km48}`, zero over-write!).
-    loop {
-      if i >= full_end || o >= dst.len {
-        break;
-      }
-      lease sr64: u64 = full_end - i;
-      lease dr48: u64 = dst.len - o;
-      if sr64 < 64 || dr48 < 48 {
-        break;
-      }
-      vmovdqu8 v0, [src.ptr + i];
-      dec_zmm_64_to_48(v0, z_0f, z_lut_lo, z_lut_hi, z_lut_loF, z_roll, z_mul1, z_mul2, z_pack, z_perm, z_err);
-      lease c48: u64 = 48;
-      lease km48: mask;
-      prefix_mask km48, c48;
-      vmovdqu8 [dst.ptr + o] {km48}, v0;
-      i += 64;
-      o += 48;
-    }
-
-    lease h_err: v256;
-    lease y_zero: v256;
-    vpxor y_zero, y_zero, y_zero;
-    vextracti64x4 h_err, z_err, 1;
-    vpor h_err, h_err, ymm (z_err);
-    vpcmpeqb h_err, h_err, y_zero;
-    lease ok_m: u32 = 0;
-    vpmovmskb ok_m, h_err;
-    vzeroupper;
-    if ok_m != 4294967295 {
-      return B64_ERR;
-    }
-  }
-
-  // Scalar cleanup for remaining quartets + canonical padding check.
   while i < full_end && o < dst.len {
     lease sr: u64 = full_end - i;
     lease dr: u64 = dst.len - o;
@@ -672,4 +379,171 @@ export proc mw_base64_decode_avx512(src: slice<u8>, dst: mut slice<u8>) -> u64 {
     return B64_ERR;
   }
   return out_len;
+}
+
+// 7-instruction VBMI strict RFC 4648 decode: 64 ASCII bytes -> 48 packed output bytes in lanes 0..47.
+inline proc dec_zmm_64_to_48(
+  v_in: v512,
+  mut v_out: v512,
+  z_lut0: v512,
+  z_lut1: v512,
+  z_mul1: v512,
+  z_mul2: v512,
+  z_pack: v512,
+  mut z_err: v512,
+) {
+  lease e: v512;
+  vmovdqa64 v_out, v_in;
+  vpermi2b v_out, z_lut0, z_lut1;
+  vpord e, v_in, v_out;
+  vpord z_err, z_err, e;
+  vpmaddubsw v_out, v_out, z_mul1;
+  vpmaddwd v_out, v_out, z_mul2;
+  vpermb v_out, z_pack, v_out;
+}
+
+// Strict RFC 4648 Standard Base64 decode from `src` into `dst` using pure 512-bit AVX-512 VBMI.
+export proc mw_base64_decode_avx512(src: slice<u8>, dst: mut slice<u8>) -> u64 {
+  lease n: u64 = src.len;
+  if n == 0 {
+    return 0;
+  }
+  if (n & 3) != 0 || n < 4 {
+    return B64_ERR;
+  }
+  lease pad: u64 = 0;
+  if src[n - 1] == 61 {
+    pad = 1;
+    if src[n - 2] == 61 {
+      pad = 2;
+    }
+  }
+  lease out_len: u64 = (n >> 2) * 3 - pad;
+  if out_len > dst.len {
+    return B64_ERR;
+  }
+  lease full_end: u64 = n;
+  if pad != 0 {
+    full_end = n - 4;
+  }
+  if full_end > n {
+    return B64_ERR;
+  }
+
+  lease i: u64 = 0;
+  lease o: u64 = 0;
+
+  if full_end >= 64 && dst.len >= 48 {
+    lease pc = &b64_dec_vbmi_consts;
+    lease z_lut0: v512;
+    lease z_lut1: v512;
+    lease z_mul1: v512;
+    lease z_mul2: v512;
+    lease z_pack: v512;
+    vmovdqa64 z_lut0, [pc];
+    vmovdqa64 z_lut1, [pc + 64];
+    vmovdqa64 z_mul1, [pc + 128];
+    vmovdqa64 z_mul2, [pc + 192];
+    vmovdqa64 z_pack, [pc + 256];
+
+    lease z_err0: v512;
+    lease z_err1: v512;
+    lease z_err2: v512;
+    lease z_err3: v512;
+    vpxord z_err0, z_err0, z_err0;
+    vpxord z_err1, z_err1, z_err1;
+    vpxord z_err2, z_err2, z_err2;
+    vpxord z_err3, z_err3, z_err3;
+
+    lease v0: v512;
+    lease v1: v512;
+    lease v2: v512;
+    lease v3: v512;
+    lease p0: v512;
+    lease p1: v512;
+    lease p2: v512;
+    lease p3: v512;
+    lease p4: v512;
+    lease p5: v512;
+    lease p6: v512;
+    lease p7: v512;
+
+    // 8x unrolled 512 B -> 384 B/iter loop (compute 8 blocks, then back-to-back plain 64 B stores!).
+    loop {
+      if i >= full_end || o >= dst.len {
+        break;
+      }
+      lease sr8: u64 = full_end - i;
+      lease dr8: u64 = dst.len - o;
+      if sr8 < 512 || dr8 < 400 {
+        break;
+      }
+      vmovdqu8 v0, [src.ptr + i];
+      vmovdqu8 v1, [src.ptr + i + 64];
+      vmovdqu8 v2, [src.ptr + i + 128];
+      vmovdqu8 v3, [src.ptr + i + 192];
+      dec_zmm_64_to_48(v0, p0, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err0);
+      dec_zmm_64_to_48(v1, p1, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err1);
+      dec_zmm_64_to_48(v2, p2, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err2);
+      dec_zmm_64_to_48(v3, p3, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err3);
+
+      vmovdqu8 v0, [src.ptr + i + 256];
+      vmovdqu8 v1, [src.ptr + i + 320];
+      vmovdqu8 v2, [src.ptr + i + 384];
+      vmovdqu8 v3, [src.ptr + i + 448];
+      dec_zmm_64_to_48(v0, p4, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err0);
+      dec_zmm_64_to_48(v1, p5, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err1);
+      dec_zmm_64_to_48(v2, p6, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err2);
+      dec_zmm_64_to_48(v3, p7, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err3);
+
+      vmovdqu8 [dst.ptr + o], p0;
+      vmovdqu8 [dst.ptr + o + 48], p1;
+      vmovdqu8 [dst.ptr + o + 96], p2;
+      vmovdqu8 [dst.ptr + o + 144], p3;
+      vmovdqu8 [dst.ptr + o + 192], p4;
+      vmovdqu8 [dst.ptr + o + 240], p5;
+      vmovdqu8 [dst.ptr + o + 288], p6;
+      vmovdqu8 [dst.ptr + o + 336], p7;
+
+      i += 512;
+      o += 384;
+    }
+
+    // Masked 64 B -> 48 B cleanup (exact 48 B write via `km48`, zero over-write!).
+    lease km48: mask;
+    loop {
+      if i >= full_end || o >= dst.len {
+        break;
+      }
+      lease sr64: u64 = full_end - i;
+      lease dr48: u64 = dst.len - o;
+      if sr64 < 64 || dr48 < 48 {
+        break;
+      }
+      vmovdqu8 v0, [src.ptr + i];
+      dec_zmm_64_to_48(v0, p0, z_lut0, z_lut1, z_mul1, z_mul2, z_pack, z_err0);
+      lease c48: u64 = 48;
+      prefix_mask km48, c48;
+      vmovdqu8 [dst.ptr + o] {km48}, p0;
+      i += 64;
+      o += 48;
+    }
+
+    vpord z_err0, z_err0, z_err1;
+    vpord z_err2, z_err2, z_err3;
+    vpord z_err0, z_err0, z_err2;
+    lease k_err: mask;
+    vpmovb2m k_err, z_err0;
+    lease err_bits: u64 = 0;
+    kmovq err_bits, k_err;
+    vzeroupper;
+    if err_bits != 0 {
+      return B64_ERR;
+    }
+    if i == n {
+      return out_len;
+    }
+  }
+
+  return decode_scalar_tail(src, dst, i, o);
 }

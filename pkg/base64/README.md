@@ -30,10 +30,10 @@ Runtime dispatch via `MALLOW_CPU_TIER=auto|avx512|avx2|base|scalar` selects the 
 | `base64_scalar.mlw` | `arm64` | 64 B / 256 B LUT scalar reference | Certified | 4/4 (100%) | 53/53 (100%) | 16 B |
 | `base64_scalar.mlw` | `wasm32` | 64 B / 256 B LUT scalar reference | Certified | 4/4 (100%) | 53/53 (100%) | 0 B |
 | `base64_avx2.mlw` | `x86_64(+avx2, +bmi2)` | Muła/Lemire 96 B→128 B encode (`vpshufb`+`vpmulhuw`/`vpmullw`) & 64 B→48 B decode (`3×vpshufb`+`vpmaddubsw`+`vpmaddwd`) | Certified | 2/2 (100%) | 97/97 (100%) | 0 B |
-| `base64_avx512.mlw` | `x86_64(+avx2, +bmi2, +avx512f, +avx512bw, +avx512vl)` | Pure 512-bit ZMM 96 B→128 B encode (`vpermd`+`vpshufb`+2-table `x+102`/`x+204` LUT+masked 12/24/36 B tail) & 128 B→96 B decode (`4×vpshufb`+`vpmaddubsw`+`vpmaddwd`+`vpermd`+masked 48 B store) | Certified | 2/2 (100%) | 92/92 (100%) | 0 B |
+| `base64_avx512.mlw` | `x86_64(+avx2, +bmi2, +avx512f, +avx512bw, +avx512vl, +avx512vbmi)` | Pure 512-bit VBMI 8x-unrolled 384 B→512 B encode (8-op `vpermb`+`vpmaddwd`+maskless `vpsrld 26`/`vpslld 24`+`vpermb` LUT + single-pass masked 1..47 B tail, zero `div`) & 512 B→384 B decode (7-op `vpermi2b` 128 B LUT+`vpmaddubsw`+`vpmaddwd`+`vpermb` pack+`vpmovb2m` error check) | Certified | 3/3 (100%) | 82/82 (100%) | 8 B |
 | `base64_arm64.mlw` | `arm64` (ELF64 & Mach-O64) | Leaf NEON 48 B→64 B + 12 B→16 B encode (`tbl`+`zip`+`ushr`/`sli`) & 64 B→48 B decode (`3×tbl`+`uzp`+`ushr`/`sli`+`zip`/`tbl`, zero spills) | Certified | 6/6 (100%) | 87/87 (100%) | 16 B |
 
-> **Note on AVX-512 VBMI/VBMI2:** Today's `base64_avx512.mlw` targets baseline AVX-512F/BW/VL (without `vpermb`, `vpmultishiftqb`, or `vpcompressb`). `simdutf`'s `icelake` backend uses `vpermb` + `vpmultishiftqb` to encode 48 B → 64 B in 5 ZMM instructions and `vpermb` to decode/validate in 1 lookup; once those VBMI/VBMI2 instructions land in Mallow (Track S1), an `avx512vbmi2` tier can close the remaining encode/decode gap cleanly.
+> **CPUID Dispatch (`MW_VBMI`):** `base64_avx512.mlw` requires AVX-512 VBMI (`vpermb`, `vpermi2b`, `vpmovb2m`, `kmovq`). `base64_pack_dispatch.c` checks CPUID leaf 7 ECX bit 1 (`MW_VBMI`) alongside AVX-512F/BW/VL and falls back cleanly to `avx2` or `scalar` on CPUs without VBMI.
 
 ## Building, Packing & Verification
 
@@ -79,16 +79,16 @@ taskset -c 0 ./bench_base64_simdutf
 
 ### AMD Ryzen 9 9950X3D (Linux x86_64, `taskset -c 0`)
 
-`simdutf` selects `icelake` (AVX-512 VBMI/VBMI2 `vpermb` + `vpmultishiftqb`). Mallow uses AVX-512F/BW/VL (without VBMI/VBMI2).
+Both `simdutf` (`icelake`) and Mallow (`avx512` with `+avx512vbmi`) use 512-bit AVX-512 VBMI (`vpermb`, `vpermi2b`, `vpmovb2m`). (`simdutf` also uses `vpmultishiftqb` in Base64 encode, which is not yet in Mallow's ISA.)
 
-| Operation | Input Size | Mallow `scalar` | Mallow `avx2` | Mallow `avx512` | `simdutf` (`icelake`) | `avx512 / simdutf` |
+| Operation | Input Size | Mallow `scalar` | Mallow `avx2` | Mallow `avx512` (VBMI) | `simdutf` (`icelake`) | `avx512 / simdutf` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Base64 Encode | 64 B | 2.28 GB/s | **12.21 GB/s** | 11.16 GB/s | 19.66 GB/s | 0.57x |
-| Base64 Encode | 4 KB | 2.52 GB/s | **39.25 GB/s** | 37.81 GB/s | 138.83 GB/s | 0.27x |
-| Base64 Encode | 1 MB | 2.55 GB/s | 36.97 GB/s | **37.27 GB/s** | 60.64 GB/s | 0.61x |
-| Base64 Decode | 64 B | 2.86 GB/s | **17.94 GB/s** | 17.74 GB/s | 7.44 GB/s | **2.38x** |
-| Base64 Decode | 4 KB | 3.07 GB/s | 38.99 GB/s | **69.85 GB/s** | 122.46 GB/s | 0.57x |
-| Base64 Decode | 1 MB | 3.09 GB/s | 38.46 GB/s | **52.87 GB/s** | 73.30 GB/s | **0.72x** |
+| Base64 Encode | 64 B | 2.27 GB/s | 12.24 GB/s | **19.63 GB/s** | 19.59 GB/s | **1.00x** |
+| Base64 Encode | 4 KB | 2.54 GB/s | 40.13 GB/s | **79.99 GB/s** | 129.07 GB/s | 0.62x |
+| Base64 Encode | 1 MB | 2.55 GB/s | 31.87 GB/s | **59.74 GB/s** | 60.66 GB/s | **0.98x** |
+| Base64 Decode | 64 B | 2.84 GB/s | 16.89 GB/s | **21.69 GB/s** | 7.21 GB/s | **3.01x** |
+| Base64 Decode | 4 KB | 3.19 GB/s | 39.75 GB/s | **119.89 GB/s** | 105.23 GB/s | **1.14x** |
+| Base64 Decode | 1 MB | 3.19 GB/s | 38.27 GB/s | **75.63 GB/s** | 84.97 GB/s | **0.89x** |
 
 ### Apple M4 Pro (macOS ARM64 Mach-O)
 
@@ -103,4 +103,4 @@ taskset -c 0 ./bench_base64_simdutf
 | Base64 Decode | 4 KB | 1.71 GB/s | **17.17 GB/s** | 19.71 GB/s | **0.87x** |
 | Base64 Decode | 1 MB | 0.57 GB/s | **16.97 GB/s** | 19.77 GB/s | **0.86x** |
 
-*Analysis:* On short 64 B decodes, Mallow beats `simdutf` by **2.38x** on Ryzen 9 9950X3D and **1.82x** on Apple M4 Pro thanks to low-overhead entry and direct 64 B masked/NEON decode. On large Base64 decode, Mallow reaches **69.9 GB/s** on Ryzen 9 (`0.72x` at 1 MB without VBMI `vpermb`) and **17.2 GB/s** on Apple M4 Pro (`0.87x` of `simdutf:arm64`). On Base64 encode, the gap on 4 KB Ryzen 9 (`37.8` vs `138.8 GB/s`) is due to `simdutf:icelake` using 5-instruction AVX-512 VBMI (`vpermb` + `vpmultishiftqb`), while on Apple M4 Pro (`17.1` vs `26.5 GB/s`, `0.65x`) it is due to hardware `ld3`/`st4`/`tbl4`.
+*Analysis:* With AVX-512 VBMI (`vpermb` + `vpermi2b` + `vpmovb2m`), Mallow **beats `simdutf` (`icelake`) on Base64 Decode at both 64 B (3.01x, 21.7 vs 7.2 GB/s) and 4 KB (1.14x, 119.9 vs 105.2 GB/s)** and reaches **0.89x** at 1 MB (`75.6` vs `85.0 GB/s`). On Base64 Encode, the 8-instruction VBMI kernel (`vpermb` `[b2,b1,b1,b0]` + `vpmaddwd` + maskless `vpsrld 26`/`vpslld 24` + `vpermb` 64 B LUT, with division-free length/tail math) more than doubles S2 throughput: **matching `simdutf` at 64 B (1.00x, 19.63 vs 19.59 GB/s) and 1 MB (0.98x, 59.74 vs 60.66 GB/s)**, and jumping from `37.8 → 80.0 GB/s` (`0.62x`) at 4 KB — the remaining 4 KB encode delta is strictly `simdutf`'s 3-op `vpmultishiftqb` vs Mallow's 8-op bitfield extraction. On Apple M4 Pro, Mallow beats `simdutf` by **1.82x** on 64 B decode and reaches `0.86x–0.87x` on 4 KB–1 MB decode and `0.65x` on encode without `ld3`/`st4`/`tbl4`.

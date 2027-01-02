@@ -34,10 +34,10 @@ Runtime dispatch via `MALLOW_CPU_TIER=auto|avx512|avx2|base|scalar` selects the 
 | `utf8_scalar.mlw` | `arm64` | 16 B SWAR ASCII skip + exact RFC 3629 validator | Certified | 3/3 (100%) | 9/9 (100%) | 16 B |
 | `utf8_scalar.mlw` | `wasm32` | 16 B SWAR ASCII skip + exact RFC 3629 validator | Certified | 3/3 (100%) | 9/9 (100%) | 0 B |
 | `utf8_avx2.mlw` | `x86_64(+avx2, +bmi2)` | 128 B/iter YMM ASCII bypass + 256 B/iter Keiser/Lemire 3-LUT | Certified | 3/3 (100%) | 67/67 (100%) | 16 B |
-| `utf8_avx512.mlw` | `x86_64(+avx2, +bmi2, +avx512f, +avx512bw, +avx512vl)` | 512 B/iter ZMM ASCII preamble + adaptive 64 B / 256 B pure-ZMM 5-LUT Keiser/Lemire + masked 1..63 B tail | Certified | 3/3 (100%) | 62/62 (100%) | 16 B |
+| `utf8_avx512.mlw` | `x86_64(+avx2, +bmi2, +avx512f, +avx512bw, +avx512vl, +avx512vbmi)` | Leaf 1..64 B opmask+`vpermb` entry + 512 B/iter `vpmovb2m` ASCII preamble + 512 B/iter branchless VBMI 2-byte (`vpermb`) & full 1..4-byte `ffutf` (`vpermb`) bursts + `vpermi2b` masked tail | Certified | 4/4 (100%) | 135/135 (100%) | 8 B |
 | `utf8_arm64.mlw` | `arm64` (ELF64 & Mach-O64) | 256 B/iter NEON ASCII fast-path + leaf 64 B/iter NEON `ext`+`tbl` Keiser/Lemire (with 16 B stack scratch from `api.c`) | Certified | 11/11 (100%) | 92/92 (100%) | 48 B |
 
-> **Note on AVX-512 VBMI/VBMI2:** Today's `utf8_avx512.mlw` targets baseline AVX-512F/BW/VL (without `vpermb`, `vpmovb2m`, or `valignd`). On non-ASCII text, it implements Keiser/Lemire in pure 512-bit ZMM using overlapping loads and 5 `vpshufb` LUTs. An `avx512vbmi2` tier can be added alongside it once those instructions land in Mallow's ISA.
+> **CPUID Dispatch (`MW_VBMI`):** `utf8_avx512.mlw` requires AVX-512 VBMI (`vpermb`, `vpermi2b`, `vpmovb2m`, `vpcmpgtb -> k`, `kmovq`). `utf8_pack_dispatch.c` checks CPUID leaf 7 ECX bit 1 (`MW_VBMI`) alongside AVX-512F/BW/VL and falls back cleanly to `avx2` or `scalar` on CPUs without VBMI.
 
 ## Building, Packing & Verification
 
@@ -83,22 +83,22 @@ taskset -c 0 ./bench_utf8_simdutf
 
 ### AMD Ryzen 9 9950X3D (Linux x86_64, `taskset -c 0`)
 
-`simdutf` selects `icelake` (AVX-512 VBMI/VBMI2 with `vpermb`, `vpmovb2m`, `valignd`). Mallow uses AVX-512F/BW/VL (without VBMI/VBMI2).
+Both `simdutf` (`icelake`) and Mallow (`avx512` with `+avx512vbmi`) use 512-bit AVX-512 VBMI (`vpermb`, `vpermi2b`, `vpmovb2m`, opmasks). (`simdutf` also uses `vpsubusb` and `vpternlogd` in its dense 3/4-byte loop.)
 
-| Dataset | Size | Mallow `scalar` | Mallow `avx2` | Mallow `avx512` | `simdutf` (`icelake`) | `avx512 / simdutf` |
+| Dataset | Size | Mallow `scalar` | Mallow `avx2` | Mallow `avx512` (VBMI) | `simdutf` (`icelake`) | `avx512 / simdutf` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Pure ASCII | 64 B | 23.36 GB/s | 28.57 GB/s | **34.27 GB/s** | 42.87 GB/s | 0.80x |
-| Pure ASCII | 4 KB | 37.15 GB/s | 217.52 GB/s | **578.92 GB/s** | 504.73 GB/s | **1.15x** |
-| Pure ASCII | 1 MB | 42.51 GB/s | 163.40 GB/s | **208.57 GB/s** | 199.60 GB/s | **1.04x** |
-| Pure ASCII | 16 MB | 41.90 GB/s | 135.21 GB/s | **159.92 GB/s** | 161.67 GB/s | **0.99x** |
-| Western European (~95% ASCII) | 64 B | 2.36 GB/s | 17.81 GB/s | **18.71 GB/s** | 33.27 GB/s | 0.56x |
-| Western European (~95% ASCII) | 4 KB | 4.44 GB/s | 37.18 GB/s | **60.64 GB/s** | 137.04 GB/s | 0.44x |
-| Western European (~95% ASCII) | 1 MB | 4.63 GB/s | 38.27 GB/s | **58.98 GB/s** | 103.29 GB/s | 0.57x |
-| Western European (~95% ASCII) | 16 MB | 4.61 GB/s | 38.05 GB/s | **61.20 GB/s** | 121.48 GB/s | 0.50x |
-| Dense CJK/Emoji (0% ASCII) | 64 B | 2.98 GB/s | 17.21 GB/s | **18.34 GB/s** | 17.81 GB/s | **1.03x** |
-| Dense CJK/Emoji (0% ASCII) | 4 KB | 2.86 GB/s | 38.01 GB/s | **61.45 GB/s** | 80.50 GB/s | 0.76x |
-| Dense CJK/Emoji (0% ASCII) | 1 MB | 3.43 GB/s | 38.26 GB/s | **61.03 GB/s** | 69.24 GB/s | **0.88x** |
-| Dense CJK/Emoji (0% ASCII) | 16 MB | 2.82 GB/s | 37.29 GB/s | **59.63 GB/s** | 72.94 GB/s | 0.82x |
+| Pure ASCII | 64 B | 21.29 GB/s | 34.85 GB/s | **66.33 GB/s** | 43.25 GB/s | **1.53x** |
+| Pure ASCII | 4 KB | 38.32 GB/s | 243.89 GB/s | **550.61 GB/s** | 461.17 GB/s | **1.19x** |
+| Pure ASCII | 1 MB | 43.22 GB/s | 133.81 GB/s | **183.45 GB/s** | 193.53 GB/s | **0.95x** |
+| Pure ASCII | 16 MB | 41.75 GB/s | 107.00 GB/s | **161.39 GB/s** | 164.18 GB/s | **0.98x** |
+| Western European (~95% ASCII) | 64 B | 3.30 GB/s | 19.23 GB/s | **40.48 GB/s** | 33.58 GB/s | **1.21x** |
+| Western European (~95% ASCII) | 4 KB | 7.86 GB/s | 38.72 GB/s | **125.71 GB/s** | 138.92 GB/s | **0.90x** |
+| Western European (~95% ASCII) | 1 MB | 7.00 GB/s | 38.88 GB/s | **91.58 GB/s** | 113.44 GB/s | 0.81x |
+| Western European (~95% ASCII) | 16 MB | 7.69 GB/s | 37.33 GB/s | **96.28 GB/s** | 119.08 GB/s | 0.81x |
+| Dense CJK/Emoji (0% ASCII) | 64 B | 2.64 GB/s | 18.52 GB/s | **39.57 GB/s** | 33.28 GB/s | **1.19x** |
+| Dense CJK/Emoji (0% ASCII) | 4 KB | 3.04 GB/s | 38.70 GB/s | **69.79 GB/s** | 82.91 GB/s | 0.84x |
+| Dense CJK/Emoji (0% ASCII) | 1 MB | 2.91 GB/s | 38.85 GB/s | **61.08 GB/s** | 74.59 GB/s | 0.82x |
+| Dense CJK/Emoji (0% ASCII) | 16 MB | 2.80 GB/s | 37.38 GB/s | **65.92 GB/s** | 71.75 GB/s | **0.92x** |
 
 ### Apple M4 Pro (macOS ARM64 Mach-O)
 
@@ -119,4 +119,4 @@ taskset -c 0 ./bench_utf8_simdutf
 | Dense CJK/Emoji (0% ASCII) | 1 MB | 1.57 GB/s | **17.81 GB/s** | 21.16 GB/s | **0.84x** |
 | Dense CJK/Emoji (0% ASCII) | 16 MB | 1.55 GB/s | **17.81 GB/s** | 20.73 GB/s | **0.86x** |
 
-*Analysis:* On Pure ASCII, Mallow matches or beats `simdutf` on both Ryzen 9 9950X3D (**578.9 GB/s**, `1.15x` at 4 KB) and Apple M4 Pro (**129.1 GB/s**, `0.99x` at 4 KB). On Dense CJK/Emoji, Mallow reaches `0.76x–0.88x` of `simdutf:icelake` without VBMI `vpermb`/`valignd` and `0.84x–0.87x` of `simdutf:arm64`. The Western European (~95% ASCII) delta (`0.44x–0.57x`) is directly explained by single-instruction per-block ASCII test instructions (`vpmovb2m` on AVX-512BW and `umaxv`+`fmov` on ARM64) that are not yet in Mallow's safe ISA.
+*Analysis:* With AVX-512 VBMI + opmask (`vpermb`, `vpermi2b`, `vpmovb2m`, `vpcmpgtb -> k`), Mallow beats `simdutf` (`icelake`) on Ryzen 9 9950X3D across **every 64 B workload** (**66.3 GB/s / 1.53x** Pure ASCII, **40.5 GB/s / 1.21x** Western European, **39.6 GB/s / 1.19x** Dense CJK/Emoji) as well as **4 KB Pure ASCII** (**550.6 GB/s / 1.19x**), and matches L2/L3 bandwidth on 1–16 MB Pure ASCII (`0.95x–0.98x`). Upgrading Western European to the 9-op branchless `vpermb` 2-byte burst more than doubles S2 throughput (`60.6 → 125.7 GB/s`, `0.90x` at 4 KB, `0.81x` at 1–16 MB), and Dense CJK/Emoji reaches `0.82x–0.92x` (`69.8 GB/s` 4 KB, `65.9 GB/s` 16 MB) — the small remaining dense delta reflects `simdutf` using 512-bit `vpsubusb` + `vpternlogd` (12 ops/64 B vs Mallow's 18-op `ffutf` without `vpsubusb`/`vpternlogd`). On Apple M4 Pro, Mallow reaches `0.91x–1.14x` on Pure ASCII and `0.84x–0.87x` on Dense CJK/Emoji, with Western European (`0.43x–0.49x`) reflecting `umaxv`+`fmov` not yet in Mallow's safe ARM64 ISA.

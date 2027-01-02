@@ -6,7 +6,7 @@ If LLVM emits the same instructions in the same order, you tie. Keep the origina
 
 LLVM can pick a worse schedule or miscompile a loop. Neither Rust's `unsafe` nor a C intrinsic proves you own the 64 bytes you just loaded. [Take the mask off one load](../README.md#try-to-break-it) and the output can still be perfect. Mallow refuses to write the object.
 
-Keep the [Rust, C or Blood app](../examples/interop/README.md). Pick the instructions for one loop. Time the app.
+Keep the [Rust, C or Blood app](../examples/interop/README.md). Pick the instructions for one loop. Time the app. [Compare Mallow with other languages and verification tools](comparison.md).
 
 ## Do I have to install Lean 4 to run Mallow?
 
@@ -64,7 +64,7 @@ For one cold search, stay on the CPU. [`bgrep`](../benchmarks/bgrep/README.md#cu
 
 With 48.01 MiB already in RTX 5070 Ti VRAM, an absent search took **0.104 ms** against **2.241 ms** on warm Ryzen 9 9950X3D AVX-512. **21.58×** for that search. **0 bytes different** over 200 interleaved queries.
 
-[One source file](../skills/mallow/examples/gpu_add.mlw) builds for all four formats. They share [global and shared-memory race checks](../lean/MallowCert/Core/RaceFree.lean). [Drop a barrier here](../benchmarks/ptx_pingpong/README.md#the-three-kernels--exact-lean-verdicts) and Lean reports a write race before you get any PTX. SPIR-V, Metal and WGSL take a [smaller subset](../skills/mallow/references/targets.md#portable-gpu-subset). Lean checks [PTX text](../lean/MallowCert/PtxAudit.lean), SPIR-V bytes or shader source. You trust the downstream compiler and driver.
+[One source file](../skills/mallow/examples/gpu_add.mlw) builds for all four formats. They share [global and shared-memory race checks](../lean/MallowCert/Core/RaceFree.lean). [Drop a barrier here](../benchmarks/ptx_pingpong/README.md#static-race-checks) and Lean reports a write race before you get any PTX. SPIR-V, Metal and WGSL take a [smaller subset](../skills/mallow/references/targets.md#portable-gpu-subset). Lean checks [PTX text](../lean/MallowCert/PtxAudit.lean), SPIR-V bytes or shader source. You trust the downstream compiler and driver.
 
 ## What about Spectre and constant-time code?
 

@@ -19,7 +19,7 @@ Put the [**prebuilt v0.1.0 binary from GitHub Releases**](https://github.com/fut
 
 From a clone, [`bash scripts/install.sh`](scripts/install.sh) checks the archive’s SHA-256 and installs the binary and both skills under `~/.local`.
 
-[Get started](#get-started) · [FAQ](docs/faq.md) · [Try to break it](#try-to-break-it)
+[Get started](#get-started) · [FAQ](docs/faq.md) · [Comparison](docs/comparison.md) · [Try to break it](#try-to-break-it)
 
 ## Keep your program
 

@@ -4,6 +4,7 @@ import itertools
 from pathlib import Path
 import random
 import shlex
+import struct
 import subprocess
 import sys
 
@@ -52,6 +53,19 @@ def vectors(w):
         yield rng.getrandbits(64),rng.getrandbits(w),rng.getrandbits(w)
 
 
+def x86_unsigned_cases(w):
+    # Round finite inputs to the source width. In f32, both 2**k - 1
+    # cases round up. Supply NaNs as raw words to preserve signaling bits.
+    fmt, inf, quiet = (">f", 0x7f800000, 1 << 22) if w == 32 else (">d", 0x7ff0000000000000, 1 << 51)
+    sign = 1 << (w - 1)
+    for x in [0., -0., -1., -2., -0.5, 1.5, 2**31-1, 2**31, 2**32-1, 2**32,
+              2**32+1024, -2**63, 2**63, 2**64]:
+        yield w, int.from_bytes(struct.pack(fmt, x), 'big'), 0, 0
+    for bits in [inf, inf | quiet | 1, inf | 1]:
+        yield w, bits, 0, 0
+        yield w, sign | bits, 0, 0
+
+
 def columns(profile):
     arith = 'add sub mul div sqrt fma'.split()
     names = ['neg','abs'] + (arith[:-1] if profile == 'wasm' else arith)
@@ -64,7 +78,11 @@ def columns(profile):
     return names
 
 
-def compare(profile, cmd, vectors, data):
+def compare(profile, cmd, vectors):
+    if profile == 'x86':
+        vectors = vectors + [row for w in (32, 64) for row in x86_unsigned_cases(w)]
+    data = ''.join(' '.join(map(str,row))+'\n' for row in vectors).encode()
+
     def rows(command):
         result = subprocess.run(command, input=data, stdout=subprocess.PIPE, check=True)
         return result.stdout.splitlines()
@@ -98,6 +116,5 @@ commands = {
     'ftz': ['python3','gpu.py','ftz'],
 }
 cases = [(w,*v) for w in [32,64] for v in vectors(w)]
-data = ''.join(' '.join(map(str,row))+'\n' for row in cases).encode()
-failed = [p for p in sys.argv[1:] or commands if compare(p, commands[p], cases, data)]
+failed = [p for p in sys.argv[1:] or commands if compare(p, commands[p], cases)]
 sys.exit(bool(failed))

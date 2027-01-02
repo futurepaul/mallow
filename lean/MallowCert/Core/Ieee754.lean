@@ -456,8 +456,20 @@ def convert (g : FpFormat) (p : FpProfile) (m : RoundMode) (a : f.Bits) : g.Bits
 def fromInt (m : RoundMode) (n : Int) :=
   (f.round m ⟨decide (n < 0), n.natAbs, 0⟩).bits
 
-/-- Truncate, then check representability. x86 uses the indefinite integer
-(signed minimum or unsigned maximum). ARM and Wasm trunc_sat clamp, NaN → 0.
+/-- Mallow's SSE2 lowering uses signed CVTT for both unsigned destinations.
+For u32 the final BitVec keeps the low word of the i64 result. For u64 an
+ordered x ≥ 2^63 selects CVTT(x - 2^63) with its high bit flipped. The
+subtraction is exact below 2^64, and above that range CVTT is indefinite.
+Adding 2^63 flips the bit in both cases (nonnegative result or signed min). -/
+private def x86Trunc (w : Nat) (isSigned : Bool) (x : f.Bits) (n : Int) : Int :=
+  let bound : Int := if isSigned then 2^(w-1) else 2^63
+  let cvtt := fun (m : Int) =>
+    if !f.isFinite x || m < -bound || m ≥ bound then -bound else m
+  if !isSigned && w == 64 && !f.isNaN x && !f.sign x && (f.isInf x || n ≥ bound) then
+    cvtt (n - bound) + bound
+  else cvtt n
+
+/-- Truncate toward zero. ARM and Wasm trunc_sat clamp, NaN → 0.
 PTX clamps but has width-dependent NaN sentinels. -/
 def trunc (p : FpProfile) (w : Nat) (isSigned : Bool) (a : f.Bits) : BitVec w :=
   let x := f.input p a
@@ -467,15 +479,14 @@ def trunc (p : FpProfile) (w : Nat) (isSigned : Bool) (a : f.Bits) : BitVec w :=
   let bound : Int := 2^(w - isSigned.toNat)
   let lo := if isSigned then -bound else 0
   let hi := bound - 1
-  let indefinite := if isSigned then lo else hi
-  let val := if f.isNaN x then
-      match p.intRule with
-      | .indefinite => indefinite
-      | .saturate => 0
-      | .ptx => if w == 32 && f == binary32 then 0 else 2^(w-1)
-    else if f.isInf x || n < lo || n > hi then
-      if p.intRule == .indefinite then indefinite else if v.sign then lo else hi
-    else n
+  let val := match p.intRule with
+    | .indefinite => f.x86Trunc w isSigned x n
+    | .saturate | .ptx =>
+      if f.isNaN x then
+        if p.intRule == .saturate || (w == 32 && f == binary32) then 0 else 2^(w-1)
+      else if f.isInf x || n < lo || n > hi then
+        if v.sign then lo else hi
+      else n
   BitVec.ofInt w val
 
 end FpFormat

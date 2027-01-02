@@ -1,9 +1,10 @@
 # Binary32 and binary64 hardware checks
 
 Run from the repository root with Python 3.10+, the project Lean toolchain,
-Clang, Node, an x86 CPU with FMA and AVX-512F (unsigned conversions), an
+Clang, Node, an x86 CPU with FMA and AVX-512F (unsigned integer to float), an
 NVIDIA GPU with a CUDA driver, and an Apple Silicon host reachable by
-`ssh mac`. Set `BLOOD_CC` to select the local Clang executable.
+`ssh mac`. Set `BLOOD_CC` to select the local Clang executable. The x86 run
+uses `target/mallow` from `scripts/build.sh` or the absolute path in `MALLOW`.
 
 ```sh
 (cd lean && lake build Ieee754Audit)
@@ -37,16 +38,24 @@ where rounding applies, except truncations.
 
 ## Measured results
 
-Each run used 8,586 binary32 and 8,612 binary64 triples. Each width includes
+All runs share 8,586 binary32 and 8,612 binary64 triples. Each width includes
 the Cartesian product of 60 signed corner encodings, all triples from eight
 exceptional or ordinary operands, cancellation and halfway cases, integer
 boundaries, and 4,096 random triples seeded by `7542019 + width`. Additional
 cases target narrowing, tininess, and the first Cinema sRGB Horner step.
 Counts include repeated operands and comparison and flag results.
 
+The x86 run adds 20 triples per width for unsigned truncation, including
+infinities, both signs of quiet and signaling NaNs, and integer boundaries.
+The binary32 inputs for 2³¹ − 1 and 2³² − 1 round up to 2³¹ and 2³².
+For all 17,238 triples the `toU32` and `toU64` columns call the four exports
+in [scalar.mlw](../scalar_float/scalar.mlw). The runner builds the baseline
+x86-64 object and requires translation validation for each export. These
+34,476 checks compare the actual return bits with Lean.
+
 | Target | Profile | Results | Differing bits |
 | --- | --- | ---: | ---: |
-| Ryzen 9 9950X3D, Clang 23.1.8 | x86SseProfile | 722,316 | 0 |
+| Ryzen 9 9950X3D, Clang 23.1.5 | x86SseProfile | 723,996 | 0 |
 | Apple M4 Pro, Apple Clang 21 | arm64DefaultProfile plus minNum and DN | 894,296 | 0 |
 | Node 26.13.0, x86 Liftoff | wasm32Profile | 378,356 | 0 |
 | RTX 5070 Ti, driver 620.85.02 | ptxRnProfile | 395,554 | 0 |
@@ -63,7 +72,12 @@ The harness compares the actual bits without replacing or masking NaNs.
   addend in the destination. Invalid operations without a NaN operand give
   a negative quiet NaN. Min/max return the second operand for a zero tie
   or unordered pair, even when that operand is a signaling NaN. Invalid
-  truncations give signed minimum or unsigned maximum.
+  signed truncations give the signed minimum. Mallow's SSE2 `u32` takes the
+  low 32 bits of a signed 64-bit truncation. For `u64`, ordered inputs at
+  least 2⁶³ use signed truncation after subtracting 2⁶³, then flip the high
+  bit. Other inputs use the signed 64-bit result directly. Thus NaNs and
+  negative infinity yield (0, 2⁶³) for (`u32`, `u64`), positive infinity
+  yields (0, 0), and −2 yields (2³² − 2, 2⁶⁴ − 2).
 * **ARM** with FPCR zero prioritizes signaling NaNs, then quiet NaNs.
   FMADD searches addend, first factor, second factor within each class.
   Zero times infinity with a quiet NaN addend gives the default positive

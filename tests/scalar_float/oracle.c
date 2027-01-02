@@ -64,6 +64,16 @@ int main(void) {
     assert(i32_f32(-123.75f) == -123 && i32_f64(-123.75) == -123);
     assert(i64_f32(-123.75f) == -123 && i64_f64(-123.75) == -123);
     assert(u32_f32(0x1.fffffep31f) == 4294967040u && u32_f64(4294967295.25) == UINT32_MAX);
+#ifdef __x86_64__
+    // Raw SSE2 results outside the C unsigned cast domain, also on +avx2.
+    const uint64_t high = UINT64_C(1) << 63;
+    assert(u32_f32(from32(0x7fc01234)) == 0 && u32_f64(from64(0xfff0000000000001)) == 0);
+    assert(u64_f32(from32(0x7f801234)) == high && u64_f64(from64(0xfff8000000001234)) == high);
+    assert(u32_f32(-2.0f) == UINT32_MAX-1 && u64_f64(-2.0) == UINT64_MAX-1);
+    assert(u32_f32(0x1p32f) == 0 && u32_f64(0x1p32 + 1) == 1);
+    assert(u64_f32(0x1p64f) == 0 && u64_f64(0x1p64) == 0);
+    assert(u64_f32(from32(0x7f800000)) == 0 && u64_f64(from64(0xfff0000000000000)) == high);
+#endif
     assert(wide(0.1f) == (double)0.1f && narrow(0.1) == 0.1f);
     assert(ten64(1,2,3,4,5,6,7,8,9,10) == 35 && call64(2,3) == 20);
     double dx[] = {5, 2.5}, dy[] = {33, 0};

@@ -64,6 +64,13 @@ run_cmd do
 #guard f32ToF64 x86SseProfile 1 == 0x36a0000000000000
 #guard f64ToF32 ptxFtzProfile .rne 0x380fffffe0000001 == 0
 #guard i32ToF32 .rne 0xffffffff == 0xbf800000 && u64ToF64 .rne 0xffffffffffffffff == 0x43f0000000000000
-#guard f32ToU32 x86SseProfile 0x7fc00000 == 0xffffffff
+#guard f32ToU32 x86SseProfile 0x7fc00000 == 0
+#guard f64ToU32 x86SseProfile 0x41f0000000100000 == 1  -- 2^32 + 1
+#guard f32ToU64 x86SseProfile 0xc0000000 == 0xfffffffffffffffe  -- -2
+#guard f64ToU64 x86SseProfile 0xfff0000000000001 == 0x8000000000000000
+#guard f32ToU64 x86SseProfile 0x7f800000 == 0
+#guard f64ToU64 x86SseProfile 0x43efffffffffffff == 0xfffffffffffff800
+#guard f64ToU64 x86SseProfile 0x43f0000000000000 == 0
+#guard f64ToU32 arm64DefaultProfile 0x41f0000000100000 == 0xffffffff
 #guard f64ToI64 wasm32Profile 0xfff8000000000000 == 0
 #guard f64ToU64 ptxRnProfile 0x7ff8000000000000 == 0x8000000000000000

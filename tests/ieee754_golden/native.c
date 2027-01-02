@@ -38,15 +38,19 @@ typedef union { uint64_t u; double f; } F64;
 #define SIGNED_FROM "scvtf"
 #define UNSIGNED_FROM "ucvtf"
 #define SIGNED_TO "fcvtzs"
-#define UNSIGNED_TO "fcvtzu"
+#define TO_U32(N) TO("fcvtzu",W,uint32_t)
+#define TO_U64(N) TO("fcvtzu",X,uint64_t)
 #else
 #define SIGNED_FROM "cvtsi"
 #define UNSIGNED_FROM "cvtusi"
 #define SIGNED_TO "si"
-#define UNSIGNED_TO "usi"
+// Run the baseline SSE2 sequences emitted for scalar.mlw, including on AVX-512 hosts.
+#include "kernel.h"
+#define TO_U32(N) OUT(u32_f##N(x.f))
+#define TO_U64(N) OUT(u64_f##N(x.f))
 #endif
 
-#define RUN(T,F,U,G) do { \
+#define RUN(T,F,U,G,N) do { \
   T x={.u=a}, y={.u=b}, z={.u=c}, r; \
   r.f=-x.f; OUT(r.u); r.f=__builtin_fabs##F(x.f); OUT(r.u); \
   FP(BIN("add")); FP(BIN("sub")); FP(BIN("mul")); FP(BIN("div")); FP(ROOT()); FP(FMA()); \
@@ -55,8 +59,8 @@ typedef union { uint64_t u; double f; } F64;
   U other={.f=(G)x.f}; OUT(other.u); \
   FROM(SIGNED_FROM,W,(uint32_t)a); FROM(UNSIGNED_FROM,W,(uint32_t)a); \
   FROM(SIGNED_FROM,X,(uint64_t)a); FROM(UNSIGNED_FROM,X,(uint64_t)a); \
-  TO(SIGNED_TO,W,uint32_t); TO(UNSIGNED_TO,W,uint32_t); \
-  TO(SIGNED_TO,X,uint64_t); TO(UNSIGNED_TO,X,uint64_t); \
+  TO(SIGNED_TO,W,uint32_t); TO_U32(N); \
+  TO(SIGNED_TO,X,uint64_t); TO_U64(N); \
   EXTRA(); \
   for (int j=0;j<3;j++) { \
     fesetround(modes[j]); FP(BIN("add")); FP(BIN("sub")); FP(BIN("mul")); FP(BIN("div")); FP(ROOT()); FP(FMA()); \
@@ -79,7 +83,7 @@ int main(void) {
 #else
 #define S "ss"
 #endif
-      RUN(F32,f,F64,double);
+      RUN(F32,f,F64,double,32);
 #undef S
     } else {
 #ifdef __aarch64__
@@ -87,7 +91,7 @@ int main(void) {
 #else
 #define S "sd"
 #endif
-      RUN(F64,,F32,float);
+      RUN(F64,,F32,float,64);
     }
   }
   return ferror(stdin) || ferror(stdout);

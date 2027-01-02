@@ -16,7 +16,8 @@ lean_lib MallowCert where
     .one `MallowCert.Wgsl.Object, .one `MallowCert.Wgsl.Ffi,
     .one `MallowCert.Ptx.CfgTvFfi, .one `MallowCert.Core.Ieee754, .one `MallowCert.Core.Guard, .one `MallowCert.X86.Guard,
     .one `MallowCert.Core.IoRingGuard, .one `MallowCert.X86.IoRingGuard,
-    .one `MallowCert.Core.ArithFlags, .one `MallowCert.Core.BailPurity]
+    .one `MallowCert.Core.ArithFlags, .one `MallowCert.Core.BailPurity,
+    .one `MallowCert.Core.WriteWindow]
 
 @[default_target]
 lean_lib Audit where
@@ -130,3 +131,7 @@ lean_lib ArithFlagsAudit where
 @[default_target]
 lean_lib BailPurityAudit where
   roots := #[`MallowCert.Core.BailPurityAudit]
+
+@[default_target]
+lean_lib WriteWindowAudit where
+  roots := #[`MallowCert.Core.WriteWindowAudit]

@@ -46,6 +46,7 @@ def exportCfgTvBlood : String :=
     ("CFG_TV_OP_MAX_U64", opMaxU64),
     ("CFG_TV_X86_OP_LOAD_LAYOUT", x86OpLoadLayout),
     ("CFG_TV_X86_OP_STORE_LAYOUT", x86OpStoreLayout),
+    ("CFG_TV_OP_SIMD", opSimd),
     ("CFG_TV_OP_SIMD_LOAD", opSimdLoad),
     ("CFG_TV_OP_SIMD_STORE", opSimdStore),
     ("CFG_TV_OP_SIMD_FROM_GPR", opSimdFromGpr),

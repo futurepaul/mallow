@@ -638,6 +638,16 @@ def findValidRegion (m : Mem) (addr : BitVec 64) (accessBytes : Nat) (isWrite : 
         match m.regions k with | some r => some (k, r) | none => findValidRegion m addr accessBytes isWrite k
       else findValidRegion m addr accessBytes isWrite k
 
+/-- Little-endian payload for a successful contiguous SIMD request.
+Stack spill storage stays private to the safety projection. -/
+def MachineState.vectorRead (s : MachineState) (m : VecMem) (maxRid : Nat) : Option (BitVec 512) := do
+  guard (m.addr.base != some .rsp)
+  let addr := evalMemAddr s.regs s.mem m.addr
+  let (_,r) ← findValidRegion s.mem addr m.size.bytes false maxRid
+  let off := addr.toNat - r.base.toNat
+  return (List.range m.size.bytes).foldl (fun bits i =>
+    bits ||| ((r.bytes (off+i)).toBitVec.zeroExtend 512 <<< (8*i))) 0
+
 /-- If `rid < maxRid` has `m.canAccess rid addr n isWrite = true`, then `findValidRegion` succeeds! -/
 theorem findValidRegion_isSome {m : Mem} {addr : BitVec 64} {n : Nat} {isWrite : Bool}
     {rid maxRid : Nat} (hlt : rid < maxRid) (hacc : m.canAccess rid addr n isWrite = true) :

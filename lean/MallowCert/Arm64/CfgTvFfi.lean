@@ -525,10 +525,52 @@ private def project (ir : Proc) (live : Array (Std.HashSet Nat)) : Option Proc :
     blocks := blocks.push {b with params, exit := tail}
   return {ir with blocks}
 
+-- Decode the source arrangement independently through the same Lean
+-- instruction table that generates the assembler's accepted forms.
+private def vectorTable : Std.HashMap String VectorOp :=
+  Std.HashMap.ofList (vectorForms.map fun f => (String.intercalate "." (f.name :: f.lanes),f.op))
+
+private def action (key : String) (xs : List Nat) : Option VectorAction := do
+  let vr := fun (i : Nat) => vecRegs[i]?
+  if key == "ldr" then return .load (← vr (← xs.head?))
+  if key == "str" then return .store (← vr (← xs.head?))
+  let d :: n :: rest := xs | failure
+  let d ← vr d
+  let n ← vr n
+  match ← vectorTable[key]?,rest with
+  | .neon .tbl2 arr,[s,m] =>
+    guard (s == (n.code.toNat+1)%32)
+    return .neon .tbl2 arr d n (← vr m)
+  | .neon op arr,[m] => return .neon op arr d n (← vr m)
+  | .moveV arr,[] => return .neon .orr arr d n n
+  | .extract full,[m,k] =>
+    guard (k < (if full then 16 else 8))
+    return .extract full d n (← vr m) (.ofNat 4 k)
+  | .shift .uxtl bits,[] => return .shift .uxtl d n (.ofNat 7 bits)
+  | .shift op bits,[k] =>
+    guard (if op.left then k < bits else 0 < k && k ≤ bits)
+    return .shift op d n (.ofNat 7 (if op.left then bits+k else 2*bits-k))
+  | .crypto2 op,[] => return .crypto2 op d n
+  | .crypto3 op,[m] => return .crypto3 op d n (← vr m)
+  | .vec8 op,[] => return .vec8 op d n
+  | _,_ => failure
+
+private def readSimd (start stop : Nat) : WireDecode (Nat × VectorAction) := do
+  let tail := (← byte).toNat
+  guard (tail ≤ 1 && start + tail < stop)
+  let key ← name
+  let n := (← byte).toNat
+  guard (n ≤ 4)
+  let mut args := []
+  for _ in [:n] do args := (← byte).toNat :: args
+  let some op := action key args.reverse | failure
+  return (stop-tail-1,op)
+
 structure Witness where
   name : String
   ir : Proc
   cert : Cert
+  lanes : LaneRows
 
 private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) : WireDecode Witness := do
   let lo := q.start
@@ -559,6 +601,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
   let args := params.map raw
   let nb ← count 8192
   guard (nb > 0)
+  let mut lanes := []
   let mut pcs := #[]
   let mut blocks := #[]
   for bi in [:nb] do
@@ -584,8 +627,13 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
     for _ in [:(← count 8192)] do
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
+      let first ← byte
+      if first == opSimd then
+        let row ← readSimd prev atPC
+        lanes := row :: lanes
+        ops := .record n row.1 :: ops
       prev := atPC
-      let tag ← byte
+      let tag ← if first == opSimd then byte else pure first
       let mut seq := []
       if tag == opCall then
         let (f,slots,body) ← readCall fmt q.targets ts
@@ -662,12 +710,12 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
         if let some k := literal then
           if !(loc matches some (.imm _)) then hs := (id,.imm k) :: hs
     cuts := cuts.push (Core.CfgTv.Cut.mk starts[bi]! hs)
-  let cert : Cert := ⟨⟨lo,hi,cuts,homes⟩,incoming,q.targets⟩
+  let cert : Cert := ⟨⟨lo,hi,cuts,homes.push (some (.imm 0))⟩,incoming,q.targets⟩
   -- Even the omitted FP slots must be disjoint from surviving GP homes.
   for (f,_) in calls do guard (callApart cert (outgoing q.targets f))
   let targets := q.targets.map fun t =>
     if let some slots := calls[t.name]? then {t with args := slots.reverse} else t
-  return ⟨q.name,ir,{cert with targets}⟩
+  return ⟨q.name,ir,{cert with targets},lanes.reverse⟩
 
 private def readModule (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : WireDecode (List Witness) := do
   guard ((← u32) == armMagic)
@@ -688,7 +736,8 @@ private def readModule (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : WireD
 def decode (tv : ByteArray) (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : Option (List Witness) :=
   ((readModule fmt p o).run ⟨tv,0⟩).map Prod.fst
 
-def valid (o : ObjectSpec) (w : Witness) := checkArm64CfgTv w.ir o.code w.cert
+def valid (o : ObjectSpec) (w : Witness) :=
+  checkLanes o.code w.cert w.lanes && checkArm64CfgTv w.ir o.code w.cert
 
 @[export mw_lean_check_arm64_cfg_tv]
 def status (tv policy cert bytes : ByteArray) : UInt32 :=
@@ -704,7 +753,7 @@ def status (tv policy cert bytes : ByteArray) : UInt32 :=
 theorem status_sound {tv policy cert bytes} (ok : status tv policy cert bytes = 0) :
     ∃ f p o c ws, decodeArm64Policy policy = some (f,p) ∧ decodeArm64Cert cert = some (o,c) ∧
       decode tv f p o = some ws ∧ arm64_checkObject f p c o bytes = true ∧
-      ∀ w ∈ ws, checkArm64CfgTv w.ir o.code w.cert = true := by
+      ∀ w ∈ ws, valid o w = true := by
   unfold status at ok
   split at ok
   · rename_i f p o c hp hc
@@ -734,7 +783,7 @@ theorem status_guarantees {tv policy cert bytes f p o c ws}
   cases hp'; cases hc'
   rw [hw] at hw'
   cases hw'
-  exact arm64_checkObject_cfg_tv_sound file (all w checked)
+  exact arm64_checkObject_cfg_tv_sound file (Bool.and_eq_true_iff.mp (all w checked)).2
 
 @[export mw_lean_explain_arm64_cfg_tv]
 def explain (tv policy cert bytes : ByteArray) : String := Id.run do
@@ -744,6 +793,10 @@ def explain (tv policy cert bytes : ByteArray) : String := Id.run do
   if !arm64_checkObject f p c o bytes then return explainArm64Object policy cert bytes
   for w in ws do
     if valid o w then continue
+    for (pc,row) in w.lanes do
+      if o.code[pc]?.bind vectorView != some row then
+        return s!"ARM64 CFG-TV '{w.name}' PC {pc}: SIMD {repr row} mismatch"
+    if !checkLanes o.code w.cert w.lanes then return s!"ARM64 CFG-TV '{w.name}': unexpected SIMD instruction"
     for b in [:w.ir.blocks.size] do
       if !checkBlock (model emptyImage w.cert) w.ir o.code w.cert.toBlockHomeCert b then
         let pc := (w.cert.cuts[b]?.map (·.pc)).getD 0

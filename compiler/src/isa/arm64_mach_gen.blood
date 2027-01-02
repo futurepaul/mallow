@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Arm64Mach.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
-pub const ARM64_SCHEMA_FINGERPRINT: u64 = 10364608394705075563
+pub const ARM64_SCHEMA_FINGERPRINT: u64 = 18106494821720743344
 
 /// BRK immediate that Lean must prove unreachable.
 pub const ARM64_PROOF_TRAP: u16 = 2
@@ -143,6 +143,7 @@ pub enum Arm64Lanes {
 pub enum Arm64Neon {
     Add
     Sub
+    Cmeq
     Eor
     Orr
     And
@@ -550,6 +551,7 @@ priv fn Arm64Neon.opcode(x: Arm64Neon) -> u32 {
     match x {
         .Add => 0xe208400u32
         .Sub => 0x2e208400u32
+        .Cmeq => 0x2e208c00u32
         .Eor => 0x2e201c00u32
         .Orr => 0xea01c00u32
         .And => 0xe201c00u32
@@ -590,7 +592,7 @@ priv fn Arm64Neon.tagBits(op: Arm64Neon, a: Arm64Lanes) -> u32 {
 
 pub fn Arm64Neon.valid(op: Arm64Neon, a: Arm64Lanes) -> bool {
     match op {
-        .Add | .Sub | .Zip1 | .Zip2 | .Uzp1 | .Uzp2 | .Trn1 | .Trn2 | .Uqadd | .Uqsub | .Cmhi => true
+        .Add | .Sub | .Cmeq | .Zip1 | .Zip2 | .Uzp1 | .Uzp2 | .Trn1 | .Trn2 | .Uqadd | .Uqsub | .Cmhi => true
         .Eor | .Orr | .And | .Tbl | .Tbl2 | .Bsl | .Udot | .Usdot => (Arm64Lanes.bits(a) == 8u32)
         .Fadd | .Fmin | .Fmax | .Fmul | .Fmla => (a == Arm64Lanes.S4)
         .Umull | .Umlal | .Umlsl | .Smlal => !Arm64Lanes.full(a)
@@ -622,9 +624,9 @@ priv fn Arm64Lanes.widen(x: Arm64Lanes) -> Arm64Lanes {
 
 pub fn Arm64Neon.dst(op: Arm64Neon, a: Arm64Lanes) -> Arm64Lanes {
     match op {
-        .Add | .Sub | .Eor | .Orr | .And | .Fadd | .Fmin | .Fmax | .Fmul | .Fmla | .Tbl | .Tbl2 | .Zip1
-        | .Zip2 | .Uzp1 | .Uzp2 | .Trn1 | .Trn2 | .Sqrdmulh | .Urhadd | .Uqadd | .Uqsub | .Uabd | .Umin
-        | .Umax | .Cmhi | .Bsl => a
+        .Add | .Sub | .Cmeq | .Eor | .Orr | .And | .Fadd | .Fmin | .Fmax | .Fmul | .Fmla | .Tbl | .Tbl2
+        | .Zip1 | .Zip2 | .Uzp1 | .Uzp2 | .Trn1 | .Trn2 | .Sqrdmulh | .Urhadd | .Uqadd | .Uqsub | .Uabd
+        | .Umin | .Umax | .Cmhi | .Bsl => a
         .Umull | .Umull2 | .Umlal | .Umlsl | .Smlal => Arm64Lanes.widen(a)
         .Udot | .Usdot => (if Arm64Lanes.full(a) { Arm64Lanes.S4 } else { Arm64Lanes.S2 })
     }
@@ -925,9 +927,10 @@ pub struct Arm64VectorSpec {
 
 pub fn arm64_vector_spec(name: str) -> Option<Arm64VectorSpec> {
     match name {
-        "add" | "sub" | "eor" | "orr" | "and" | "fadd" | "fmin" | "fmax" | "fmul" | "tbl" | "zip1"
-        | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2" | "umull" | "umull2" | "sqrdmulh" | "urhadd"
-        | "uqadd" | "uqsub" | "uabd" | "umin" | "umax" | "cmhi" | "sqrshrun" | "shl" | "ushr" | "sshr" => .Some(Arm64VectorSpec { count: 3, reads_dst: false, feature: "" })
+        "add" | "sub" | "cmeq" | "eor" | "orr" | "and" | "fadd" | "fmin" | "fmax" | "fmul" | "tbl"
+        | "zip1" | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2" | "umull" | "umull2" | "sqrdmulh"
+        | "urhadd" | "uqadd" | "uqsub" | "uabd" | "umin" | "umax" | "cmhi" | "sqrshrun" | "shl"
+        | "ushr" | "sshr" => .Some(Arm64VectorSpec { count: 3, reads_dst: false, feature: "" })
         "fmla" | "umlal" | "umlsl" | "smlal" | "bsl" | "sqrshrun2" | "sli" | "sri" => .Some(Arm64VectorSpec { count: 3, reads_dst: true, feature: "" })
         "udot" => .Some(Arm64VectorSpec { count: 3, reads_dst: true, feature: "dotprod" })
         "usdot" => .Some(Arm64VectorSpec { count: 3, reads_dst: true, feature: "i8mm" })
@@ -966,6 +969,13 @@ pub fn arm64_vector_form(key: str) -> Option<Arm64VectorOp> {
         "sub.8h.8h.8h" => .Some(.Neon { op: .Sub, arr: .H8 })
         "sub.4s.4s.4s" => .Some(.Neon { op: .Sub, arr: .S4 })
         "sub.2d.2d.2d" => .Some(.Neon { op: .Sub, arr: .D2 })
+        "cmeq.8b.8b.8b" => .Some(.Neon { op: .Cmeq, arr: .B8 })
+        "cmeq.4h.4h.4h" => .Some(.Neon { op: .Cmeq, arr: .H4 })
+        "cmeq.2s.2s.2s" => .Some(.Neon { op: .Cmeq, arr: .S2 })
+        "cmeq.16b.16b.16b" => .Some(.Neon { op: .Cmeq, arr: .B16 })
+        "cmeq.8h.8h.8h" => .Some(.Neon { op: .Cmeq, arr: .H8 })
+        "cmeq.4s.4s.4s" => .Some(.Neon { op: .Cmeq, arr: .S4 })
+        "cmeq.2d.2d.2d" => .Some(.Neon { op: .Cmeq, arr: .D2 })
         "eor.8b.8b.8b" => .Some(.Neon { op: .Eor, arr: .B8 })
         "eor.16b.16b.16b" => .Some(.Neon { op: .Eor, arr: .B16 })
         "orr.8b.8b.8b" => .Some(.Neon { op: .Orr, arr: .B8 })
@@ -1257,6 +1267,7 @@ pub fn Arm64Neon.name(x: Arm64Neon) -> str {
     match x {
         .Add => "add"
         .Sub => "sub"
+        .Cmeq => "cmeq"
         .Eor => "eor"
         .Orr => "orr"
         .And => "and"

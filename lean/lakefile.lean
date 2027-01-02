@@ -8,7 +8,7 @@ package «mallow-cert» where
 @[default_target]
 lean_lib MallowCert where
   -- The audit depends on the elaborator. Keep it out of the embedded archive.
-  globs := #[.one `MallowCert, .one `MallowCert.Spec, .one `MallowCert.Spirv.Mach, .one `MallowCert.Spirv.Machine,
+  globs := #[.one `MallowCert, .one `MallowCert.Core.Simd, .one `MallowCert.Spec, .one `MallowCert.Spirv.Mach, .one `MallowCert.Spirv.Machine,
     .one `MallowCert.Spirv.Certify, .one `MallowCert.Spirv.Object, .one `MallowCert.Spirv.Ffi,
     .one `MallowCert.Metal.Mach, .one `MallowCert.Metal.Machine, .one `MallowCert.Metal.Certify,
     .one `MallowCert.Metal.Object, .one `MallowCert.Metal.Ffi,
@@ -51,6 +51,10 @@ lean_lib LangAudit where
 @[default_target]
 lean_lib X86CfgTvAudit where
   roots := #[`MallowCert.X86.CfgTvAudit]
+
+@[default_target]
+lean_lib SimdAudit where
+  roots := #[`MallowCert.Core.SimdAudit]
 
 @[default_target]
 lean_lib CoreAudit where

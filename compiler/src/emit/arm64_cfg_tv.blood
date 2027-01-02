@@ -367,6 +367,72 @@ priv fn cfg_edge(mut out: Vec<u8>, pr: mallow.ir.IrProc, e: mallow.ir.IrEdge) fa
     }
 }
 
+// Keep the source form (including every arrangement and immediate).
+// The scratch registers for spilled Q operands are fixed by the ABI of
+// the lowering pass. The PC check still has to find the requested operation.
+priv fn cfg_q_home(pr: mallow.ir.IrProc, code: Arm64Code, operand: str) -> Arm64Home fails { ElfEmitError } {
+    let key = operand.split(".")[0]
+    let parts = key.split("#")
+    if parts.len() == 2 {
+        let id: Option<u32> = try std.num.parse_u32(parts[1])
+        if id is .Some(i) && i.to_u64() < pr.vals.len() && pr.vals[i.to_u64()].name == key {
+            return code.homes[i.to_u64()].primary
+        }
+    }
+    fail ElfEmitError { message: "ARM64 CFG-TV unknown vector '$key'" }
+}
+
+priv fn cfg_neon(mut out: Vec<u8>, pr: mallow.ir.IrProc, code: Arm64Code, op: mallow.ir.IrOp) fails { ElfEmitError } {
+    match op {
+        .SimdLoad { dst_vec: key, .. } | .SimdStore { src_vec: key, .. } => {
+            let h = cfg_q_home(pr, code, key)?
+            let store = op is .SimdStore { .. }
+            out.push(CFG_TV_OP_SIMD)
+            out.push(if !store && h is .FrameSlot(_) { 1 } else { 0 })
+            cfg_name(mut out, if store { "str" } else { "ldr" })
+            out.push(1)
+            out.push(arm64_fp_target(h).code().to_u8())
+        }
+        .SimdPure { mnemonic, operands } => {
+            let dst = cfg_q_home(pr, code, operands[0])?
+            let key = mnemonic.clone()
+            let args: Vec<u8> = []
+            for i in 0..operands.len() {
+                let arg = operands[i]
+                key.push(".")
+                if arg.starts_with("#") {
+                    key.push("#")
+                    let imm: Option<u8> = try std.num.parse_u8(arg[1..])
+                    let .Some(k) = imm else { fail ElfEmitError { message: "ARM64 CFG-TV bad immediate '$arg'" } }
+                    args.push(k)
+                } else {
+                    let parts = arg.split(".")
+                    if parts.len() == 2 { key.push(parts[1]) }
+                    let h = cfg_q_home(pr, code, arg)?
+                    args.push(if h is .FpReg(r) { r.code().to_u8() } else if i == 0 { 16 } else if i == 1 { 17 } else { 18 })
+                }
+            }
+            if key == "mov.16b.16b" {
+                // A coalesced move, or a spill/reload with no ORR.
+                if !(dst is .FpReg(_)) || !(cfg_q_home(pr, code, operands[1])? is .FpReg(_)) || args[0] == args[1] { return }
+            }
+            if mnemonic == "tbl" && args.len() == 4 {
+                if !(cfg_q_home(pr, code, operands[1])? is .FpReg(_)) || !(cfg_q_home(pr, code, operands[2])? is .FpReg(_))
+                    || (args[1] + 1) % 32 != args[2] {
+                    args[1] = 16
+                    args[2] = 17
+                }
+            }
+            out.push(CFG_TV_OP_SIMD)
+            out.push(if dst is .FrameSlot(_) { 1 } else { 0 })
+            cfg_name(mut out, key)
+            out.push(args.len().to_u8())
+            for a in args { out.push(a) }
+        }
+        _ => {}
+    }
+}
+
 priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc,
     name: str, code: Arm64Code, scope: Option<ArmScope>, mi: u64 = 0) fails { ElfEmitError } {
     let (reason, why) = cfg_reason(pr)
@@ -421,6 +487,7 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
                 out.push(CFG_TV_OP_NOP)
                 continue
             }
+            cfg_neon(mut out, pr, code, op)?
             cfg_op(mut out, idx, pr, op, scope, mi)?
             if op is .Return { value } { returned = .Some(value) }
         }

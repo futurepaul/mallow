@@ -1,0 +1,51 @@
+namespace mallow.emit
+
+test "arm64 CFG-TV rejects integer SIMD opcode and operand mutations with fresh safety on both ABIs" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            export proc probe(p:mut slice<u8>) {
+                if p.len >= 32 {
+                    lease a:v128;
+                    lease b:v128;
+                    ldr a, [p.ptr];
+                    ldr b, [p.ptr, #16];
+                    add a.16b, a.16b, b.16b;
+                    cmeq b.16b, b.16b, a.16b;
+                    orr a.16b, a.16b, b.16b;
+                    str a, [p.ptr];
+                }
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, original, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 1 && cfg.skipped_procs == 0
+            check_arm64_artifact(policy, cert, original, cfg)?
+            for k in 0..4 {
+                let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), fmt is .MachO64)
+                let changed = false
+                for i in 0..code.insns.len() {
+                    let .Neon { op, arr, d, n, m } = code.insns[i].clone() else { continue }
+                    if k == 0 && op is .Add {
+                        code.insns[i] = .Neon { op: .Sub, arr, d, n, m }
+                    } else if k == 1 && op is .Cmeq {
+                        code.insns[i] = .Neon { op: .Eor, arr, d, n, m }
+                    } else if k >= 2 && op is .Orr && n != m {
+                        code.insns[i] = if k == 2 { .Neon { op: .And, arr, d, n, m } }
+                            else { .Neon { op, arr, d, n, m: n } }
+                    } else { continue }
+                    changed = true
+                    break
+                }
+                assert changed
+                let bad = arm_matrix(code)?
+                let wire = arm_certificate(bad)?
+                let file = arm_image(bad, fmt)?
+                assert file != original
+                assert mallow.verify.check_arm64_object_inproc(policy, wire, file) is .Ok
+                assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, wire, file) is .Rejected
+            }
+        }
+    }
+}

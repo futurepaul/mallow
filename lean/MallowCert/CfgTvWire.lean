@@ -57,6 +57,9 @@ def x86MaxWords : UInt32 := 256
 @[match_pattern] def x86OpRound : UInt8 := 35
 @[match_pattern] def x86OpTrunc : UInt8 := 36
 
+-- Prefix on a native operation. The ordinary scalar projection follows.
+@[match_pattern] def opSimd : UInt8 := 37
+
 -- The same byte may name different operations in different formats.
 @[match_pattern] def armOpFloat : UInt8 := 28
 @[match_pattern] def wasmOpFloat : UInt8 := 21

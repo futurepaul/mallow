@@ -396,6 +396,42 @@ priv fn x86_cfg_patch_count(mut out: Vec<u8>, pos: u64, count: u32) {
     for i in 0..4 { out[pos + i] = (count >> (8 * i.to_u32())).to_u8() }
 }
 
+// Keep all vector views and immediates. Read the operation from the IR
+// and the assigned locations from the allocator, before instruction selection
+// discards the distinction between pure operations and memory-source ALUs.
+priv fn x86_cfg_simd(mut out: Vec<u8>, b: X86ProcBuilder, oi: u64, op: mallow.ir.IrOp) {
+    let (name, form, mask, zeroing) = match op {
+        .SimdPure { mnemonic, .. } => (mnemonic.clone(), CFG_TV_OP_NOP, CFG_TV_NO_MASK, false)
+        .SimdLoad { mnemonic: "prefetcht0", .. } => return
+        .SimdLoad { mnemonic, mask, zeroing, .. } => (mnemonic.clone(), CFG_TV_OP_SIMD_LOAD, mask ?? CFG_TV_NO_MASK, zeroing)
+        .SimdStore { mnemonic, mask, .. } => (mnemonic.clone(), CFG_TV_OP_SIMD_STORE, mask ?? CFG_TV_NO_MASK, false)
+        .SimdFromGpr { mnemonic: "vbroadcastss", .. } => ("vbroadcastss", CFG_TV_OP_NOP, CFG_TV_NO_MASK, false)
+        .SimdFromGpr { mnemonic, .. } => (mnemonic.clone(), CFG_TV_OP_SIMD_FROM_GPR, CFG_TV_NO_MASK, false)
+        .SimdToGpr { mnemonic, .. } => (mnemonic.clone(), CFG_TV_OP_SIMD_TO_GPR, CFG_TV_NO_MASK, false)
+        _ => return
+    }
+    out.push(CFG_TV_OP_SIMD)
+    out.push(form)
+    // A scalar extraction may be followed by one spill or XMM transfer.
+    out.push(if op is .SimdToGpr { dst, .. } && b.homes[dst.idx.to_u64()].primary is .FrameSlot(_) | .Xmm(_) { 1 } else { 0 })
+    cfg_name(mut out, name)
+    out.push(mask)
+    out.push(if zeroing { 1 } else { 0 })
+    let args = b.vectors.args[oi]
+    let broadcast = op is .SimdFromGpr { mnemonic: "vbroadcastss", .. }
+    out.push(args.len().to_u8() + (if broadcast { 1 } else { 0 }))
+    for arg in args {
+        out.push(arg.imm ?? arg.reg)
+        out.push(if arg.imm.is_some() { 0 } else { arg.w.bytes().to_u8() })
+    }
+    if op is .SimdFromGpr { mnemonic: "vbroadcastss", src, .. } {
+        let home = b.homes[src.idx.to_u64()].primary
+        let v = if home is .Xmm(x) { x } else { b.fp_scratch[1] }
+        out.push(v.reg.number())
+        out.push(v.w.bytes().to_u8())
+    }
+}
+
 priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X86CfgSource fails { ElfEmitError } {
     let (reason, why) = x86_cfg_reason(b, dead)
     let pr = b.pr
@@ -440,6 +476,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             let end_pc = if tramp[bi].to_u64() == bi { b.op_end_pc[oi] } else { pc }
             out.push_u32_le(end_pc)
             let op = pr.ops[oi]
+            x86_cfg_simd(mut out, b, oi, op)
             if x86_cfg_xmm_transfer(b, op) is .Some((id, bytes)) {
                 out.push(CFG_TV_OP_SIMD_TO_GPR)
                 out.push_u32_le(id)

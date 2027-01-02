@@ -58,3 +58,54 @@ test "x86 CFG-TV checks a scalar XMM source copied through a GPR to a vector lea
         assert good.cfg.checked_procs == 1 && good.cfg.skipped_procs == 0
     }
 }
+
+// Rebuild both the ELF and MWC1 after each edit. The unchanged source
+// witness is the only input that can distinguish these safe programs.
+test "x86 CFG-TV rejects integer SIMD opcode, operand and mask mutations with fresh safety" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let add = std.sys.Fs.read_text("../examples/hello_add_bytes.mlw")?
+        let csv = std.sys.Fs.read_text("../examples/benchmax_rust/kernels/csv_scan_avx2.mlw")?
+        for k in 0..6 {
+            let c = mallow.ir.compile_to_ir(if k < 3 { add } else { csv }, .Some(.X86_64))
+            assert c.diags.is_empty()
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let policy = mallow.verify.public_policy_wire(c.ir)
+            let good = certify_with_policy(c.ir, xm, policy)?
+            assert good.cfg.checked_procs > 0 && good.cfg.skipped_procs == 0
+            let changed = false
+            for pr in mut xm.procs {
+                let .Safe(body) = pr.body.clone() else { continue }
+                for i in 0..body.len() {
+                    let ins = body[i].clone()
+                    if k == 0 && ins is .VecAluMem { op: .Vpaddb, dst, lhs, mem } {
+                        body[i] = .VecAluMem { op: .Vpsubb, dst, lhs, mem }
+                    } else if k == 1 && ins is .VecPure { op: .RRR { op: .Vpaddb, dst, lhs, rhs } } {
+                        body[i] = .VecPure { op: .RRR { op: .Vpsubb, dst, lhs, rhs } }
+                    } else if k == 2 && ins is .VecLoadMasked { op, dst, mask, zeroing: true, mem } {
+                        body[i] = .VecLoadMasked { op, dst, mask, zeroing: false, mem }
+                    } else if k == 3 && ins is .VecPure { op: .RRR { op: .Vpcmpeqb, dst, lhs, rhs } } {
+                        body[i] = .VecPure { op: .RRR { op: .Vpxor, dst, lhs, rhs } }
+                    } else if k >= 4 && ins is .VecPure { op: .RRR { op: .Vpor, dst, lhs, rhs } } && lhs != rhs {
+                        body[i] = if k == 4 { .VecPure { op: .RRR { op: .Vpand, dst, lhs, rhs } } }
+                            else { .VecPure { op: .RRR { op: .Vpor, dst, lhs, rhs: lhs } } }
+                    } else { continue }
+                    changed = true
+                    break
+                }
+                pr.body = .Safe(move body)
+                if changed { break }
+            }
+            assert changed
+            let elf = emit_x86_elf64(xm)?
+            let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+            assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
+        }
+        // A deliberate source-level subtraction is still valid.
+        let c = mallow.ir.compile_to_ir(add.replace("vpaddb", "vpsubb"), .Some(.X86_64))
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let good = certify_with_policy(c.ir, xm, mallow.verify.public_policy_wire(c.ir))?
+        assert good.cfg.checked_procs == 1 && good.cfg.skipped_procs == 0
+    }
+}

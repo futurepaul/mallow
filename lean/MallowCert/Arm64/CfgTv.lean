@@ -1490,6 +1490,59 @@ theorem check_image (im : Image) (ir : Proc) (code : Array Arm64Insn) (h : Cert)
   rw [checkCfgTv,checkCfgTv,eq]
   rfl
 
+/-- The Q-register side of a native IR operation. Scalar addressing is
+checked separately by the ordinary load and store requests. -/
+inductive VectorAction where
+  | neon (op : Neon) (arr : Lanes) (d n m : Arm64VReg)
+  | load (d : Arm64VReg)
+  | store (a : Arm64VReg)
+  | extract (full : Bool) (d n m : Arm64VReg) (k : BitVec 4)
+  | shift (op : VShift) (d n : Arm64VReg) (imm : BitVec 7)
+  | crypto2 (op : Crypto2) (d n : Arm64VReg)
+  | crypto3 (op : Crypto3) (d n m : Arm64VReg)
+  | vec8 (op : Vec8) (d n : Arm64VReg)
+  deriving DecidableEq, Repr
+
+def vectorView : Arm64Insn → Option VectorAction
+  | .neon op arr d n m => some (.neon op arr d n m)
+  | .ldrQ d .. => some (.load d)
+  | .strQ a .. => some (.store a)
+  | .extractV full d n m k => some (.extract full d n m k)
+  | .shiftV op d n k => some (.shift op d n k)
+  | .crypto2 op d n => some (.crypto2 op d n)
+  | .crypto3 op d n m => some (.crypto3 op d n m)
+  | .vec8 op d n => some (.vec8 op d n)
+  | _ => none
+
+-- ORR with identical sources is also the allocator's Q move. Stack
+-- transfers and the scalar popcount scratch sequence have separate rules.
+def packed : Arm64Insn → Bool
+  | .neon .orr .b16 _ a b => a != b
+  | .neon .. | .extractV .. | .shiftV .. | .crypto2 .. | .crypto3 .. => true
+  | .ldrQ _ n _ | .strQ _ n _ => n != .sp
+  | _ => false
+
+abbrev LaneRows := List (Nat × VectorAction)
+def checkLanes (code : Array Arm64Insn) (cert : Cert) (rows : LaneRows) :=
+  Core.Simd.checkRows vectorView packed code cert.start cert.stop rows
+
+theorem checked_neon {code cert rows} (ok : checkLanes code cert rows = true)
+    {pc op arr d n m} (h : (pc,VectorAction.neon op arr d n m) ∈ rows) :
+    code[pc]? = some (.neon op arr d n m) ∧
+    ∀ im s t, step im s (.neon op arr d n m) = some t →
+      t.v d = neonResult op arr (s.v d) (s.v n) (s.v m) (s.v (tableNext op n)) := by
+  obtain ⟨i,hi,eq⟩ := Core.Simd.checkRows_at ok h
+  constructor
+  · cases i <;> simp [vectorView] at eq
+    obtain ⟨rfl,rfl,rfl,rfl,rfl⟩ := eq
+    exact hi
+  intro im s t run
+  cases hv : (Arm64Insn.neon op arr d n m).valid <;> simp [step,hv,guard] at run
+  · contradiction
+  subst t
+  simp [State.putV]
+
+
 end Cfg
 
 def checkArm64CfgTv (ir : Cfg.Proc) (code : Array Arm64Insn) (h : Cfg.Cert) : Bool :=

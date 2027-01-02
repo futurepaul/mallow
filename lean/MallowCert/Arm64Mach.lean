@@ -106,18 +106,18 @@ def Lanes.encode : Lanes → UInt32
   | .b16 => 0x40000000 | .h8 => 0x40400000 | .s4 => 0x40800000 | .d2 => 0x40c00000
 
 inductive Neon where
-  | add | sub | eor | orr | and | fadd | fmin | fmax | fmul | fmla
+  | add | sub | cmeq | eor | orr | and | fadd | fmin | fmax | fmul | fmla
   | tbl | tbl2 | zip1 | zip2 | uzp1 | uzp2 | trn1 | trn2
   | umull | umull2 | umlal | umlsl | smlal | sqrdmulh
   | urhadd | uqadd | uqsub | uabd | umin | umax | cmhi | bsl | udot | usdot
   deriving DecidableEq, Repr
 
-def Neon.all : List Neon := [Neon.add,.sub,.eor,.orr,.and,.fadd,.fmin,.fmax,.fmul,.fmla,
+def Neon.all : List Neon := [Neon.add,.sub,.cmeq,.eor,.orr,.and,.fadd,.fmin,.fmax,.fmul,.fmla,
     .tbl,.tbl2,.zip1,.zip2,.uzp1,.uzp2,.trn1,.trn2,.umull,.umull2,.umlal,.umlsl,.smlal,
     .sqrdmulh,.urhadd,.uqadd,.uqsub,.uabd,.umin,.umax,.cmhi,.bsl,.udot,.usdot]
 
 def Neon.opcode : Neon → UInt32
-  | .add => 0x0e208400 | .sub => 0x2e208400
+  | .add => 0x0e208400 | .sub => 0x2e208400 | .cmeq => 0x2e208c00
   | .eor => 0x2e201c00 | .orr => 0x0ea01c00 | .and => 0x0e201c00
   | .fadd => 0x0e20d400 | .fmin => 0x0ea0f400 | .fmax => 0x0e20f400
   | .fmul => 0x2e20dc00 | .fmla => 0x0e20cc00
@@ -541,7 +541,7 @@ def Arm64Insn.valid : Arm64Insn → Bool
 /-- FNV-1a of the Blood types, encoder and validity checks derived from the
     definitions above. ExportArm64Blood.lean recomputes it and refuses to
     build when they change without this value. -/
-def arm64SchemaFingerprint : UInt64 := 10364608394705075563
+def arm64SchemaFingerprint : UInt64 := 18106494821720743344
 
 
 def vecRegs : List Arm64VReg :=

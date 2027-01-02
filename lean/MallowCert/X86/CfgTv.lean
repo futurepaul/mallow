@@ -1074,6 +1074,90 @@ theorem sound (prog : Array Insn) (rid : Nat) : Sound (model prog rid) where
     exact ha.read ok
   step := lift_ok
 
+
+/-- Scalar FP housekeeping can be inserted by allocation. All packed
+arithmetic, mask extractions, and non-stack packed moves need source rows. -/
+def packed : MachInsn → Bool
+  | .vecPure (.sse ..) => false
+  | .vecPure (.rrr o ..) => match o with
+    | .vaddss | .vsubss | .vmulss | .vminss | .vmaxss | .vdivss | .vmovss | .vmovsd => false
+    | _ => true
+  | .vecPure .. | .vecAluMem .. | .vecLoadMasked .. | .vecStoreMasked .. => true
+  | .vecLoad o _ _ m => !m.toMem.stack && !(o matches .movss | .movsd | .vmovss | .vmovsd)
+  | .vecStore o _ _ m => !m.toMem.stack && !(o matches .movss | .movsd | .vmovss | .vmovsd)
+  | .vecToGpr .vpmovmskb .. => true
+  | _ => false
+
+abbrev LaneRows := List (Nat × Mach.SimdRow)
+
+def checkLanes (code : Array MachInsn) (rows : LaneRows) :=
+  Core.Simd.checkRows MachInsn.simdRow packed code 0 code.size rows
+
+/-- Equality of open operations, for arbitrary previous vector registers,
+mask registers, incoming memory bytes and GPR values. An opaque result
+remains opaque, including its operation identity and all operands. -/
+theorem checkLanes_sound {code rows} (ok : checkLanes code rows = true)
+    {pc row} (h : (pc,row) ∈ rows) :
+    ∃ i, code[pc]? = some i ∧ i.simdRow = some row ∧
+      ∀ bank masks mem x, (i.simdRow.bind (·.eval bank masks mem x)) = row.eval bank masks mem x := by
+  obtain ⟨i,hi,eq⟩ := Core.Simd.checkRows_at ok h
+  exact ⟨i,hi,eq,by intros; rw [eq]; rfl⟩
+
+/-- Connect a source result to the executable machine's actual oracle
+entry. The separate safety theorem covers every possible oracle. -/
+theorem checked_oracle {code rows} (ok : checkLanes code rows = true)
+    (s : MachineState) (rid : Nat) {row result i} (h : (s.pc,row) ∈ rows)
+    (hi : code[s.pc]? = some i) (value : row.resolve i s rid = some result) :
+    (scalarOracle code s rid).vecOracle s.vecCount = result := by
+  obtain ⟨j,hj,eq,_⟩ := checkLanes_sound ok h
+  rw [hi] at hj
+  cases hj
+  have hr : i.integerResult s rid = some result := by
+    unfold MachInsn.integerResult
+    rw [eq]
+    exact value
+  simp [scalarOracle,hi,hr]
+
+private theorem pure_projection {i : MachInsn} {name d a b}
+    (eq : i.simdRow = some ⟨.pure,name,[d,a,b],0,false⟩) :
+    ∃ op, i = .vecPure op ∧ i.toInsn = .vecPure := by
+  cases i <;> simp only [MachInsn.simdRow,Option.some.injEq,Mach.SimdRow.mk.injEq] at eq <;>
+    try contradiction
+  all_goals try simp at eq
+  case vecPure op =>
+    refine ⟨op,rfl,?_⟩
+    cases op <;> first | rfl | simp [Mach.VecPureOp.row] at eq
+
+/-- The actual successor of the executable machine has exactly the IR
+result in each active lane. In particular this holds with d = a or d = b.
+No hypotheses on the contents of the incoming vector bank. -/
+theorem checked_binary_lane {code rows} (ok : checkLanes code rows = true)
+    (s : MachineState) (rid : Nat) {name w} {d a b : Fin 32}
+    (h : (s.pc,⟨.pure,name,[(d.val,w),(a.val,w),(b.val,w)],0,false⟩) ∈ rows)
+    (hw : w ≠ 0) {l op} (bin : Mach.SimdRow.bin name = some (l,op))
+    {t} (run : stepScalar code s rid = .next t)
+    {j} (hj : j < Core.Simd.count (Mach.SimdRow.width w) l) :
+    Core.Simd.lane l (t.vregs d) j =
+      op.scalar (Core.Simd.lane l (s.vregs a) j) (Core.Simd.lane l (s.vregs b) j) := by
+  obtain ⟨i,hi,eq,_⟩ := checkLanes_sound ok h
+  obtain ⟨v,rfl,proj⟩ := pure_projection eq
+  let result := Core.Simd.binary (Mach.SimdRow.width w) l op (s.vregs a) (s.vregs b)
+  let out : VecResult := {bank := fun i => if i.val == d.val then result else s.vregs i}
+  have hval : (scalarOracle code s rid).vecOracle s.vecCount = out := by
+    apply checked_oracle ok s rid h hi
+    simp [Mach.SimdRow.resolve,Mach.SimdRow.eval,bin,hw,guard,
+      Nat.mod_eq_of_lt a.isLt,Nat.mod_eq_of_lt b.isLt,out,result]
+  have pc : (scalarOracle code s rid).pc = s.pc := rfl
+  have hit : (code.map (·.toInsn))[(scalarOracle code s rid).pc]? = some .vecPure := by
+    rw [pc,Array.getElem?_map,hi,Option.map_some,proj]
+  simp only [stepScalar,stepConcrete,hit,Insn.stackSafe,Bool.not_true,Bool.false_eq_true,
+    ↓reduceIte,StepResult.next.injEq] at run
+  subst t
+  change Core.Simd.lane l (((scalarOracle code s rid).vecOracle s.vecCount).bank d) j = _
+  rw [hval]
+  simp only [out,beq_self_eq_true,↓reduceIte]
+  exact Core.Simd.lane_binary _ _ _ _ _ hj
+
 end X86.Cfg
 open X86.Cfg
 

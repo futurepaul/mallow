@@ -277,10 +277,9 @@ private def memory (ts : Array UInt8) (hs : Array (Option H)) (tag : UInt8) (bas
   return setup ++ (if ts[d]! == tyBool then load :: normalize tyBool d d n else [load])
 
 private def readOp (ts : Array UInt8) (homes : Array (Option H)) (baseRid : Nat)
-    (ren : Std.HashMap String String) : WireDecode (List U) := do
+    (ren : Std.HashMap String String) (tag : UInt8) : WireDecode (List U) := do
   let n := ts.size
   let val := idField n
-  let tag ← byte
   match tag with
   | opNop => return []
   | opSimdLoad | opSimdStore =>
@@ -585,12 +584,42 @@ private def project (ir : Proc) (live : Array (Std.HashSet Nat)) : Option Proc :
     blocks := blocks.push {b with params, exit := tail}
   return {ir with blocks}
 
+private def readSimd (start stop : Nat) : WireDecode (Nat × Mach.SimdRow) := do
+  let form ← match ← byte with
+    | opNop => pure Mach.Form.pure
+    | opSimdLoad => pure .load
+    | opSimdStore => pure .store
+    | opSimdFromGpr => pure .input
+    | opSimdToGpr => pure .output
+    | _ => failure
+  let tail := (← byte).toNat
+  guard (tail ≤ 1 && (tail == 0 || form == .output) && start + tail < stop)
+  let op ← name
+  let k := (← byte).toNat
+  if hk : k < 8 then
+    let z ← WireField.read (α := Bool)
+    let n := (← byte).toNat
+    guard (n ≤ 4)
+    let mut args := []
+    for _ in [:n] do
+      let a := (← byte).toNat
+      let w := (← byte).toNat
+      guard (w == 0 || (a < 32 && [16,32,64].contains w))
+      args := (a,w) :: args
+    return (stop-tail-1,⟨form,op,args.reverse,⟨k,hk⟩,z⟩)
+  else failure
+
 structure Witness where
   name : String
   ir : Proc
   cert : Cert
 
-private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
+-- Preserve the scalar Spec quotation API. Validation always consumes
+-- the complete witness, including its register-level source operations.
+structure NativeWitness extends Witness where
+  lanes : LaneRows
+
+private def readProc (nm : String) (lo hi : Nat) : WireDecode NativeWitness := do
   let baseRid := (← u32).toNat
   let mut ren : Std.HashMap String String := {}
   for _ in [:(← count)] do
@@ -618,6 +647,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
   let args := params.map raw
   let nb ← count 8192
   guard (nb > 0)
+  let mut lanes := []
   let mut pcs := #[]
   let mut empty := #[]
   let mut blocks := #[]
@@ -643,8 +673,21 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
     for _ in [:opCount] do
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
+      let tag ← byte
+      let mut subtag := tag
+      let mut after := none
+      if tag == opSimd then
+        let row ← readSimd prev atPC
+        lanes := row :: lanes
+        subtag ← byte
+        -- A scalar XMM home needs two effects at the same end PC.
+        -- The vector input follows the first extraction. All other
+        -- operations start at the checkpoint, before their scalar effect.
+        if (row.2.form == .input && subtag == opSimdToGpr) || subtag == x86OpReload then
+          after := some row.1
+        else ops := .record n row.1 :: ops
       prev := atPC
-      let seq ← readOp ts homes baseRid ren
+      let seq ← readOp ts homes baseRid ren subtag
       for op in seq do
         let (d,uses) := dependencies op
         let cost := uses.foldl (fun k id => k + sizes.getD id 1) 1
@@ -656,6 +699,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
             | _ => false
           sizes := sizes.insert id (if leaf then 1 else cost)
         ops := op :: ops
+      if let some pos := after then ops := .record n pos :: ops
       if let [.copy d _, .copy _ _] := seq then
         if homes[d]?.join.isSome then ops := .record d atPC :: ops
       if let some op := seq.getLast? then
@@ -711,9 +755,9 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
         let some loc := homes[homeId]?.join | failure
         hs := (id,loc) :: hs
     cuts := cuts.push (Core.CfgTv.Cut.mk starts[bi]! hs)
-  return ⟨nm,ir,⟨lo,hi,cuts,homes⟩⟩
+  return ⟨⟨nm,ir,⟨lo,hi,cuts,homes.push (some (.imm 0))⟩⟩,lanes.reverse⟩
 
-private def readModule (m : WireMachModule) : WireDecode (List Witness) := do
+private def readModule (m : WireMachModule) : WireDecode (List NativeWitness) := do
   guard ((← u32) == x86Magic && (← count) == m.procs.length)
   let mut checked := []
   for b in m.procs do
@@ -726,12 +770,15 @@ private def readModule (m : WireMachModule) : WireDecode (List Witness) := do
   guard ((← get).remaining == 0)
   return checked.reverse
 
-def decode (tv : ByteArray) (m : WireMachModule) : Option (List Witness) :=
+def decodeNative (tv : ByteArray) (m : WireMachModule) : Option (List NativeWitness) :=
   ((readModule m).run ⟨tv,0⟩).map Prod.fst
 
-def valid (m : WireMachModule) (w : Witness) : Bool :=
+def decode (tv : ByteArray) (m : WireMachModule) : Option (List Witness) :=
+  (decodeNative tv m).map (List.map NativeWitness.toWitness)
+
+def valid (m : WireMachModule) (w : NativeWitness) : Bool :=
   match m.procs.find? (·.name == w.name) with
-  | some b => checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid
+  | some b => checkLanes b.insns w.lanes && checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid
   | none => false
 
 /-- Reuse the object checker's decoded module for both checks. -/
@@ -739,17 +786,17 @@ def valid (m : WireMachModule) (w : Witness) : Bool :=
 def status (tv policy cert elf : ByteArray) : UInt32 :=
   match decodeX86Policy policy, decodeWireMachModule cert with
   | some p, some m =>
-    match decode tv m with
+    match decodeNative tv m with
     | some ws => if validateElfAgainstModule p.base.toPublicPolicy m elf && checkX86Module p m &&
         ws.all (valid m) then 0 else 1
     | none => 2
   | _,_ => 2
 
-theorem status_sound {tv policy cert elf} (ok : status tv policy cert elf = 0) :
+theorem status_lanes_sound {tv policy cert elf} (ok : status tv policy cert elf = 0) :
     checkObjectWithPolicy policy cert elf = 0 ∧
-    ∃ m ws, decodeWireMachModule cert = some m ∧ decode tv m = some ws ∧
+    ∃ m ws, decodeWireMachModule cert = some m ∧ decodeNative tv m = some ws ∧
       ∀ w ∈ ws, ∃ b ∈ m.procs, b.name = w.name ∧
-        checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid = true := by
+        checkLanes b.insns w.lanes = true ∧ checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid = true := by
   unfold status at ok
   split at ok
   · rename_i p m hp hm
@@ -767,20 +814,36 @@ theorem status_sound {tv policy cert elf} (ok : status tv policy cert elf = 0) :
         unfold valid at chk
         split at chk
         · rename_i b hb
-          exact ⟨b,List.mem_of_find?_eq_some hb,by simpa using List.find?_some hb,chk⟩
+          exact ⟨b,List.mem_of_find?_eq_some hb,by simpa using List.find?_some hb,Bool.and_eq_true_iff.mp chk⟩
         · contradiction
       · contradiction
     · contradiction
   · contradiction
 
+theorem status_sound {tv policy cert elf} (ok : status tv policy cert elf = 0) :
+    checkObjectWithPolicy policy cert elf = 0 ∧
+    ∃ m ws, decodeWireMachModule cert = some m ∧ decode tv m = some ws ∧
+      ∀ w ∈ ws, ∃ b ∈ m.procs, b.name = w.name ∧
+        checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid = true := by
+  obtain ⟨file,m,ws,hm,hw,all⟩ := status_lanes_sound ok
+  refine ⟨file,m,ws.map NativeWitness.toWitness,hm,by simp [decode,hw],?_⟩
+  intro w h
+  obtain ⟨v,hv,rfl⟩ := List.mem_map.mp h
+  obtain ⟨b,hb,nm,_,checked⟩ := all v hv
+  exact ⟨b,hb,nm,checked⟩
+
 @[export mw_lean_explain_x86_cfg_tv]
 def explain (tv policy cert elf : ByteArray) : String := Id.run do
   if checkObjectWithPolicy policy cert elf != 0 then return explainObjectWithPolicy policy cert elf
   let some m := decodeWireMachModule cert | return "x86 CFG-TV malformed certificate"
-  let some ws := decode tv m | return "x86 CFG-TV malformed X6T1 or symbol mismatch"
+  let some ws := decodeNative tv m | return "x86 CFG-TV malformed X6T1 or symbol mismatch"
   for w in ws do
     if valid m w then continue
     let some b := m.procs.find? (·.name == w.name) | return "x86 CFG-TV missing symbol"
+    for (pc,row) in w.lanes do
+      if b.insns[pc]?.bind MachInsn.simdRow != some row then
+        return s!"x86 CFG-TV '{w.name}' PC {pc}: SIMD {row.name} operand or opcode mismatch"
+    if !checkLanes b.insns w.lanes then return s!"x86 CFG-TV '{w.name}': unexpected SIMD instruction"
     let code := (b.toBundle m).prog
     for bi in [:w.ir.blocks.size] do
       if !checkBlock (model code b.cert.maxRid) w.ir code w.cert bi then

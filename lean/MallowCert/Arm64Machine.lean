@@ -1,4 +1,5 @@
 import MallowCert.Arm64.Crypto
+import MallowCert.Core.Simd
 
 namespace MallowCert.Arm64
 
@@ -130,6 +131,14 @@ private def signedLane (a : Q) (bits i : Nat) : Int :=
 def tableNext (op : Neon) (n : Arm64VReg) : Arm64VReg :=
   if op == .tbl2 then vecRegs[(n.code.toNat + 1) % 32]?.getD .v0 else n
 
+def Lanes.width : Lanes → Core.Simd.LaneWidth
+  | .b8 | .b16 => .b8 | .h4 | .h8 => .w16 | .s2 | .s4 => .d32 | .d2 => .q64
+
+/-- The 64-bit arrangements clear the high half of Q. -/
+def integerResult (op : Core.Simd.Bin) (arr : Lanes) (a b : Q) : Q :=
+  let x := Core.Simd.binary .v128 arr.width op (a.zeroExtend 512) (b.zeroExtend 512)
+  if arr.full then x.truncate 128 else (x.truncate 64).zeroExtend 128
+
 def neonResult (op : Neon) (arr : Lanes) (d a b : Q) (next : Q := 0) : Q :=
   let w := arr.bits
   let count := (if arr.full then 128 else 64) / w
@@ -156,7 +165,10 @@ def neonResult (op : Neon) (arr : Lanes) (d a b : Q) (next : Q := 0) : Q :=
       let j := 4*i + k
       let y : Int := if op == .usdot then signedLane b 8 j else lane b 8 j
       acc + (lane a 8 j : Int) * y) (lane d 32 i)
-  | .and => lo (a &&& b) | .orr => lo (a ||| b) | .eor => lo (a ^^^ b)
+  | .and => integerResult .and arr a b
+  | .orr => integerResult .or arr a b
+  | .eor => integerResult .xor arr a b
+  | .cmeq => integerResult .cmpeq arr a b
   | .bsl => lo ((d &&& a) ||| (~~~d &&& b))
   | .fadd | .fmin | .fmax | .fmul | .fmla => lanes 32 4 fun i =>
     let x := Float32.ofBits (lane a 32 i).toUInt32
@@ -168,15 +180,15 @@ def neonResult (op : Neon) (arr : Lanes) (d a b : Q) (next : Q := 0) : Q :=
   | .sqrdmulh => lanes w count fun i =>
     let limit : Int := 2^(w-1)
     min (limit-1) ((2 * signedLane a w i * signedLane b w i + limit) / (2*limit))
-  | .add => lanes w count fun i => lane a w i + lane b w i
-  | .sub => lanes w count fun i => (lane a w i : Int) - lane b w i
+  | .add => integerResult .add arr a b
+  | .sub => integerResult .sub arr a b
   | .urhadd => lanes w count fun i => (lane a w i + lane b w i + 1) / 2
-  | .uqadd => lanes w count fun i => min (2^w-1) (lane a w i + lane b w i)
-  | .uqsub => lanes w count fun i => ↑(lane a w i - lane b w i)
-  | .uabd => lanes w count fun i => (Int.ofNat (lane a w i) - lane b w i).natAbs
-  | .umin => lanes w count fun i => min (lane a w i) (lane b w i)
-  | .umax => lanes w count fun i => max (lane a w i) (lane b w i)
-  | .cmhi => lanes w count fun i => if lane a w i > lane b w i then -1 else 0
+  | .uqadd => integerResult .satAddU arr a b
+  | .uqsub => integerResult .satSubU arr a b
+  | .uabd => integerResult .absDiff arr a b
+  | .umin => integerResult .minU arr a b
+  | .umax => integerResult .maxU arr a b
+  | .cmhi => integerResult .cmpgtU arr a b
 
 def extractResult (full : Bool) (a b : Q) (k : Nat) : Q :=
   let count := if full then 16 else 8

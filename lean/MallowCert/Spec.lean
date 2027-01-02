@@ -393,7 +393,8 @@ theorem sound {a : Arm64Proc} (ok : a.accepted) (fuel : Nat) (args : List Word64
   simp [lookup,hp,hc,hw] at found
   obtain ⟨w,mem,eq⟩ := Option.bind_eq_some_iff.mp found
   have eq := Option.some.inj eq
-  obtain ⟨canon,parsed,sim⟩ := arm64_checkObject_cfg_tv_sound file (valid w (List.mem_of_find?_eq_some mem))
+  obtain ⟨canon,parsed,sim⟩ := arm64_checkObject_cfg_tv_sound file
+    ((Bool.and_eq_true _ _).mp (valid w (List.mem_of_find?_eq_some mem))).2
   refine ⟨f,p,o,c,w,hp,hc,file,canon,parsed,List.find?_some mem,eq.symm,?_⟩
   intro im code s pc live
   unfold trace

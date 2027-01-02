@@ -140,9 +140,36 @@ def layoutLoad (disp : Int) :=
 theorem accepts_layout_load : layoutLoad 120 = true := by decide +kernel
 theorem rejects_lost_offset : layoutLoad 104 = false := by decide +kernel
 
+-- Only one byte is accessible. Inactive lanes must neither fault nor
+-- leak the previous contents of the destination into the comparison.
+private def byteTail : Bool := Id.run do
+  let buf : Region := ⟨0,1,true,false,true,fun _ => 0xff,[]⟩
+  let initial : MachineState := {
+    pc := 0, regs := ⟨fun _ => 0⟩, flags := {}
+    mem := ⟨fun _ => some buf,0⟩, kregs := fun _ => 1
+    vregs := fun i => if i == 0 then .allOnes 512 else 0x81 }
+  let mem : Mach.VecMem := ⟨⟨some .rdi,none,1,0,none⟩,64⟩
+  let d : Mach.VecOperand := ⟨.v0,.w512⟩
+  let code : Array MachInsn := #[
+    .vecLoadMasked .vmovdqu8 d .k1 true mem,
+    .vecPure (.rrr .vpaddb d d ⟨.v1,.w512⟩),
+    .vecStoreMasked .vmovdqu8 d .k1 mem,
+    .vecToGpr .vpmovmskb .rax ⟨.v0,.w256⟩ .w32 .w32]
+  let .next a := stepScalar code initial 1 | return false
+  let .next b := stepScalar code a 1 | return false
+  let .next c := stepScalar code b 1 | return false
+  let .next e := stepScalar code c 1 | return false
+  return a.vregs 0 == 0xff && b.vregs 0 == 0x80 &&
+    (c.mem.regions 0).any (fun r => r.bytes 0 == 0x80) && e.regs.get .rax == 1
+
+#guard byteTail
+
 end MallowCert.X86.Cfg.Audit
 
 #print axioms MallowCert.x86_checkObject_cfg_tv_sound
+#print axioms MallowCert.X86.Cfg.checked_oracle
+#print axioms MallowCert.X86.Cfg.checked_binary_lane
+#print axioms MallowCert.X86.Cfg.status_lanes_sound
 open Lean in
 run_cmd do
   let env ← getEnv

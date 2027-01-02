@@ -1,3 +1,4 @@
+import MallowCert.Core.Simd
 import MallowCert.Certify
 import MallowCert.WireReader
 
@@ -957,6 +958,164 @@ theorem MachInsn.prefetcht0_step {prog : Array MachInsn} {s : MachineState} {a :
     stepConcrete (prog.map (·.toInsn)) s maxRid = .next { s with pc := s.pc + 1 } := by
   simp [stepConcrete, h, MachInsn.toInsn, Insn.stackSafe]
 
+namespace Mach
+open Core.Simd
+
+/-- View before the safety projection erases SIMD values. Scalar requests
+(address, GPR source or reply) are checked by the ordinary CFG walker.
+A zero operand width denotes an immediate, never a register. -/
+inductive Form where
+  | pure | load | store | input | output
+  deriving DecidableEq, Repr
+
+structure SimdRow where
+  form : Form
+  name : String
+  args : List (Nat × Nat)
+  mask : Fin 8 := 0
+  zeroing : Bool := false
+  deriving DecidableEq, Repr
+
+def VecOperand.arg (v : VecOperand) := (v.index.val,v.w.bytes.toNat)
+
+private def spelling (t : WireType α) (op : α) :=
+  ((t.ctors.find? (·.spec.tag == t.tagOf op)).map (·.spec.name)).getD ""
+
+def VecPureOp.row : VecPureOp → SimdRow
+  | .vzeroupper => ⟨.pure,"vzeroupper",[],0,false⟩
+  | .rr o d a => ⟨.pure,spelling vecRROpWire o,[d.arg,a.arg],0,false⟩
+  | .rrr o d a b => ⟨.pure,spelling vecRRROpWire o,[d.arg,a.arg,b.arg],0,false⟩
+  | .rri o d a k => ⟨.pure,spelling vecRRIOpWire o,[d.arg,a.arg,(k.toNat,0)],0,false⟩
+  | .rrri o d a b k => ⟨.pure,spelling vecRRRIOpWire o,[d.arg,a.arg,b.arg,(k.toNat,0)],0,false⟩
+  | .vpblendvb d a b k => ⟨.pure,"vpblendvb",[d.arg,a.arg,b.arg,k.arg],0,false⟩
+  | .sha o d a => ⟨.pure,spelling shaOpWire o,[d.arg,a.arg] ++
+      (if o == .sha256rnds2 then [(0,16)] else []),0,false⟩
+  | .sse o d a => ⟨.pure,spelling sseOpWire o,[d.arg,a.arg],0,false⟩
+
+def SimdRow.bin : String → Option (LaneWidth × Bin)
+  | "vpaddusb" => some (.b8,.satAddU) | "vpsubusb" => some (.b8,.satSubU)
+  | "vpaddb" => some (.b8,.add) | "vpaddw" => some (.w16,.add)
+  | "vpaddd" => some (.d32,.add) | "vpaddq" => some (.q64,.add)
+  | "vpsubb" => some (.b8,.sub) | "vpsubw" => some (.w16,.sub)
+  | "vpsubd" => some (.d32,.sub) | "vpsubq" => some (.q64,.sub)
+  | "vpand" | "vpandd" => some (.b8,.and) | "vpandn" => some (.b8,.andn)
+  | "vpor" | "vpord" => some (.b8,.or) | "vpxor" | "vpxord" => some (.b8,.xor)
+  | "vpcmpeqb" => some (.b8,.cmpeq) | "vpcmpeqw" => some (.w16,.cmpeq)
+  | "vpcmpeqd" => some (.d32,.cmpeq) | "vpcmpeqq" => some (.q64,.cmpeq)
+  | "vpcmpgtb" => some (.b8,.cmpgtS) | "vpcmpgtw" => some (.w16,.cmpgtS)
+  | "vpcmpgtd" => some (.d32,.cmpgtS)
+  | "vpminub" => some (.b8,.minU) | "vpmaxub" => some (.b8,.maxU)
+  | "vpminuw" => some (.w16,.minU)
+  | "vpminsb" => some (.b8,.minS) | "vpmaxsb" => some (.b8,.maxS)
+  | "vpminsw" => some (.w16,.minS) | "vpmaxsw" => some (.w16,.maxS)
+  | "vpminsd" => some (.d32,.minS) | "vpmaxsd" => some (.d32,.maxS)
+  | "vpmullw" => some (.w16,.mulLo) | "vpmulld" => some (.d32,.mulLo)
+  | _ => none
+
+def SimdRow.width : Nat → SimdWidth
+  | 16 => .v128 | 32 => .v256 | _ => .v512
+
+def SimdRow.moveLane : String → Option LaneWidth
+  | "vmovdqu" | "vmovdqa" | "vmovdqu8" => some .b8
+  | "vmovdqu32" | "vmovdqa32" | "vmovups" | "vmovaps" => some .d32
+  | "vmovdqu64" | "vmovdqa64" => some .q64
+  | _ => none
+
+def SimdRow.unary (w : SimdWidth) (name : String) (a : V) : Option V :=
+  match name with
+  | "vpmovzxbd" => some (widenBytes w .d32 a)
+  | "vpmovzxbw" => some (widenBytes w .w16 a)
+  | "vpbroadcastb" => some (broadcast w .b8 a)
+  | "vpbroadcastw" => some (broadcast w .w16 a)
+  | "vpbroadcastd" => some (broadcast w .d32 a)
+  | "vpbroadcastq" => some (broadcast w .q64 a)
+  | "vmovd" => some (zeroExtend (a.truncate 32))
+  | "vmovq" => some (zeroExtend (a.truncate 64))
+  | _ => if moveLane name |>.isSome then some (zeroExtend (a.truncate w.bits)) else none
+
+def SimdRow.immediate (w : SimdWidth) (name : String) (a : V) (k : Nat) : Option V :=
+  match name with
+  | "vextracti128" => some (zeroExtend (a.extractLsb' (128*(k%2)) 128))
+  | "vextracti64x4" => some (zeroExtend (a.extractLsb' (256*(k%2)) 256))
+  | "vpshufd" => some (shuffle32 w k a)
+  | "vpslld" => some (shift w .d32 false true k a)
+  | "vpsrld" => some (shift w .d32 false false k a)
+  | "vpsrad" => some (shift w .d32 true false k a)
+  | "vpsllw" => some (shift w .w16 false true k a)
+  | "vpsrlw" => some (shift w .w16 false false k a)
+  | "vpsraw" => some (shift w .w16 true false k a)
+  | "vpsrlq" => some (shift w .q64 false false k a)
+  | _ => none
+
+/-- Open vector operation. The memory argument supplies the bytes at this
+particular request, or the old bytes for a masked store. None is an opaque
+operation: its identity and operands still participate in validation. -/
+def SimdRow.eval (row : SimdRow) (bank : VecBank) (masks : MaskBank) (mem : V)
+    (scalar : BitVec 64) : Option VecResult := do
+  let reg := fun (i : Nat) => bank ⟨i%32,Nat.mod_lt _ (by decide)⟩
+  let put := fun (d : Nat) (x : V) => VecResult.mk (fun r => if r.val == d then x else bank r) 0 {}
+  match row.form,row.args with
+  | .pure,[] =>
+    guard (row.name == "vzeroupper")
+    return {bank := fun r => if r.val < 16 then zeroExtend ((bank r).truncate 128) else bank r}
+  | .pure,[(d,_),(a,_),(b,_),(k,0)] =>
+    guard (row.name == "vpclmulqdq")
+    return put d (product64 k (reg a) (reg b))
+  | .pure,[(d,n),(a,_),(b,bw)] =>
+    if bw == 0 then return put d (← immediate (width n) row.name (reg a) b)
+    let (l,op) ← bin row.name
+    return put d (binary (width n) l op (reg a) (reg b))
+  | .pure,[(d,n),(a,_)] => return put d (← unary (width n) row.name (reg a))
+  | .load,[(d,n),(a,_)] =>
+    let (l,op) ← bin row.name
+    return put d (binary (width n) l op (reg a) mem)
+  | .load,[(d,n)] =>
+    let val ← unary (width n) row.name mem
+    if row.mask == 0 then return put d val
+    return put d (masked (width n) (← moveLane row.name) (masks row.mask) row.zeroing (reg d) val)
+  | .store,[(a,n)] =>
+    if row.name == "vmovd" then return {bank,data := zeroExtend ((reg a).truncate 32)}
+    if row.name == "vmovq" then return {bank,data := zeroExtend ((reg a).truncate 64)}
+    let l ← moveLane row.name
+    let val := zeroExtend ((reg a).truncate (8*n))
+    return {bank,data := if row.mask == 0 then val else masked (width n) l (masks row.mask) false mem val}
+  | .input,[(d,_)] =>
+    guard (["vmovd","vmovq","movd","movq"].contains row.name)
+    let hi := if row.name.startsWith "v" then 0 else reg d &&& ~~~(0xffffffffffffffffffffffffffffffff#512)
+    return put d (hi ||| zeroExtend (scalar.truncate (if row.name.endsWith "d" then 32 else 64)))
+  | .output,[(a,n)] =>
+    if row.name == "vpmovmskb" then return {bank,data := zeroExtend (movemask (width n) (reg a))}
+    guard (["vmovd","vmovq","movd","movq"].contains row.name)
+    return {bank,data := zeroExtend ((reg a).truncate (if row.name.endsWith "d" then 32 else 64))}
+  | _,_ => none
+
+end Mach
+
+def MachInsn.simdRow : MachInsn → Option Mach.SimdRow
+  | .vecPure op => some op.row
+  | .vecAluMem o d a _ => some ⟨.load,Mach.spelling Mach.vecMemAluOpWire o,[d.arg,a.arg],0,false⟩
+  | .vecLoad o _ d _ => some ⟨.load,Mach.spelling Mach.vecLoadOpWire o,[d.arg],0,false⟩
+  | .vecStore o _ a _ => some ⟨.store,Mach.spelling Mach.vecStoreOpWire o,[a.arg],0,false⟩
+  | .vecLoadMasked o d k z _ => some ⟨.load,Mach.spelling Mach.vecLoadOpWire o,[d.arg],k.index,z⟩
+  | .vecStoreMasked o a k _ => some ⟨.store,Mach.spelling Mach.vecStoreOpWire o,[a.arg],k.index,false⟩
+  | .gprToVec o d _ _ => some ⟨.input,Mach.spelling Mach.gprToVecOpWire o,[d.arg],0,false⟩
+  | .vecToGpr o _ a .. => some ⟨.output,Mach.spelling Mach.vecToGprOpWire o,[a.arg],0,false⟩
+  | _ => none
+
+/-- Masked moves use maskedLanes in the safety machine, which checks
+each enabled address independently. Never read a disabled lane here. -/
+def Mach.SimdRow.resolve (row : Mach.SimdRow) (ins : MachInsn) (s : MachineState)
+    (maxRid : Nat) : Option VecResult := do
+  guard (row.mask == 0)
+  let mem ← match ins with
+    | .vecLoad _ _ _ m | .vecAluMem _ _ _ m => s.vectorRead m.toMem maxRid
+    | _ => some 0
+  let x := match ins with | .gprToVec _ _ r _ => s.regs.get r | _ => 0
+  row.eval s.vregs s.kregs mem x
+
+def MachInsn.integerResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : Option VecResult :=
+  ins.simdRow.bind (·.resolve ins s maxRid)
+
 /-! Executable scalar instance of the vector oracle. The checker proves
 safety for *every* vector result, including this one. Arithmetic uses the
 host IEEE operations under the default masked, round-to-nearest MXCSR.
@@ -1049,7 +1208,7 @@ def MachInsn.scalarResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : O
 /-- Resolve only the current oracle entry. The projected step still checks
 capabilities, alignment, stack discipline and exact access width. -/
 def scalarOracle (prog : Array MachInsn) (s : MachineState) (maxRid : Nat) : MachineState :=
-  let result := prog[s.pc]?.bind (·.scalarResult s maxRid)
+  let result := prog[s.pc]?.bind fun i => i.integerResult s maxRid <|> i.scalarResult s maxRid
   { s with vecOracle := fun n =>
       if n == s.vecCount then result.getD (s.vecOracle n) else s.vecOracle n }
 

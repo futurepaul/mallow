@@ -6,18 +6,37 @@ namespace MallowCert.X86.Cold
 open Core.ColdFrame
 
 def count := 15
+def registers := (List.range count).map fun i => Fin.ofNat 32 (i+1)
+def bank (s : MachineState) : Bank := fun i => (s.vregs (Fin.ofNat 32 (i+1))).truncate 64
+
+def coldAt (prog : Array Insn) (pc : Nat) : Bool :=
+  match prog[pc]? with
+  | some (.callSafe _ _ _ false result) => result.cold
+  | _ => false
+
+def writes (code : Array MachInsn) (prog : Array Insn) (pc : Nat) (r : Fin 32) : Bool :=
+  match code[pc]? with
+  | some (.callSafe ..) => !coldAt prog pc
+  | some i => i.vectorDst == some r
+  | none => false
+
+def saved (code : Array MachInsn) (prog : Array Insn) :=
+  selected registers 0 code.size (writes code prog)
+
+section
+variable (xs : List (Fin 32))
 
 def lane (frame : Nat) (save : Bool) (v : Mach.VecOperand) (m : Mach.VecMem) : Action :=
-  let r := v.number.toNat
+  let j := xs.idxOf v.index
   if m.addr.base == some .rsp && m.addr.index.isNone && m.addr.globalRid.isNone &&
-      m.bytes == 8 && v.w == .w128 && 1 ≤ r && r ≤ count &&
-      m.addr.disp.toInt + 8 * (r : Int) == frame then
-    if save then .save (r-1) else .restore (r-1)
+      m.bytes == 8 && v.w == .w128 && j < xs.length &&
+      m.addr.disp.toInt + 8 * ((j : Int)+1) == frame then
+    if save then .save j else .restore j
   else .invalid
 
 def plain (frame : Nat) (early : Bool) (i : Insn) : Action :=
   let endAt := fun (off : Int) (size : Nat) =>
-    if off + size + 8*count ≤ (frame : Int) then Action.body else .invalid
+    if off + size + 8*xs.length ≤ (frame : Int) then Action.body else .invalid
   match i with
   | .stackStore _ _ true => .enter
   | .movReg w d _ => if early && w == .w64 && d == .rbp then .enter else .body
@@ -33,15 +52,15 @@ def plain (frame : Nat) (early : Bool) (i : Insn) : Action :=
 def action (frame : Nat) (early : Bool) (i : MachInsn) : Action :=
   match i with
   | .vecStore .movsd false r m =>
-    if m.addr.base == some .rsp then lane frame true r m else plain frame early i.toInsn
+    if m.addr.base == some .rsp then lane xs frame true r m else plain xs frame early i.toInsn
   | .vecLoad .movsd false r m =>
-    if m.addr.base == some .rsp then lane frame false r m else plain frame early i.toInsn
-  | _ => plain frame early i.toInsn
+    if m.addr.base == some .rsp then lane xs frame false r m else plain xs frame early i.toInsn
+  | _ => plain xs frame early i.toInsn
 
 def row (code : Array MachInsn) (frame start pc : Nat) : Row :=
   match code[pc]? with
   | none => ⟨.invalid,[]⟩
-  | some i => ⟨action frame (pc < start) i, fuelSucc pc i.toInsn⟩
+  | some i => ⟨action xs frame (pc < start) i, fuelSucc pc i.toInsn⟩
 
 def layout (code : Array MachInsn) : Option (Nat × Nat × Nat) := Id.run do
   let mut pushes := 0
@@ -50,21 +69,21 @@ def layout (code : Array MachInsn) : Option (Nat × Nat × Nat) := Id.run do
     | some (.stackStore _ _ true) => pushes := pushes+1
     | some (.movReg .w64 .rbp _) => continue
     | some (.adjRsp d) => return some (pc,(-d.toInt).toNat,pushes)
-    | _ => break
+    | _ => return some (pc,0,pushes)
   return none
 
 def valid (code : Array MachInsn) (arrays : List StackArray) : Bool :=
   match layout code with
   | none => false
   | some (pc,frame,pushes) =>
-    frame ≥ count*8 && arrays.all (fun a => a.base + a.len + 8*(pushes+count) ≤ (0 : Int)) &&
-      check count 0 code.size (row code frame pc)
+    frame ≥ xs.length*8 && arrays.all (fun a => a.base + a.len + 8*(pushes+xs.length) ≤ (0 : Int)) &&
+      check xs.length 0 code.size (row xs code frame pc)
 
 theorem restores_xmm {code arrays pc frame pushes entry exit s}
-    (ok : valid code arrays = true) (shape : layout code = some (pc,frame,pushes))
-    (run : Reach (row code frame pc) 0 entry exit s)
-    (ret : (row code frame pc exit).action = .ret) :
-    ∀ i < count, s.reg i = entry i := by
+    (ok : valid xs code arrays = true) (shape : layout code = some (pc,frame,pushes))
+    (run : Reach (row xs code frame pc) 0 entry exit s)
+    (ret : (row xs code frame pc exit).action = .ret) :
+    ∀ i < xs.length, s.reg i = entry i := by
   simp only [valid,shape,Bool.and_eq_true] at ok
   exact restored ok.2 run ret
 
@@ -89,7 +108,7 @@ theorem store_payload {s t : MachineState} {code : Array MachInsn} {rid} {v : Ma
   cases run
   have ni : (MachInsn.vecStore .movsd false v m).integerResult s rid = none := by rfl
   have res : (MachInsn.vecStore .movsd false v m).scalarResult s rid = some {bank := s.vregs, data := s.vregs v.index} := by rfl
-  simp [MachineState.vecStoreSlot,VecMem.disjoint,size,ni,res]
+  simp [MachineState.vecStoreSlot,VecMem.disjoint,size,ni,res,MachInsn.commitVector]
   omega
 
 theorem load_payload {s t : MachineState} {code : Array MachInsn} {rid} {v : Mach.VecOperand} {m : Mach.VecMem}
@@ -104,14 +123,14 @@ theorem load_payload {s t : MachineState} {code : Array MachInsn} {rid} {v : Mac
     unfold MachInsn.integerResult
     simp only [MachInsn.simdRow,Option.bind_some,Mach.SimdRow.resolve]
     cases s.vectorRead m.toMem rid <;> rfl
-  simp only [MachineState.vecStep,Option.bind_some,ni,beq_self_eq_true,MachInsn.scalarResult,
+  simp only [MachineState.vecStep,MachInsn.commitVector,MachInsn.vectorDst,ni,beq_self_eq_true,MachInsn.scalarResult,
     Mach.fpRow,stack,slot,width,↓reduceIte]
   change (if v.index == v.index then ((s.vregs v.index &&& ~~~(0xffffffffffffffffffffffffffffffff#512)) &&& ~~~(0xffffffffffffffff#512)) |||
     (x.toNat.toUInt64.toBitVec.zeroExtend 512 &&& 0xffffffffffffffff#512) else s.vregs v.index).truncate 64 = x
   simp [BitVec.truncate,BitVec.setWidth_or,BitVec.setWidth_and,BitVec.zeroExtend,andLow]
 
 
-def bank (s : MachineState) : Bank := fun i => (s.vregs (Fin.ofNat 32 (i+1))).truncate 64
+def compactBank (s : MachineState) : Bank := fun i => (s.vregs (xs.getD i 0)).truncate 64
 
 abbrev atSlot (f : Nat) (s : MachineState) (i : Nat) : Int :=
   s.mem.spDelta + f - 8 * ((i : Int) + 1)
@@ -135,7 +154,7 @@ private theorem masked {n wr lane reg k z m j s t}
       split at h <;> (have hh := ih h; exact hh)
 
 def ArrayBound (f : Nat) (s : MachineState) : Insn → Prop
-  | .arrStore m .. => m.stackAddr s + m.width.bytes + 8*count ≤ s.mem.spDelta + (f : Int)
+  | .arrStore m .. => m.stackAddr s + m.width.bytes + 8*xs.length ≤ s.mem.spDelta + (f : Int)
   | _ => True
 
 private theorem mark_sp {addr rid mem t}
@@ -162,11 +181,13 @@ private theorem unmark_sp {s addr rid mem t}
       exact ih h
     exact ih h
 
+variable {xs}
+
 private theorem plain_step {prog s rid i t f early}
-    (frame : count*8 ≤ f) (fetch : prog[s.pc]? = some i)
-    (bounds : ArrayBound f s i) (ok : allowed count (plain f early i) = true)
+    (frame : xs.length*8 ≤ f) (fetch : prog[s.pc]? = some i)
+    (bounds : ArrayBound xs f s i) (ok : allowed xs.length (plain xs f early i) = true)
     (run : stepConcrete prog s rid = .next t) :
-    Effect count (bank s) (bank t) (slots f s) (slots f t) (plain f early i) := by
+    Effect xs.length (compactBank xs s) (compactBank xs t) (slots f s) (slots f t) (plain xs f early i) := by
   simp only [stepConcrete,fetch] at run
   split at run
   · contradiction
@@ -264,31 +285,26 @@ private theorem plain_step {prog s rid i t f early}
   all_goals
     repeat' first | contradiction | (cases run; exact fun _ _ => rfl) | split at run
 
-private theorem lane_info {f save v m} (ok : allowed count (lane f save v m) = true) :
-    m.toMem.stack = true ∧ m.bytes = 8 ∧ 1 ≤ v.number.toNat ∧ v.number.toNat ≤ count ∧
-    m.toMem.addr.disp + 8 * (v.number.toNat : Int) = f ∧
-    lane f save v m = (if save then .save (v.number.toNat-1) else .restore (v.number.toNat-1)) := by
+private theorem lane_info {f save v m} (ok : allowed xs.length (lane xs f save v m) = true) :
+    m.toMem.stack = true ∧ m.bytes = 8 ∧ xs.idxOf v.index < xs.length ∧
+    m.toMem.addr.disp + 8 * ((xs.idxOf v.index : Int)+1) = f ∧
+    lane xs f save v m = (if save then .save (xs.idxOf v.index) else .restore (xs.idxOf v.index)) := by
   simp only [lane] at ok ⊢
   split at ok <;> try contradiction
   rename_i good
   rw [ite_eq_left good]
   simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq,Option.isNone_iff_eq_none] at good
-  obtain ⟨⟨⟨⟨⟨⟨⟨base,idx⟩,glob⟩,width⟩,_⟩,lo⟩,hi⟩,disp⟩ := good
-  exact ⟨by simp [VecMem.stack,Mach.VecMem.toMem,Mach.Address.toMem,base,idx,glob],width,lo,hi,disp,rfl⟩
+  obtain ⟨⟨⟨⟨⟨⟨base,idx⟩,glob⟩,width⟩,_⟩,hi⟩,disp⟩ := good
+  exact ⟨by simp [VecMem.stack,Mach.VecMem.toMem,Mach.Address.toMem,base,idx,glob],width,hi,disp,rfl⟩
 
-private theorem lane_id {v : Mach.VecOperand} {i : Nat} (hi : i < count)
-    (lo : 1 ≤ v.number.toNat) (up : v.number.toNat ≤ count) :
-    Fin.ofNat 32 (i+1) = v.index ↔ i = v.number.toNat-1 := by
-  simp only [Fin.ext_iff,Fin.ofNat,Mach.VecOperand.index]
-  unfold count at *
-  omega
-
+variable (nd : xs.Nodup)
+include nd in
 private theorem save_step {code s t rid v m f}
     (fetch : code[s.pc]? = some (.vecStore .movsd false v m))
-    (ok : allowed count (lane f true v m) = true)
+    (ok : allowed xs.length (lane xs f true v m) = true)
     (run : stepScalar code s rid = .next t) :
-    Effect count (bank s) (bank t) (slots f s) (slots f t) (lane f true v m) := by
-  obtain ⟨stack,w,lo,hi,disp,act⟩ := lane_info ok
+    Effect xs.length (compactBank xs s) (compactBank xs t) (slots f s) (slots f t) (lane xs f true v m) := by
+  obtain ⟨stack,w,hi,disp,act⟩ := lane_info ok
   have data := store_payload fetch stack w run
   have width : m.toMem.size.bytes = 8 := by simp [Mach.VecMem.toMem,w,VecWidth.bytes,Width.bytes]
   simp only [stepScalar,stepConcrete,scalarOracle,Array.getElem?_map,fetch,Option.map_some,
@@ -298,10 +314,10 @@ private theorem save_step {code s t rid v m f}
   rw [act]
   refine ⟨fun _ _ => rfl,?_,?_⟩
   · unfold slots
-    have off : atSlot f s (v.number.toNat-1) = s.mem.spDelta + m.toMem.addr.disp := by
+    have off : atSlot f s (xs.idxOf v.index) = s.mem.spDelta + m.toMem.addr.disp := by
       unfold atSlot; omega
     simp only [atSlot] at off ⊢
-    rw [off,bank,(lane_id (by omega) lo hi).mpr rfl]
+    rw [off,compactBank,(index_iff nd hi 0 v.index hi).mpr rfl]
     exact data
   · intro j hj
     have dj : m.toMem.disjoint s.mem.spDelta (atSlot f s j) = true := by
@@ -311,19 +327,20 @@ private theorem save_step {code s t rid v m f}
     simp only [MachineState.vecStoreSlot,atSlot] at *
     simp only [dj,↓reduceIte]
 
+include nd in
 private theorem load_step {code s t rid v m f}
     (fetch : code[s.pc]? = some (.vecLoad .movsd false v m))
-    (ok : allowed count (lane f false v m) = true)
+    (ok : allowed xs.length (lane xs f false v m) = true)
     (run : stepScalar code s rid = .next t) :
-    Effect count (bank s) (bank t) (slots f s) (slots f t) (lane f false v m) := by
-  obtain ⟨stack,w,lo,hi,disp,act⟩ := lane_info ok
-  have off : atSlot f s (v.number.toNat-1) = s.mem.spDelta + m.toMem.addr.disp := by
+    Effect xs.length (compactBank xs s) (compactBank xs t) (slots f s) (slots f t) (lane xs f false v m) := by
+  obtain ⟨stack,w,hi,disp,act⟩ := lane_info ok
+  have off : atSlot f s (xs.idxOf v.index) = s.mem.spDelta + m.toMem.addr.disp := by
     unfold atSlot; omega
   rw [act]
   refine ⟨?_,?_,?_⟩
   · intro x slot i h ne
     rw [slots,off] at slot
-    have neq := mt (lane_id h lo hi).mp ne
+    have neq := mt (index_iff nd h 0 v.index hi).mp ne
     simp only [stepScalar,stepConcrete,scalarOracle,Array.getElem?_map,fetch,Option.map_some,
       MachInsn.toInsn,Insn.stackSafe,Bool.not_true,Bool.false_eq_true,↓reduceIte] at run
     split at run <;> try contradiction
@@ -332,15 +349,13 @@ private theorem load_step {code s t rid v m f}
       unfold MachInsn.integerResult
       simp only [MachInsn.simdRow,Option.bind_some,Mach.SimdRow.resolve]
       cases s.vectorRead m.toMem rid <;> rfl
-    simp only [bank,MachineState.vecStep,Option.bind_some,ni,beq_self_eq_true,MachInsn.scalarResult,
+    simp only [compactBank,MachineState.vecStep,MachInsn.commitVector,MachInsn.vectorDst,ni,beq_self_eq_true,MachInsn.scalarResult,
       Mach.fpRow,stack,w,↓reduceIte]
     rw [slot]
-    let j := Fin.ofNat 32 (i+1)
-    change (if j == v.index then ((s.vregs v.index &&& ~~~(0xffffffffffffffffffffffffffffffff#512)) &&& ~~~(0xffffffffffffffff#512)) |||
-      (x.toNat.toUInt64.toBitVec.zeroExtend 512 &&& 0xffffffffffffffff#512) else s.vregs j).truncate 64 = _
-    rw [ite_eq_right (fun eq => neq (eq_of_beq eq))]
+    simp only [Option.some.injEq,beq_iff_eq,Ne.symm neq,↓reduceIte]
+    split <;> simp [BitVec.truncate]
   · intro x hx
-    rw [bank,(lane_id (by omega) lo hi).mpr rfl]
+    rw [compactBank,(index_iff nd hi 0 v.index hi).mpr rfl]
     rw [slots,off] at hx
     exact load_payload fetch stack w hx run
   · simp only [stepScalar,stepConcrete,scalarOracle,Array.getElem?_map,fetch,Option.map_some,
@@ -351,23 +366,23 @@ private theorem load_step {code s t rid v m f}
 
 /-- Check indexed stack writes against the frame depth at the actual PC.
     This binds the earlier layout check to the expanded safety certificate. -/
-def verified (code : Array MachInsn) (cert : Certificate) : Bool :=
-  valid code cert.arrays && match layout code with
+def verified (xs : List (Fin 32)) (code : Array MachInsn) (cert : Certificate) : Bool :=
+  valid xs code cert.arrays && match layout code with
   | none => false
   | some (_,f,_) => (List.range code.size).all fun pc =>
     match code[pc]?, cert.invs[pc]? with
     | some i, some a =>
       match i.toInsn with
       | .arrStore m .. => checkArray cert.arrays a m &&
-          cert.arrays.all fun q => q.base + q.len + 8*count ≤ a.spDelta + (f : Int)
+          cert.arrays.all fun q => q.base + q.len + 8*xs.length ≤ a.spDelta + (f : Int)
       | _ => true
     | _,_ => false
 
 private theorem array_bound {code cert start f pushes s i a env}
-    (checked : verified code cert = true) (shape : layout code = some (start,f,pushes))
+    (checked : verified xs code cert = true) (shape : layout code = some (start,f,pushes))
     (fetch : code[s.pc]? = some i) (inv : cert.invs[s.pc]? = some a)
     (hs : Satisfies cert.maxRid cert.globals s a env) :
-    ArrayBound f s i.toInsn := by
+    ArrayBound xs f s i.toInsn := by
   simp only [verified,shape,Bool.and_eq_true,List.all_eq_true] at checked
   have check := checked.2 s.pc (List.mem_range.mpr (Array.getElem?_eq_some_iff.mp fetch).choose)
   simp only [fetch,inv] at check
@@ -379,22 +394,23 @@ private theorem array_bound {code cert start f pushes s i a env}
   rw [hs.spDelta]
   omega
 
+include nd in
 private theorem native_step {code cert start f pushes s i t a env}
-    (checked : verified code cert = true) (shape : layout code = some (start,f,pushes))
+    (checked : verified xs code cert = true) (shape : layout code = some (start,f,pushes))
     (fetch : code[s.pc]? = some i) (inv : cert.invs[s.pc]? = some a)
     (hs : Satisfies cert.maxRid cert.globals s a env)
-    (ok : allowed count (action f (s.pc < start) i) = true)
+    (ok : allowed xs.length (action xs f (s.pc < start) i) = true)
     (run : stepScalar code s cert.maxRid = .next t) :
-    Effect count (bank s) (bank t) (slots f s) (slots f t) (action f (s.pc < start) i) := by
-  have ordinary (good : allowed count (plain f (s.pc < start) i.toInsn) = true) :
-      Effect count (bank s) (bank t) (slots f s) (slots f t) (plain f (s.pc < start) i.toInsn) := by
+    Effect xs.length (compactBank xs s) (compactBank xs t) (slots f s) (slots f t) (action xs f (s.pc < start) i) := by
+  have ordinary (good : allowed xs.length (plain xs f (s.pc < start) i.toInsn) = true) :
+      Effect xs.length (compactBank xs s) (compactBank xs t) (slots f s) (slots f t) (plain xs f (s.pc < start) i.toInsn) := by
     have size := (Bool.and_eq_true_iff.mp checked).1
     simp only [valid,shape,Bool.and_eq_true,decide_eq_true_eq] at size
     have atPc : (code.map (·.toInsn))[(scalarOracle code s cert.maxRid).pc]? = some i.toInsn := by
       change (code.map (·.toInsn))[s.pc]? = _
       simp [fetch]
     have bound := array_bound checked shape fetch inv hs
-    have bs : ArrayBound f (scalarOracle code s cert.maxRid) i.toInsn := by
+    have bs : ArrayBound xs f (scalarOracle code s cert.maxRid) i.toInsn := by
       generalize i.toInsn = op at bound ⊢
       cases op <;> exact bound
     have result := plain_step (s := scalarOracle code s cert.maxRid) (rid := cert.maxRid) size.1.1 atPc bs good run
@@ -403,37 +419,40 @@ private theorem native_step {code cert start f pushes s i t a env}
   unfold action
   split
   · split
-    · exact fun ok => save_step fetch ok run
+    · exact fun ok => save_step nd fetch ok run
     exact ordinary
   · split
-    · exact fun ok => load_step fetch ok run
+    · exact fun ok => load_step nd fetch ok run
     exact ordinary
   exact ordinary
 
-/-- The ordinary instruction executes with the scalar payload oracle. A
-    completed helper may clobber every vector register. Only the caller's
-    frame survives, as in Module.resume. -/
-inductive Next (code : Array MachInsn) (cert : Certificate) : Nat → MachineState → Nat → MachineState → Prop
-  | localStep {s t i a env} : code[s.pc]? = some i → cert.invs[s.pc]? = some a →
+/-- An ordinary instruction uses the scalar payload oracle. Completed calls
+    preserve the caller's frame. Certified cold calls also preserve the
+    protected low lanes, as proved recursively in ColdSound. -/
+inductive Next (prog : Array Insn) (code : Array MachInsn) (cert : Certificate) : Nat → MachineState → Nat → MachineState → Prop
+  | localStep {s t i a env} : code[s.pc]? = some i → prog[s.pc]? = some i.toInsn → cert.invs[s.pc]? = some a →
       Satisfies cert.maxRid cert.globals s a env → stepScalar code s cert.maxRid = .next t →
-      Next code cert s.pc s t.pc t
+      Next prog code cert s.pc s t.pc t
   | call {s t : MachineState} {id io args} : code[s.pc]? = some (.callSafe id io args false) →
       t.pc = s.pc+1 → t.mem.spDelta = s.mem.spDelta →
-      (∀ k, s.mem.spDelta ≤ k → t.slots k = s.slots k) → Next code cert s.pc s t.pc t
+      (∀ k, s.mem.spDelta ≤ k → t.slots k = s.slots k) →
+      (coldAt prog s.pc = true → ∀ r ∈ registers, (t.vregs r).truncate 64 = (s.vregs r).truncate 64) →
+      Next prog code cert s.pc s t.pc t
 
-theorem restores_native {code cert start f pushes entry exit t}
-    (checked : verified code cert = true) (shape : layout code = some (start,f,pushes))
-    (run : Path (row code f start) (Next code cert) 0 entry exit t)
-    (ret : code[exit]? = some .ret) : ∀ i < count, bank t i = bank entry i := by
+include nd in
+private theorem restores_selected {prog code cert start f pushes entry exit t}
+    (checked : verified xs code cert = true) (shape : layout code = some (start,f,pushes))
+    (run : Path (row xs code f start) (Next prog code cert) 0 entry exit t)
+    (ret : code[exit]? = some .ret) : ∀ i < xs.length, compactBank xs t i = compactBank xs entry i := by
   have validCode := (Bool.and_eq_true_iff.mp checked).1
   simp only [valid,shape,Bool.and_eq_true,decide_eq_true_eq] at validCode
-  refine native_restored bank (slots f) validCode.2 run ?_ (by simp [row,ret,action,plain,MachInsn.toInsn])
+  refine native_restored (compactBank xs) (slots f) validCode.2 run ?_ (by simp [row,ret,action,plain,MachInsn.toInsn])
   intro pc s dst u step ok
   cases step with
-  | localStep fetch inv hs st =>
+  | localStep fetch _ inv hs st =>
     simp only [row,fetch] at ok ⊢
-    exact native_step checked shape fetch inv hs ok st
-  | call fetch _ sp keep =>
+    exact native_step nd checked shape fetch inv hs ok st
+  | call fetch _ sp keep _ =>
     simp only [row,fetch,action,MachInsn.toInsn,plain,Effect]
     intro i hi
     have size := validCode.1.1
@@ -453,21 +472,98 @@ private theorem step_edge {p s rid i t} (fetch : p[s.pc]? = some i)
       | (cases run; solve | simp [fuelSucc,Array.mem_toList_iff,Array.getElem_mem])
       | split at run
 
-theorem next_edge {code cert f start pc s dst t} (h : Next code cert pc s dst t) :
-    dst ∈ (row code f start pc).succ := by
+theorem next_edge {prog code cert f start pc s dst t} (h : Next prog code cert pc s dst t) :
+    dst ∈ (row xs code f start pc).succ := by
   cases h with
-  | @localStep s t i _ _ fetch _ _ run =>
+  | @localStep s t i _ _ fetch _ _ _ run =>
     simp only [row,fetch]
     have atPc : (code.map (·.toInsn))[(scalarOracle code s cert.maxRid).pc]? = some i.toInsn := by
       change (code.map (·.toInsn))[s.pc]? = _
       simp [fetch]
     exact step_edge (s := scalarOracle code s cert.maxRid) (rid := cert.maxRid) atPc run
-  | call fetch pc _ _ => simp [row,fetch,pc,MachInsn.toInsn,fuelSucc]
+  | call fetch pc _ _ _ => simp [row,fetch,pc,MachInsn.toInsn,fuelSucc]
 
-theorem concrete_xmm {code cert start f pushes entry exit t}
-    (checked : verified code cert = true) (shape : layout code = some (start,f,pushes))
-    (run : Core.ColdFrame.Exec (Next code cert) 0 entry exit t)
-    (ret : code[exit]? = some .ret) : ∀ i < count, bank t i = bank entry i :=
-  restores_native checked shape (run.path next_edge) ret
+end
+
+private theorem masked_keep {n wr lane reg k z m j s t r}
+    (ok : wr = true ∨ reg ≠ r) (h : maskedLanes n wr lane reg k z m j s = some t) :
+    t.vregs r = s.vregs r := by
+  induction j generalizing s with
+  | zero => cases h; rfl
+  | succ j ih =>
+    rw [maskedLanes] at h
+    dsimp only at h
+    split at h
+    · split at h
+      · rw [ih h]
+        have ne : r ≠ reg := Ne.symm (ok.resolve_left (by simp_all))
+        simp only [MachineState.putLane,beq_iff_eq,ne,↓reduceIte]
+      exact ih h
+    · split at h
+      · contradiction
+      split at h
+      · contradiction
+      split at h
+      · have same := ih h; exact same
+      rw [ih h]
+      have ne : r ≠ reg := Ne.symm (ok.resolve_left (by simp_all))
+      simp only [MachineState.putLane,beq_iff_eq,ne,↓reduceIte]
+
+private theorem quiet {p s t rid r i} (get : p[s.pc]? = some i)
+    (noCall : ∀ name io args tail res, i ≠ Insn.callSafe name io args tail res)
+    (mask : ∀ wr l d k z m, i = Insn.maskedMove wr l d k z m → wr = true ∨ d ≠ r)
+    (same : ((s.vecOracle s.vecCount).bank r).truncate 64 = (s.vregs r).truncate 64)
+    (run : stepConcrete p s rid = .next t) :
+    (t.vregs r).truncate 64 = (s.vregs r).truncate 64 := by
+  simp only [stepConcrete,get] at run
+  split at run <;> try contradiction
+  cases i <;> try dsimp only at run
+  case callSafe => exact False.elim (noCall _ _ _ _ _ rfl)
+  case maskedMove =>
+    split at run <;> try contradiction
+    rename_i h
+    cases run
+    have same := masked_keep (mask _ _ _ _ _ _ rfl) h
+    exact congrArg (BitVec.truncate 64) same
+  all_goals repeat' first | contradiction | (cases run; first | rfl | exact same) | split at run
+
+private theorem untouched {code prog s t rid i r}
+    (get : code[s.pc]? = some i) (fetch : prog[s.pc]? = some i.toInsn)
+    (keep : writes code prog s.pc r = false) (run : stepScalar code s rid = .next t) :
+    (t.vregs r).truncate 64 = (s.vregs r).truncate 64 := by
+  have no : i.vectorDst ≠ some r ∧
+      (∀ name io args tail res, i.toInsn ≠ Insn.callSafe name io args tail res) ∧
+      (∀ wr l d k z m, i.toInsn = Insn.maskedMove wr l d k z m → wr = true ∨ d ≠ r) := by
+    cases i <;> simp [writes,get,coldAt,fetch,MachInsn.vectorDst,MachInsn.toInsn] at keep ⊢
+    case scalarReg op _ _ _ | scalarMem op _ _ => cases op <;> simp [Mach.ScalarOp.project]
+    case callSafe tail => cases tail <;> contradiction
+    case vecLoadMasked => grind
+    all_goals first | exact keep | simp_all [RetBound.none] | skip
+    all_goals repeat' first | split | constructor | intro
+    all_goals try contradiction
+  have hit : (code.map (·.toInsn))[(scalarOracle code s rid).pc]? = some i.toInsn := by
+    change (code.map (·.toInsn))[s.pc]? = _
+    simp [get]
+  refine quiet (s := scalarOracle code s rid) hit no.2.1 no.2.2 ?_ run
+  simp only [scalarOracle,get,↓reduceIte,MachInsn.commitVector,beq_iff_eq,no.1]
+  split <;> simp [BitVec.truncate]
+
+theorem concrete_xmm {prog code cert start f pushes entry exit t}
+    (checked : verified (saved code prog) code cert = true) (shape : layout code = some (start,f,pushes))
+    (run : Core.ColdFrame.Exec (Next prog code cert) 0 entry exit t)
+    (ret : code[exit]? = some .ret) : ∀ i < count, bank t i = bank entry i := by
+  have nd : (saved code prog).Nodup := List.Pairwise.filter _ (show registers.Nodup by decide)
+  have path := run.path (next_edge (xs := saved code prog) (f := f) (start := start))
+  have result := restores_selected nd checked shape path ret
+  have ok := (Bool.and_eq_true_iff.mp checked).1
+  simp only [valid,shape,Bool.and_eq_true] at ok
+  have all := complete (fun s : MachineState => fun r => (s.vregs r).truncate 64) 0 ok.2 path result
+  have keep : ∀ r ∈ registers, (t.vregs r).truncate 64 = (entry.vregs r).truncate 64 := by
+    apply all
+    intro pc s dst u st r hr hw
+    cases st with
+    | localStep get fetch _ _ step => exact untouched get fetch hw step
+    | call get _ _ _ cold => exact cold (by simpa [writes,get] using hw) r hr
+  exact fun i hi => keep _ (List.mem_map.mpr ⟨i,List.mem_range.mpr hi,rfl⟩)
 
 end MallowCert.X86.Cold

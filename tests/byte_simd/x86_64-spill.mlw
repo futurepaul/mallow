@@ -1,0 +1,25 @@
+target x86_64(+avx2);
+// Force pb and blim out of caller-saved registers. The second call reuses
+// the limit's slot for y. The guarded byte bound must survive the join.
+proc touch() {}
+export proc spill(h:mut slice<u64>, x:u64) -> u64 {
+  if h.len < 5 { return 0; }
+  pin lease g0:u64 = x ^ 1;
+  pin lease g1:u64 = x ^ 2;
+  pin lease g2:u64 = x ^ 3;
+  pin lease g3:u64 = x ^ 4;
+  pin lease g4:u64 = x ^ 5;
+  pin lease g5:u64 = x ^ 6;
+  lease pb:u64 = x << 3;
+  lease blim:u64 = (h.len - 5) << 3;
+  touch();
+  if pb > blim { return 0; }
+  lease y:u64 = g0 + 8;
+  touch();
+  if g0 > y { g0 += 1; }
+  lease v:v256;
+  vmovdqu v, [h.ptr + pb + 8];
+  vmovdqu [h.ptr + pb], v;
+  vzeroupper;
+  return y + g0 + g1 + g2 + g3 + g4 + g5;
+}

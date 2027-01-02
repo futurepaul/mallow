@@ -22,7 +22,7 @@ You trust the front end and policy serializer, Lean's kernel, compiler and runti
 
 [CFG-TV](../lean/MallowCert/Core/CfgTv.lean) separately compares eligible x86-64, ARM64, Wasm32 and PTX procedures with the compiler's IR. You trust the IR serializer. Read `--tv-report` and use `--require-tv-all` to fail on a skip.
 
-The [20 audits and four demos](../README.md#proof-audits) cover **34,881 + 543 = 35,424 environment theorems**, including Lean-generated helpers. **0 `sorry`**, [**0 `bv_decide`**](../lean/ratchet.txt). Allowed axioms are `[propext, Classical.choice, Quot.sound]`.
+The [20 audits and four demos](../README.md#proof-audits) cover **35,033 + 543 = 35,576 environment theorems**, including Lean-generated helpers. **0 `sorry`**, [**0 `bv_decide`**](../lean/ratchet.txt). Allowed axioms are `[propext, Classical.choice, Quot.sound]`.
 
 ## Does Lean prove my loop computes the right answer?
 

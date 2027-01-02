@@ -170,6 +170,7 @@ priv struct X86ProcBuilder {
     fp_scratch: Vec<mallow.isa.MachVecOperand>
     homes: Vec<HomePair>
     slot_offsets: Vec<i64>
+    cold_fp: u64 = 0
     saved_regs: Vec<mallow.isa.MachReg>
     frame_bytes: u32
     wipe_spills: Option<(u32, u32)>
@@ -773,6 +774,102 @@ priv fn x86_builder(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, reversed: 
     }
 }
 
+// Both emissions use the same allocation and block order. Only the final
+// pass contributes instructions and PC metadata to the certificate.
+priv fn x86_physical_body(mut b: X86ProcBuilder, pr: mallow.ir.IrProc, param_entry_homes: Vec<HomePair>,
+    has_raw_asm: bool, slots_end_frame: u32, emit_order: Vec<u64>, loop_depths: Vec<u32>,
+    tramp_final: Vec<u32>, dead_ops: Vec<bool>) fails { X86LowerError } {
+    let fuel = pr.fuel_reg()
+    let nb = pr.blocks.len()
+    if b.frame_bytes > 0 {
+        // Cover the padded slot area before argument relocation. R11 is
+        // caller-saved and never carries an incoming SysV argument.
+        if pr.slots.any({ sl => sl.ty is .Array { .. } || !(narrow_norm_for_ty(sl.ty) is .None) }) {
+            if fuel.is_some() {
+                fail X86LowerError { message: "bounded cannot use a stack initializer with an implicit machine loop" }
+            }
+            b.insns.push(.StackZero { bytes: slots_end_frame })
+        }
+    }
+    emit_x86_entry(mut b, pr, param_entry_homes, has_raw_asm)
+    let exhausted: Vec<u64> = []
+    // Lower every non-trampoline basic block & its outgoing CFG edges in hot-first order
+    for oi in 0..emit_order.len() {
+        let bi = emit_order[oi]
+        // A coalesced preheader may have no instructions. Keep the
+        // canonical ABI entry distinct from the loop's inductive invariant.
+        if b.insns.is_empty() && loop_depths[bi] > 0 { b.insns.push(.Nop) }
+        b.block_start_pc[bi] = b.insns.len().to_u32()
+        // Charge once per entered iteration, after the source condition.
+        // This includes empty bodies and all continue paths.
+        if fuel.is_some() && fuel_body(pr.blocks[bi].label) {
+            b.insns.push(.CmpImm { w: .W64, lhs: .Rbp, imm: 0 })
+            exhausted.push(b.insns.len())
+            b.insns.push(.Jcc { cond: .Eq, target_pc: 0 })
+            b.insns.push(.AluImm { op: .Sub, w: .W64, dst: .Rbp, imm: 1 })
+        }
+        let next_live = if oi + 1 < emit_order.len() { emit_order[oi + 1] } else { nb }
+        emit_block_x86(mut b, bi, next_live, tramp_final, dead_ops)?
+        if fuel.is_none() && oi > 0 && loop_depths[bi] > 0 && !(pr.kind is .Unsafe) && !pr.has_unsafe_block {
+            rotate_counted_loop(mut b, emit_order[oi - 1], bi, next_live)
+        }
+    }
+
+    for e in b.fuel_exhausted { exhausted.push(e) }
+    if !exhausted.is_empty() {
+        let exit_pc = b.insns.len().to_u32()
+        patch_jcc_list(mut b, exhausted, exit_pc)
+        b.insns.push(.MovImm { w: .W32, dst: .Rax, imm: 0 })
+        emit_epilogue_and_ret(mut b)
+    }
+}
+
+// Inspect physical instructions, including entry shuffles, spill temporaries,
+// implicit results and argument setup.
+priv fn x86_cold_writes(b: X86ProcBuilder) -> (u64, u64) {
+    let gp = 0u64
+    let fp = 0u64
+    for ins in b.insns {
+        match ins {
+            .MovReg { dst, .. } | .MovImm { dst, .. } | .MovzxReg { dst, .. } |
+            .MovsxReg { dst, .. } | .CmovReg { dst, .. } | .MovzxMem { dst, .. } |
+            .MovsxMem { dst, .. } | .LoadMem { dst, .. } | .Lea { dst, .. } |
+            .AluReg { dst, .. } | .AluImm { dst, .. } | .AluMem { dst, .. } |
+            .IncDec { dst, .. } | .UnaryNot { dst, .. } | .Neg { dst, .. } |
+            .Bswap { dst, .. } | .ScalarReg { dst, .. } | .ScalarMem { dst, .. } |
+            .RotateCL { dst, .. } | .Shlx { dst, .. } | .Shrx { dst, .. } |
+            .Sarx { dst, .. } | .Bzhi { dst, .. } | .KmovToGpr { dst, .. } |
+            .ImulReg { dst, .. } | .ImulImm { dst, .. } | .StackArrLoad { dst, .. } |
+            .CallerStackLoad { dst, .. } | .VecToGpr { dst, .. } | .Setcc { dst, .. } |
+            .AdcReg { dst, .. } => gp |= 1u64 << dst.to_u8().to_u64()
+            .StackLoad { reg, is_pop: false, .. } => gp |= 1u64 << reg.to_u8().to_u64()
+            .Xchg { lhs, rhs, .. } => gp |= (1u64 << lhs.to_u8().to_u64()) | (1u64 << rhs.to_u8().to_u64())
+            .JmpTable { scratch, base, .. } => gp |= (1u64 << scratch.to_u8().to_u64()) | (1u64 << base.to_u8().to_u64())
+            .Cqo { .. } | .DivU { .. } | .DivS { .. } | .Mul { .. } => gp |= 1u64 << mallow.isa.MachReg.Rdx.to_u8().to_u64()
+            .StackZero { .. } => gp |= 1u64 << mallow.isa.MachReg.R11.to_u8().to_u64()
+            .CallSafe { callee, .. } => {
+                let name = b.callee_symbols[callee.to_u64()]
+                if b.index.proc_by_name.get_cloned(name) is .Some(pi) && b.index.procs[pi].cold { continue }
+                gp |= mallow.ir.X86_COLD_GP
+                fp |= mallow.ir.X86_COLD_FP
+            }
+            .VecLoad { dst, .. } | .GprToVec { dst, .. } | .VecAluMem { dst, .. } |
+            .VecLoadMasked { dst, .. } => fp |= 1u64 << dst.reg.number().to_u64()
+            .VecPure { op } => {
+                if op is .RR { op: .Vptest, .. } | .Sse { op: .Ucomiss, .. } | .Sse { op: .Ucomisd, .. } { continue }
+                match op {
+                    .Vzeroupper => {}
+                    .RR { dst, .. } | .RRR { dst, .. } | .RRI { dst, .. } |
+                    .Sse { dst, .. } | .RRRI { dst, .. } | .Vpblendvb { dst, .. } |
+                    .Sha { dst, .. } | .MaskRR { dst, .. } => fp |= 1u64 << dst.reg.number().to_u64()
+                }
+            }
+            _ => {}
+        }
+    }
+    (gp, fp & mallow.ir.X86_COLD_FP)
+}
+
 priv fn lower_proc_x86(
     idx: mallow.ir.ModuleIndex,
     pr: mallow.ir.IrProc,
@@ -1242,29 +1339,6 @@ priv fn lower_proc_x86(
     let used = x86_allocate_bank(mut dry.gp, pr, false, caller.map { r => r.to_u8() }, callee.map { r => r.to_u8() },
         param_entry_homes, has_raw_asm, loop_headers, mut raw_spills, mut dead_ops, mut homes, mut cur_frame)?
     let spill_bytes = cur_frame - slots_end_frame + max_out_stack_bytes
-    let saved_regs: Vec<mallow.isa.MachReg> = []
-    if fuel.is_some() { saved_regs.push(.Rbp) }
-    for r in callee { if used.contains(r.to_u8()) { saved_regs.push(r) } }
-
-    if pr.cold {
-        for r in caller { saved_regs.push(r) }
-        saved_regs.push(.R10)
-        saved_regs.push(.R11)
-        cur_frame += 120
-    }
-
-    // Align frame bytes so SysV64 call alignment `(saved * 8 + frame) % 16 == 8` holds for calls,
-    // and leaf frame stays 16B-aligned (0 when empty).
-    let saved_bytes = saved_regs.len().to_u32() * 8
-    let frame_bytes: u32 = if has_calls {
-        let base = mallow.ir.align_up_u32(cur_frame, 8)
-        if ((saved_bytes + base) % 16) == 8 { base } else { base + 8 }
-    } else if cur_frame > 0 {
-        mallow.ir.align_up_u32(cur_frame, 16)
-    } else {
-        0
-    }
-
     // In an unsafe proc, `rax = &symbol` lowers to GlobalAddr followed by
     // a named Copy. Raw assembly reads the physical register invisibly to
     // SSA. Give both values that home so coalescing cannot discard the move
@@ -1288,8 +1362,6 @@ priv fn lower_proc_x86(
     let b = x86_builder(idx, pr, reversed_views, homes, slot_offsets, const_vals, cmp_vals, store_only_cast, slice_idx_fold)
     b.wipe_spills = wipe_spills
     b.fp_scratch = fp_scratch
-    b.saved_regs = saved_regs.clone()
-    b.frame_bytes = frame_bytes
     b.has_stack_args = has_stack_args
     b.vectors.args = vec_args
     if fuel is .Some(fi) { b.fuel_reg = mallow.isa.sysv_arg_reg(fi) }
@@ -1310,29 +1382,6 @@ priv fn lower_proc_x86(
     }
 
     let guard_len = b.insns.len()
-
-    // 8. Emit prologue: push callee-saved regs + `sub rsp, frame_bytes`
-    for r in saved_regs {
-        b.insns.push(.StackStore { reg: r, disp: 0, is_push: true })
-        if r is .Rbp && fuel is .Some(i) {
-            let .Some(src) = mallow.isa.sysv_arg_reg(i) else { fail X86LowerError { message: "invalid fuel register" } }
-            b.insns.push(.MovReg { w: .W64, dst: .Rbp, src })
-        }
-    }
-    if frame_bytes > 0 {
-        b.insns.push(.AdjRsp { delta: 0 - frame_bytes.to_i64() })
-        if pr.cold { cold_xmm_frame(mut b, true) }
-        // Cover the padded slot area before argument relocation. R11 is
-        // caller-saved and never carries an incoming SysV argument.
-        if pr.slots.any({ sl => sl.ty is .Array { .. } || !(narrow_norm_for_ty(sl.ty) is .None) }) {
-            if fuel.is_some() {
-                fail X86LowerError { message: "bounded cannot use a stack initializer with an implicit machine loop" }
-            }
-            b.insns.push(.StackZero { bytes: slots_end_frame })
-        }
-    }
-
-    emit_x86_entry(mut b, pr, param_entry_homes, has_raw_asm)
 
     // 4. Identify empty trampoline blocks (including blocks whose incoming/outgoing SSA edge args
     // coalesced to zero moves!) so branches target their final destination directly!
@@ -1432,35 +1481,70 @@ priv fn lower_proc_x86(
     // DFS covers all reachable successors. A loop without a break can
     // leave a synthetic return block with no predecessors or saved frame.
 
-    let exhausted: Vec<u64> = []
-    // Lower every non-trampoline basic block & its outgoing CFG edges in hot-first order
-    for oi in 0..emit_order.len() {
-        let bi = emit_order[oi]
-        // A coalesced preheader may have no instructions. Keep the
-        // canonical ABI entry distinct from the loop's inductive invariant.
-        if b.insns.is_empty() && loop_depths[bi] > 0 { b.insns.push(.Nop) }
-        b.block_start_pc[bi] = b.insns.len().to_u32()
-        // Charge once per entered iteration, after the source condition.
-        // This includes empty bodies and all continue paths.
-        if fuel.is_some() && fuel_body(pr.blocks[bi].label) {
-            b.insns.push(.CmpImm { w: .W64, lhs: .Rbp, imm: 0 })
-            exhausted.push(b.insns.len())
-            b.insns.push(.Jcc { cond: .Eq, target_pc: 0 })
-            b.insns.push(.AluImm { op: .Sub, w: .W64, dst: .Rbp, imm: 1 })
-        }
-        let next_live = if oi + 1 < emit_order.len() { emit_order[oi + 1] } else { nb }
-        emit_block_x86(mut b, bi, next_live, tramp_final, dead_ops)?
-        if fuel.is_none() && oi > 0 && loop_depths[bi] > 0 && !(pr.kind is .Unsafe) && !pr.has_unsafe_block {
-            rotate_counted_loop(mut b, emit_order[oi - 1], bi, next_live)
-        }
+    let saved_regs: Vec<mallow.isa.MachReg> = []
+    if fuel.is_some() { saved_regs.push(.Rbp) }
+    if pr.cold {
+        let trial = b.clone()
+        trial.frame_bytes = cur_frame
+        x86_physical_body(mut trial, pr, param_entry_homes, has_raw_asm, slots_end_frame,
+            emit_order, loop_depths, tramp_final, dead_ops)?
+        let (gp, fp) = x86_cold_writes(trial)
+        b.cold_fp = fp
+        for r in callee { if gp & (1u64 << r.to_u8().to_u64()) != 0 { saved_regs.push(r) } }
+        caller.push(.R10)
+        caller.push(.R11)
+        for r in caller { if gp & (1u64 << r.to_u8().to_u64()) != 0 { saved_regs.push(r) } }
+        cur_frame += fp.popcount().to_u32() * 8
+    } else {
+        for r in callee { if used.contains(r.to_u8()) { saved_regs.push(r) } }
     }
 
-    for e in b.fuel_exhausted { exhausted.push(e) }
-    if !exhausted.is_empty() {
-        let exit_pc = b.insns.len().to_u32()
-        patch_jcc_list(mut b, exhausted, exit_pc)
-        b.insns.push(.MovImm { w: .W32, dst: .Rax, imm: 0 })
-        emit_epilogue_and_ret(mut b)
+    // Align frame bytes so SysV64 call alignment `(saved * 8 + frame) % 16 == 8` holds for calls,
+    // and align cold local storage after the exact pushes. Empty leaves need no padding.
+    let saved_bytes = saved_regs.len().to_u32() * 8
+    let frame_bytes: u32 = if has_calls || (pr.cold && cur_frame > 0) {
+        let base = mallow.ir.align_up_u32(cur_frame, 8)
+        if ((saved_bytes + base) % 16) == 8 { base } else { base + 8 }
+    } else if cur_frame > 0 {
+        mallow.ir.align_up_u32(cur_frame, 16)
+    } else {
+        0
+    }
+
+    b.saved_regs = saved_regs.clone()
+    b.frame_bytes = frame_bytes
+    // Emit prologue: push callee-saved regs + `sub rsp, frame_bytes`
+    for r in saved_regs {
+        b.insns.push(.StackStore { reg: r, disp: 0, is_push: true })
+        if r is .Rbp && fuel is .Some(i) {
+            let .Some(src) = mallow.isa.sysv_arg_reg(i) else { fail X86LowerError { message: "invalid fuel register" } }
+            b.insns.push(.MovReg { w: .W64, dst: .Rbp, src })
+        }
+    }
+    if frame_bytes > 0 {
+        b.insns.push(.AdjRsp { delta: 0 - frame_bytes.to_i64() })
+        if pr.cold { cold_xmm_frame(mut b, true) }
+    }
+    x86_physical_body(mut b, pr, param_entry_homes, has_raw_asm, slots_end_frame,
+        emit_order, loop_depths, tramp_final, dead_ops)?
+
+    if pr.cold {
+        // Replace return markers in place. The last one can fall through.
+        let end = b.insns.len()
+        if end > 0 && b.insns[end - 1] is .Ret { let _ = b.insns.pop() ?? .Ret }
+        let exit = b.insns.len().to_u32()
+        let needed = b.insns.len() < end
+        for pc in 0..b.insns.len() {
+            if b.insns[pc] is .Ret {
+                b.insns[pc] = .Jmp { target_pc: exit }
+                b.pc_labels.insert(exit, ".L_${pr.name}_return")
+                needed = true
+            }
+        }
+        if needed {
+            emit_epilogue(mut b)
+            b.insns.push(.Ret)
+        }
     }
 
     // 4b. Every failed export `requires` guard stops at one cold `ud2`. Returning
@@ -1963,10 +2047,12 @@ priv fn store_reg_to_home(mut b: X86ProcBuilder, src: mallow.isa.MachReg, home: 
 // Scalar homes occupy only the low qword. Keep these words above all
 // locals, spills and outgoing arguments, including alignment padding.
 priv fn cold_xmm_frame(mut b: X86ProcBuilder, save: bool) {
+    let off = b.frame_bytes.to_i64()
     for i in 1u8..16 {
+        if b.cold_fp & (1u64 << i.to_u64()) == 0 { continue }
+        off -= 8
         let .Some(reg) = mallow.isa.vec_reg(i) else { continue }
         let v = mallow.isa.MachVecOperand { reg, w: .W128 }
-        let off = b.frame_bytes.to_i64() - i.to_i64() * 8
         let mem = mallow.isa.MachVecMem {
             addr: mallow.isa.MachAddress { base: .Some(.Rsp), index: .None, scale: 1, disp: off, global_rid: .None }
             bytes: 8
@@ -2000,7 +2086,7 @@ priv fn emit_epilogue(mut b: X86ProcBuilder) {
 }
 
 priv fn emit_epilogue_and_ret(mut b: X86ProcBuilder) {
-    emit_epilogue(mut b)
+    if !b.pr.cold { emit_epilogue(mut b) }
     b.insns.push(.Ret)
 }
 

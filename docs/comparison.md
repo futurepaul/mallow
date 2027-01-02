@@ -10,7 +10,7 @@
 
 **The compiler is written in Blood.** Lean checks its output, so you can leave code generation, register allocation and object emission outside the safety proof's trust boundary. You still trust the front end and the [policy and IR serializers](verification.md#trusted-computing-base).
 
-The [v0.2.0 downloads](faq.md#do-i-have-to-install-lean-4-to-run-mallow) include the checker. [An AVX-512 build](faq.md#how-fast-is-certification-doesnt-formal-verification-take-hours) took **14.2 ms** on an M4 Pro (median of 15 warm builds with v0.1.0). On [`main`](status.md#what-shipped-on-main), [20 audits and four demos](verification.md#counting-theorems) cover **35,424 environment theorems**, including generated helpers, with **0 `sorry` and 0 `bv_decide`**.
+The [v0.2.0 downloads](faq.md#do-i-have-to-install-lean-4-to-run-mallow) include the checker. [An AVX-512 build](faq.md#how-fast-is-certification-doesnt-formal-verification-take-hours) took **14.2 ms** on an M4 Pro (median of 15 warm builds with v0.1.0). On [`main`](status.md#what-shipped-on-main), [20 audits and four demos](verification.md#counting-theorems) cover **35,576 environment theorems**, including generated helpers, with **0 `sorry` and 0 `bv_decide`**.
 
 ## What that buys in a real application
 

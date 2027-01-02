@@ -413,9 +413,9 @@ private def SparseProc.expand (names : Array String) (procs : List WireMachProc)
     Option WireMachProc := do
   let p := s.proc
   let c := p.cert
-  if p.result.cold && !X86.Cold.valid p.insns c.arrays then
-    return { p with inferenceFailure := some (0,"invalid cold save/restore frame") }
   let prog := (bundleOf names procs p).prog
+  if p.result.cold && !X86.Cold.valid (X86.Cold.saved p.insns prog) p.insns c.arrays then
+    return { p with inferenceFailure := some (0,"invalid cold save/restore frame") }
   let some entry ← s.invs[0]? | none
   if (s.invs.all Option.isNone (start := 1)) && c.fallRens.all List.isEmpty &&
       c.branchRens.all List.isEmpty then

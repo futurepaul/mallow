@@ -56,7 +56,7 @@ theorem jump_sound {pc g} (ok : closed p im.code g = true)
   · cases take <;> simp [pos] at lo ⊢ <;> omega
 
 def Progress (p : Arm64Policy) (im : Image) (e : State) (g : Graph) (s : State) (i : Arm64Insn) : Prop :=
-  (∃ name t q, i = .bl name ∧ step im s i = some t ∧ q ∈ p.targets ∧
+  (∃ name t q, i = .bl name ∧ step im s i = some t ∧ q ∈ p.targets ∧ q.cold = coldTarget p.targets name ∧
     Entry (p.forProc q) im t ∧ ∀ u, Returned im t u im.shared q.cold → AtNode im e g (resume u)) ∨
   (∃ k t q, i = .b k ∧ step im s i = some t ∧ q ∈ p.targets ∧
     Entry (p.forProc q) im t ∧ Returned im e t im.shared p.cold ∧ q.cold = p.cold ∧
@@ -120,7 +120,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     simp [guard,Option.bind_eq_some_iff] at trans
     obtain ⟨⟨q,hq,rfl,cold,borrow⟩,rfl⟩ := trans
     obtain ⟨addr,resolve,dest⟩ := he.linked q hq
-    refine ⟨q.name,callState s addr,q,rfl,?_,hq,borrow_sound he h borrow dest,?_⟩
+    refine ⟨q.name,callState s addr,q,rfl,?_,hq,cold,borrow_sound he h borrow dest,?_⟩
     · simp [step,valid,guard,resolve,callState,State.put]
     · intro u post
       rw [cold] at post
@@ -425,7 +425,7 @@ private theorem certify_shared {cert} (ok : arm64_certify p cert im.code = true)
         obtain ⟨_,hr,hx',_,fi,post⟩ := node_progress wf ent layout cl node
         rw [hf] at fi
         cases fi
-        rcases post with ⟨name,t,q,_,ht,hq,child,cont⟩ | ⟨_,_,_,eq,_⟩ | ⟨nc,_⟩
+        rcases post with ⟨name,t,q,_,ht,hq,_,child,cont⟩ | ⟨_,_,_,eq,_⟩ | ⟨nc,_⟩
         · rw [st] at ht
           cases ht
           have data : target.bytes = source.bytes ∧ target.x .x18 = source.x .x18 := by

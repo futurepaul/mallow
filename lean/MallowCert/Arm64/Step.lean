@@ -614,6 +614,7 @@ def prep (p : Arm64Policy) (pc : Nat) (i : Arm64Insn) (a : Abs) : Abs :=
   | .mem (.str .w64) n _ _ => nameReg g n a
   | .mem (.ldr .w64) _ n (.scaled k) => nameSlot g n (k.toNat*8) a
   | .csel _ _ n m _ => nameReg (g+1) m (nameReg g n a)
+  | .shiftImm .lsl .w64 _ n _ => nameReg g n a
   | .extend op _ n =>
     if needAtom op (a.reg n) then bindLoc g (.reg n) a else nameReg g n a
   | _ => a
@@ -636,8 +637,8 @@ theorem prep_sound (h : Holds im e ν a s) (pc : Nat) (i : Arm64Insn) : ∃ ν',
     · obtain ⟨_,h⟩ := sum_name_sound (p := p) h (ghostAt pc 0) n
       exact sum_name_sound h _ _
   case h_5 => exact sum_name_sound h _ _
-  case h_16 => exact ⟨_,h⟩
-  case h_15 => split <;> first | exact bind_sound h _ _ | exact name_sound h _ _
+  case h_17 => exact ⟨_,h⟩
+  case h_16 => split <;> first | exact bind_sound h _ _ | exact name_sound h _ _
   case h_14 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
   case h_13 =>
     unfold nameSlot
@@ -817,6 +818,7 @@ theorem select_sound (h : Holds im e ν a s) {w : Arm64Width} {n m : R} {c : Arm
 private def shiftVal (a : Abs) (op : Alu) (w : Arm64Width) (v : Value) (k : X) : Value :=
   match op, w, v with
   | _, _, .lit x => .lit (aluResult w x k op)
+  | .lsl, .w64, .ref i => aluVal .mul .w64 (.ref i) (.lit (BitVec.twoPow 64 (k.toNat % 64)))
   | .lsr, .w64, .ref i => below (BitVec.ofNat 64 (upper a.edges i) >>> (k.toNat % 64))
   | .lsr, .w64, .bits iv _ => below (iv.hi >>> (k.toNat % 64))
   | _, _, _ => aluVal op w v (.lit k)
@@ -833,6 +835,9 @@ private theorem shiftVal_sound (h : Holds im e ν a s) {x : X} {v : Value} (hv :
   unfold shiftVal
   split
   · cases hv; rfl
+  · change Value.den _ _ (x <<< (k.toNat % 64)) _
+    rw [← BitVec.mul_twoPow_eq_shiftLeft]
+    exact alu_sound hv (z := .lit (BitVec.twoPow 64 (k.toNat % 64))) rfl .mul .w64
   · rename_i i
     apply shr
     rw [hv,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (Nat.lt_succ_of_le (upper_cap a.edges i))]

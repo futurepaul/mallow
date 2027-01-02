@@ -163,7 +163,7 @@ On `main` after v0.2.0, use `table match` to make a fallback to branches a build
 
 Run `mallow check --report-proc run vm.mlw` for a handler named `run`. The [Lowering Checker](docs/verification.md#lowering-checker) shows spills, remaining checks and jump tables. Pin a value with `pin lease` or require `no_spill` and `no_bounds_checks` for the whole procedure.
 
-- **Rare calls.** A private [`cold proc`](docs/verification.md#cold-procedures) saves more registers in the callee, so the hot loop can keep its state in registers. [VM and filter measurements](docs/comparison.md#what-that-buys-in-a-real-application) compare it with ordinary calls.
+- **Rare calls.** A private [`cold proc`](docs/verification.md#cold-procedures) preserves extra registers for the hot loop. The callee saves only those it can clobber and shares one epilogue across returns. [VM and filter measurements](docs/comparison.md#what-that-buys-in-a-real-application) compare it with ordinary calls.
 - **Checked arithmetic.** [`add_ovf`, `sub_ovf` and `mul_ovf`](docs/verification.md#paired-arithmetic) return a wrapping result and a flag. Chain `add_carry` or `sub_borrow` across unsigned limbs.
 - **Native memory.** [Byte offsets](docs/verification.md#guarded-arenas-and-byte-offsets) let SIMD code scan a word slice without changing the ABI. A separate `guarded_u32` contract lets a VM with an MMU-protected arena omit a bounds comparison on each `u32` lookup.
 
@@ -313,19 +313,19 @@ The last four rows cover compared procedures and supported operations. A proof a
 
 ### Proof audits
 
-**[35,424 audited Lean theorems](docs/verification.md#counting-theorems)** on `main`. The 20 audits count 34,881 and four demos add 543, including Lean-generated helpers and overlap between audits. **0 `sorry`**, 0 forbidden axioms. The [ratchet](lean/ratchet.txt) reports `bv_decide` **0/0** and `maxHeartbeats` **29/29**. Only `[propext, Classical.choice, Quot.sound]` are allowed.
+**[35,576 audited Lean theorems](docs/verification.md#counting-theorems)** on `main`. The 20 audits count 35,033 and four demos add 543, including Lean-generated helpers and overlap between audits. **0 `sorry`**, 0 forbidden axioms. The [ratchet](lean/ratchet.txt) reports `bv_decide` **0/0** and `maxHeartbeats` **29/29**. Only `[propext, Classical.choice, Quot.sound]` are allowed.
 
 | Audit | Theorems | Audit | Theorems | Audit or demo | Theorems |
 | --- | ---: | --- | ---: | --- | ---: |
-| [x86-64](lean/MallowCert/Audit.lean) | 14,510 | [PTX CFG-TV](lean/MallowCert/Ptx/CfgTvAudit.lean) | 610 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 200 |
-| [ARM64](lean/MallowCert/Arm64Audit.lean) | 6,610 | [io_uring](lean/MallowCert/Core/IoRingAudit.lean) | 472 | [Wasm oracle import](lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
+| [x86-64](lean/MallowCert/Audit.lean) | 14,611 | [PTX CFG-TV](lean/MallowCert/Ptx/CfgTvAudit.lean) | 610 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 200 |
+| [ARM64](lean/MallowCert/Arm64Audit.lean) | 6,650 | [io_uring](lean/MallowCert/Core/IoRingAudit.lean) | 472 | [Wasm oracle import](lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
 | [PTX](lean/MallowCert/PtxAudit.lean) | 2,967 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 480 | [IEEE-754](lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
 | [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,989 | [Language](lean/MallowCert/LangAudit.lean) | 377 | [Spec & BumperCars](examples/lean_spec_demo/BumperCars.lean) | 336 |
 | [Syscall, I/O & GPU guards](lean/MallowCert/GuardAudit.lean) | 1,442 | [JIT stencils](lean/MallowCert/Core/StencilAudit.lean) | 300 | [DeterministicSim](examples/deterministic_sim/DeterministicSim.lean) | 100 |
-| [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,396 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 | [Wasm oracle](examples/wasm_oracle_demo/Equiv.lean) | 74 |
+| [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,405 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 | [Wasm oracle](examples/wasm_oracle_demo/Equiv.lean) | 74 |
 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,112 | [Metal](lean/MallowCert/Metal/Audit.lean) | 262 | [CrossTarget](examples/lean_spec_demo/CrossTarget.lean) | 33 |
-| [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 1,023 | [Integer SIMD](lean/MallowCert/Core/SimdAudit.lean) | 224 | [Arithmetic flags](lean/MallowCert/Core/ArithFlagsAudit.lean) | 300 |
-| **20 audits** | **34,881** | **Four demos** | **543** | **Total** | **35,424** |
+| [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 1,025 | [Integer SIMD](lean/MallowCert/Core/SimdAudit.lean) | 224 | [Arithmetic flags](lean/MallowCert/Core/ArithFlagsAudit.lean) | 300 |
+| **20 audits** | **35,033** | **Four demos** | **543** | **Total** | **35,576** |
 
 Run `(cd lean && lake build)` to reproduce the counts. [Three generators](docs/verification.md#blood-code-generated-from-lean) keep the compiler, seccomp filter, `io_uring` ABI and JIT stencil catalog in sync with Lean.
 

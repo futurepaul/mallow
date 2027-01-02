@@ -152,3 +152,39 @@ test "byte SIMD word cursor and loop invariant displacement" {
         }
     }
 }
+
+test "byte SIMD spilled cursor survives limit slot reuse and join in direct and inline copies" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for (arch, target, width) in [
+            ("x86_64", mallow.syntax.TargetArch.X86_64, 32u64),
+            ("x86_64", .X86_64, 16u64),
+            ("arm64", .Arm64, 16u64)
+        ] {
+            let fixture = std.sys.Fs.read_text("../tests/byte_simd/$arch-spill.mlw")?
+            if width == 16 && arch == "x86_64" {
+                fixture = fixture.replace("v256", "v128").replace("pb + 8", "pb + 24").replace("vzeroupper;", "")
+            }
+            let offset = 40 - width
+            for scale in ["* 8", "<< 3"] {
+                let direct = fixture.replace("5) << 3", "5) $scale")
+                let ops = "  lease v:"
+                ops.push(direct.split("  lease v:")[1].split("  return y")[0])
+                let helper = "inline proc copy_at(h:mut slice<u64>, pb:u64) {\n$ops}\n"
+                let expanded = direct.replace(ops, "  copy_at(h, pb);\n").replace("export proc", "${helper}export proc")
+                for src in [direct, expanded] {
+                    let report = lc_check_src(src, target)
+                    assert report.errors.is_empty()
+                    let spills = report.procs[1].spilled
+                    assert spills.any({ s => s.name == "pb" }) && spills.any({ s => s.name == "blim" })
+                    check_native_access(src, true)?
+                    // Move either access exactly one byte beyond the slice.
+                    check_native_access(src.replace("pb + $offset]", "pb + ${offset + 1}]"), false)?
+                    check_native_access(src.replace("ptr + pb]", "ptr + pb + ${offset + 1}]"), false)?
+                    // Make the store the first access using the guarded cursor.
+                    let store = src.replace("ptr + pb + $offset]", "ptr]").replace("ptr + pb]", "ptr + pb + $offset]")
+                    check_native_access(store, true)?
+                }
+            }
+        }
+    }
+}

@@ -27,6 +27,7 @@ priv struct Arm64Builder {
     homes: Vec<Arm64HomePair>
     slot_offsets: Vec<u32>
     saved_pairs: Vec<(mallow.isa.Arm64Reg, mallow.isa.Arm64Reg)>
+    cold_fp: u64 = 0
     // Among v8..v15, whose low halves belong to the caller. Unsafe code only.
     saved_fps: Vec<u8>
     frame_bytes: u32
@@ -610,10 +611,40 @@ priv fn arm64_invalid_bounded(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, 
         })
 }
 
-/// Shared lowering boundary. The object writers and the GAS printer read the
-/// same stream. The emitter runs twice over the same operations. The first
-/// run records which virtual registers each operation touches. The second one
-/// uses the registers and slots that the allocator chose for them.
+// Collect writes after allocation, including physical scratch registers.
+// The second emission uses final stack depths and regenerates CFG metadata.
+priv fn arm64_cold_writes(b: Arm64Builder) -> (u64, u64) {
+    let gp = 0u64
+    let fp = 0u64
+    for ins in b.code.insns {
+        match ins {
+            .Carry { d, .. } | .Alu { d, .. } | .ShiftImm { d, .. } |
+            .AddShift { d, .. } | .Mvn { d, .. } | .BitOne { d, .. } |
+            .AddImm { d, .. } | .Madd { d, .. } | .Mov { d, .. } |
+            .Movz { d, .. } | .Movk { d, .. } | .Cset { d, .. } |
+            .Csel { d, .. } | .Extend { d, .. } | .Adrp { d, .. } |
+            .AddLo12 { d, .. } | .Adr { d, .. } | .FromF { d, .. } |
+            .Fcvtz { d, .. } | .Bitop { d, .. } => gp |= 1u64 << d.code().to_u64()
+            .Mem { op, t, .. } => {
+                if op is .Str { .. } | .Strb | .Strh { continue }
+                gp |= 1u64 << t.code().to_u64()
+            }
+            .Bl { symbol } => {
+                if b.index.proc_by_name.get_cloned(symbol) is .Some(pi) && b.index.procs[pi].cold { continue }
+                gp |= mallow.ir.ARM64_COLD_GP
+                fp |= mallow.ir.ARM64_COLD_FP
+            }
+            .Crypto2 { d, .. } | .Crypto3 { d, .. } | .Fp { d, .. } |
+            .Neon { d, .. } | .ExtractV { d, .. } | .ShiftV { d, .. } |
+            .Vec8 { d, .. } => fp |= 1u64 << d.code().to_u64()
+            .MemF { store: false, t, .. } | .LdrQ { t, .. } => fp |= 1u64 << t.code().to_u64()
+            _ => {}
+        }
+    }
+    (gp, fp & mallow.ir.ARM64_COLD_FP)
+}
+
+/// Shared lowering boundary for both object writers and the GAS printer.
 priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>, reversed_views: Set<u64>,
     darwin: bool = false, helper: bool = false) -> Arm64Code {
     if arm64_invalid_bounded(idx, pr, helper) {
@@ -766,18 +797,26 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
         // Lean refuses these in a safe procedure.
         if pr.has_unsafe_block { b.saved_fps = arm64_caller_vectors(named_fp) }
     }
-    if pr.cold {
-        for r in 1u8..15 { used.push(r) }
-        frame.next += 184
-    }
-    arm64_save(mut b, used)
-    b.frame_bytes = mallow.ir.align_up_u32(frame.next, 16)
-    b.caller_stack_base = b.frame_bytes + (b.saved_pairs.len() + b.saved_fps.len()).to_u32() * 16
     b.recording = false
     b.label_seq = 0
     b.conds = Map.new()
     b.code = Arm64Code.new()
     b.code.op_pc = Vec.filled(pr.ops.len(), 0u32)
+    if pr.cold {
+        let trial = b.clone()
+        trial.frame_bytes = mallow.ir.align_up_u32(frame.next, 16)
+        trial.caller_stack_base = trial.frame_bytes
+        arm64_body(mut trial, params, elided)
+        let (gp, fp) = arm64_cold_writes(trial)
+        used = []
+        for r in 19u8..29 { if gp & (1u64 << r.to_u64()) != 0 { used.push(r) } }
+        for r in 1u8..15 { if gp & (1u64 << r.to_u64()) != 0 { used.push(r) } }
+        b.cold_fp = fp
+        frame.next += fp.popcount().to_u32() * 8
+    }
+    arm64_save(mut b, used)
+    b.frame_bytes = mallow.ir.align_up_u32(frame.next, 16)
+    b.caller_stack_base = b.frame_bytes + (b.saved_pairs.len() + b.saved_fps.len()).to_u32() * 16
     arm64_body(mut b, params, elided)
     b.code.homes = b.homes.clone()
     b.code.lowering = LoweringProcTelemetry {
@@ -1111,6 +1150,24 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
         b.code.label(exhaust)
         emit_arm64_mov_imm(mut b, .X0, 0)
         emit_arm64_epilogue_ret(mut b)
+    }
+    if b.pr.cold && !b.recording {
+        let end = b.code.insns.len()
+        let label = ".L_${b.pr.name}_return"
+        if end > 0 && b.code.insns[end - 1] is .Ret { let _ = b.code.insns.pop() ?? .Ret }
+        let branch = false
+        for pc in 0..b.code.insns.len() {
+            if b.code.insns[pc] is .Ret {
+                b.code.insns[pc] = .B { delta: 0 }
+                b.code.targets.insert(pc, label.clone())
+                branch = true
+            }
+        }
+        if branch { b.code.label(label) }
+        if branch || b.code.insns.len() < end {
+            emit_arm64_epilogue(mut b)
+            b.code.push(.Ret)
+        }
     }
 }
 
@@ -1558,7 +1615,7 @@ priv fn arm64_move(mut b: Arm64Builder, m: Arm64Move) {
 priv fn arm64_cold_frame(mut b: Arm64Builder, save: bool) {
     let off = b.frame_bytes
     for r in 1u8..32 {
-        if r >= 8 && r < 16 { continue }
+        if b.cold_fp & (1u64 << r.to_u64()) == 0 { continue }
         off -= 8
         emit_arm64_sp_fp(mut b, .W64, save, mallow.isa.arm64_vreg(r) ?? .V0, off)
     }
@@ -1579,7 +1636,7 @@ priv fn emit_arm64_epilogue(mut b: Arm64Builder) {
 }
 
 priv fn emit_arm64_epilogue_ret(mut b: Arm64Builder) {
-    emit_arm64_epilogue(mut b)
+    if !b.pr.cold { emit_arm64_epilogue(mut b) }
     b.code.push(.Ret)
 }
 

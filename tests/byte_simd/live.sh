@@ -13,7 +13,7 @@ compiler=${1:-mallow}
 src=$(dirname "$0")
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for name in "$arch" "$arch-bounds" cold; do
+for name in "$arch" "$arch-bounds" "$arch-spill" cold; do
     "$compiler" check --target "$arch" --deny-unsafe --certify-inproc --require-tv-all "$src/$name.mlw"
     "$compiler" build --target "$arch" --deny-unsafe --require-tv-all --emit "$format" \
         "$src/$name.mlw" -o "$tmp/$name.o"

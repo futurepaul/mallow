@@ -4,7 +4,7 @@
 
 ## What shipped on main
 
-**[20 Lean audits](verification.md#counting-theorems) cover 34,881 environment theorems. Four demos add 543, for 35,424 total.** The counts include Lean-generated helpers and overlap between audits. [`ArithFlagsAudit`](../lean/MallowCert/Core/ArithFlagsAudit.lean) accounts for 300 of the audit total. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`**, [`bv_decide` **0/0**, `maxHeartbeats` **29/29**](../lean/ratchet.txt).
+**[20 Lean audits](verification.md#counting-theorems) cover 35,033 environment theorems. Four demos add 543, for 35,576 total.** The counts include Lean-generated helpers and overlap between audits. [`ArithFlagsAudit`](../lean/MallowCert/Core/ArithFlagsAudit.lean) accounts for 300 of the audit total. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`**, [`bv_decide` **0/0**, `maxHeartbeats` **29/29**](../lean/ratchet.txt).
 
 ### Hot loops and VM dispatch
 

@@ -4,7 +4,7 @@ This is the ledger behind every safety claim in this repository. If another page
 
 This page describes [`main`](status.md#what-shipped-on-main), including work since the v0.2.0 binary release. `mallow build --deny-unsafe` runs the compiled Lean checker before writing an object, Wasm module, PTX, SPIR-V, Metal or WGSL. A rejection writes nothing. Static libraries contain checked objects.
 
-**There are three distinct claims.** Safety holds under the caller contract. [Translation validation](#translation-validation-cfg-tv-and-return-values) checks eligible code against the compiler's intermediate representation (IR). Proving that your algorithm meets an independent specification takes a [separate proof](#proving-the-answer). The [20 audits and four demos](#counting-theorems) cover **35,424 environment theorems**.
+**There are three distinct claims.** Safety holds under the caller contract. [Translation validation](#translation-validation-cfg-tv-and-return-values) checks eligible code against the compiler's intermediate representation (IR). Proving that your algorithm meets an independent specification takes a [separate proof](#proving-the-answer). The [20 audits and four demos](#counting-theorems) cover **35,576 environment theorems**.
 
 ## Target × property
 
@@ -115,20 +115,20 @@ Lean generates **ten Blood modules**. `scripts/build.sh` checks the first eight 
 
 ### Counting theorems
 
-**20 audits count 34,881 environment theorems. Four worked demos add 543, for 35,424 total.** We sum the 24 `Audited` lines from `lake build`, including private declarations and Lean-generated helpers. A theorem can contribute to more than one audit. For example, the x86-64 audit imports the arithmetic bridge and the separate arithmetic audit counts the underlying word laws.
+**20 audits count 35,033 environment theorems. Four worked demos add 543, for 35,576 total.** We sum the 24 `Audited` lines from `lake build`, including private declarations and Lean-generated helpers. A theorem can contribute to more than one audit. For example, the x86-64 audit imports the arithmetic bridge and the separate arithmetic audit counts the underlying word laws.
 
-The [source count](#reproduce-it) under `lean/MallowCert/` alone is **2,386 declaration lines**. Of these, 1,954 begin with `theorem ` and 432 have indentation, attributes or modifiers.
+The [source count](#reproduce-it) under `lean/MallowCert/` alone is **2,390 declaration lines**. Of these, 1,955 begin with `theorem ` and 435 have indentation, attributes or modifiers.
 
 | Audit or demo | Environment theorems |
 | --- | ---: |
-| [x86-64](../lean/MallowCert/Audit.lean) | 14,510 |
-| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 6,610 |
+| [x86-64](../lean/MallowCert/Audit.lean) | 14,611 |
+| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 6,650 |
 | [PTX](../lean/MallowCert/PtxAudit.lean) | 2,967 |
 | [Wasm32](../lean/MallowCert/WasmAudit.lean) | 1,989 |
 | [Syscall, I/O & GPU guards](../lean/MallowCert/GuardAudit.lean) | 1,442 |
-| [Shared core](../lean/MallowCert/Core/CoreAudit.lean) | 1,396 |
+| [Shared core](../lean/MallowCert/Core/CoreAudit.lean) | 1,405 |
 | [SPIR-V](../lean/MallowCert/Spirv/Audit.lean) | 1,112 |
-| [x86-64 CFG-TV](../lean/MallowCert/X86/CfgTvAudit.lean) | 1,023 |
+| [x86-64 CFG-TV](../lean/MallowCert/X86/CfgTvAudit.lean) | 1,025 |
 | [PTX CFG-TV](../lean/MallowCert/Ptx/CfgTvAudit.lean) | 610 |
 | [Wasm32 CFG-TV](../lean/MallowCert/Wasm/CfgTvAudit.lean) | 480 |
 | [io_uring](../lean/MallowCert/Core/IoRingAudit.lean) | 472 |
@@ -141,13 +141,13 @@ The [source count](#reproduce-it) under `lean/MallowCert/` alone is **2,386 decl
 | [WGSL](../lean/MallowCert/Wgsl/Audit.lean) | 200 |
 | [Wasm oracle import](../lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
 | [IEEE-754](../lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
-| **20 audits** | **34,881** |
+| **20 audits** | **35,033** |
 | [Spec & BumperCars](../examples/lean_spec_demo/BumperCars.lean) | 336 |
 | [DeterministicSim](../examples/deterministic_sim/DeterministicSim.lean) | 100 |
 | [Wasm oracle](../examples/wasm_oracle_demo/Equiv.lean) | 74 |
 | [CrossTarget](../examples/lean_spec_demo/CrossTarget.lean) | 33 |
 | **Four demos** | **543** |
-| **Total** | **35,424** |
+| **Total** | **35,576** |
 
 **0 `sorry`, 0 forbidden axioms.** The audits allow only `[propext, Classical.choice, Quot.sound]`. The [ratchet](../lean/ratchet.txt) reports **0/0** `bv_decide` tactic lines and **29/29** lines containing `maxHeartbeats`.
 
@@ -249,7 +249,9 @@ Use a private, safe `cold proc` for a rarely called helper. Only direct internal
 | ARM64 ELF64/Mach-O64 | X1–X14, X19–X29, LR and D1–D31 (low 64 bits of V1–V31) |
 | Wasm32 | Ordinary virtual locals, unchanged ABI |
 
-The module checks enforce integer return contracts. [`Core/ColdFrame`](../lean/MallowCert/Core/ColdFrame.lean) proves the save/restore sequence preserves scalar payloads across the body. [`run_xmm`](../lean/MallowCert/X86/ColdSound.lean) refines x86-64 execution using the scalar-payload oracle and certified callee return and memory-effect contracts for nested calls. [`concrete_d`](../lean/MallowCert/Arm64/ColdSound.lean) replays ARM64 execution through checked targets and completed calls. Neither proof promises preservation of upper vector lanes.
+Native cold procedures share one epilogue. The compiler scans physical writes after register allocation, including argument moves and scratch registers. Ordinary calls add every protected caller-saved register to the frame. A pure integer leaf needs no FP save area.
+
+The module checks enforce integer return contracts. Lean derives the FP save set independently from decoded instructions. For each protected low lane, [`Core/ColdFrame`](../lean/MallowCert/Core/ColdFrame.lean) combines a checked save and restore in a compact frame with a proof for lanes left untouched. [`run_xmm`](../lean/MallowCert/X86/ColdSound.lean) refines x86-64 execution using the scalar-payload oracle. [`concrete_d`](../lean/MallowCert/Arm64/ColdSound.lean) replays ARM64 execution through checked targets. Both proofs follow nested cold calls to establish preservation. Neither promises preservation of upper vector lanes.
 
 ### Guarded arenas and byte offsets
 
@@ -258,6 +260,8 @@ On x86-64 ELF64 and ARM64 ELF64/Mach-O64, `h: guarded_u32 mut slice<u64>` requir
 A single `h[i]` with `i: u32` needs no comparison against `h.len`, freeing its register when otherwise unused. The [x86-64 probes](../compiler/src/emit/guarded_u32_tests.blood) emit no bounds `cmp`, `jae` or `ud2`. An unrestricted `u64` index or a wider load still needs proof that the entire access fits. `--assumptions` and generated C headers state the host obligation. `--hermetic` rejects it.
 
 On the same targets, SIMD addresses such as `[h.ptr + pb]` use byte offsets (`scale = 1`) even on `slice<T>`. Lengths still count elements. For `u64` elements, [tests](../compiler/src/emit/byte_simd_tests.blood) cover `pb = pc * 8 + d` with bounded displacement and a [byte cursor](../tests/byte_simd/x86_64.mlw) advancing by `pb += 32`. Prove room for the displacement and the whole vector on every iteration. Stores require `mut slice<T>`. Ordinary slices need no MMU contract.
+
+The [x86-64](../tests/byte_simd/x86_64-spill.mlw) and [ARM64](../tests/byte_simd/arm64-spill.mlw) spill tests guard a byte cursor with `pb <= (h.len - 5) << 3`. When the limit's stack slot is reused, the checker retains the link from the live cursor to the scaled element bound across the join. The same check applies to multiplication by eight. A one-byte overrun still fails certification.
 
 ### Proving the answer
 
@@ -438,8 +442,8 @@ The Blood compiler's instruction selection, register allocation, optimization, o
 (cd lean && lake build)                        # all 20 audits and four demos
 (cd lean && lake exe mw-gen-iouring --check && lake exe mw-gen-stencil --check)
 ./scripts/build.sh                             # ratchet, mw-gen-blood --check, target/mallow
-grep -rh '^theorem ' lean/MallowCert | wc -l    # 1954
-grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc -l  # 2386
+grep -rh '^theorem ' lean/MallowCert | wc -l    # 1955
+grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc -l  # 2390
 target/mallow check --deny-unsafe --certify-inproc --assumptions examples/find_byte.mlw
 target/mallow build --deny-unsafe --emit elf examples/find_byte.mlw -o /tmp/find.o
 target/mallow verify /tmp/find.o --against examples/find_byte.mlw

@@ -7,6 +7,7 @@
 extern bool tx_eq_bytes_u(uint64_t *, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t);
 extern uint64_t repro1(uint64_t *, uint64_t, uint32_t);
 extern uint64_t repro2(uint64_t *, uint64_t, uint32_t, uint32_t);
+extern uint64_t spill(uint64_t *, uint64_t, uint64_t);
 extern double cold_roundtrip(double, double);
 
 int main(void) {
@@ -45,5 +46,26 @@ int main(void) {
         double x = i * 0.5, y = (i + 12) * 0.25;
         assert(cold_roundtrip(x, y) == x + 1.0 + y);
     }
+    // Exercise both guards, the last legal vector, and overlapping copies.
+#if defined(__x86_64__)
+    enum { width = 32, pinned = 6 };
+#else
+    enum { width = 16, pinned = 10 };
+#endif
+    for (unsigned n = 0; n <= 64; ++n) {
+        for (unsigned x = 0; x <= n + 1; ++x) {
+            uint64_t ref[64];
+            for (unsigned j = 0; j < 64; ++j) h[j] = ref[j] = j * 53 + n;
+            uint64_t sum = 0;
+            if (x + 5 <= n) {
+                memmove(ref + x, ref + x + 5 - width / 8, width);
+                sum = (x ^ 1) + 8;
+                for (unsigned j = 1; j <= pinned; ++j) sum += x ^ j;
+            }
+            assert(spill(h, n, x) == sum);
+            assert(!memcmp(h, ref, sizeof(ref)));
+        }
+    }
+    puts("PASS spilled byte SIMD, bounds and copy parity");
     puts("PASS tx_eq_bytes_u offsets 0..7, 768 mismatches, bounds, repro1, repro2, nested cold FP");
 }

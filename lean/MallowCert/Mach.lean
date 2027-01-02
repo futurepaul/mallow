@@ -1315,12 +1315,32 @@ def MachInsn.scalarResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : O
     return { bank, data := v.toBitVec.zeroExtend 512 }
   | _ => none
 
+/-- A vector oracle supplies the arithmetic payload, never the unrelated
+    registers. This also confines an opaque or unresolved operation. -/
+def MachInsn.vectorDst : MachInsn → Option (Fin 32)
+  | .vecPure (.sse .ucomiss ..) | .vecPure (.sse .ucomisd ..)
+  | .vecPure (.rr .vptest ..) => none
+  | .vecPure (.sse _ d _) | .vecPure (.sha _ d _) | .vecPure (.rr _ d _)
+  | .vecPure (.rrr _ d ..) | .vecPure (.rri _ d ..) | .vecPure (.rrri _ d ..)
+  | .vecPure (.vpblendvb d ..) | .vecPure (.maskRR _ d ..) | .vecLoad _ _ d _
+  | .vecAluMem _ d .. | .gprToVec _ d .. | .vecLoadMasked _ d .. => some d.index
+  | _ => none
+
+def MachInsn.commitVector (i : MachInsn) (bank : VecBank) (result : VecResult) : VecResult :=
+  {result with bank := (fun r =>
+    if i.vectorDst == some r then result.bank r
+    else if i == .vecPure .vzeroupper && r.val < 16 then ((bank r).truncate 128).zeroExtend 512
+    else bank r)}
+
 /-- Resolve only the current oracle entry. The projected step still checks
 capabilities, alignment, stack discipline and exact access width. -/
 def scalarOracle (prog : Array MachInsn) (s : MachineState) (maxRid : Nat) : MachineState :=
-  let result := prog[s.pc]?.bind fun i => i.integerResult s maxRid <|> i.scalarResult s maxRid
   { s with vecOracle := fun n =>
-      if n == s.vecCount then result.getD (s.vecOracle n) else s.vecOracle n }
+      if n == s.vecCount then
+        match prog[s.pc]? with
+        | some i => i.commitVector s.vregs ((i.integerResult s maxRid <|> i.scalarResult s maxRid).getD (s.vecOracle n))
+        | none => s.vecOracle n
+      else s.vecOracle n }
 
 def stepScalar (prog : Array MachInsn) (s : MachineState) (maxRid : Nat) : StepResult :=
   stepConcrete (prog.map (·.toInsn)) (scalarOracle prog s maxRid) maxRid

@@ -189,9 +189,6 @@ theorem tailBorrow_sound (he : Entry p im e) (h : Holds im e ν a s)
 
 /-- The callee may overwrite caller-saved registers, but no byte at or above
     the SP at the call. Initialized bytes, spilled slots and bounds remain. -/
-def coldTarget (targets : List ProcGrant) (name : String) :=
-  targets.any fun q => q.name == name && q.cold && !q.exported
-
 def afterCall (a : Abs) (cold : Bool) : Abs :=
   {a with cmp := none, reg := fun r => if r ∈ abiX cold then a.reg r else if r = .xzr then .ref Sym.zero else .top, init := a.init % 2^a.locals}
 
@@ -585,6 +582,11 @@ private def compact (a : Abs) : Abs := Id.run do
     for i in m.2.mentions do live := addSym live i
   if let some (i,_,l) := a.cmp then
     live := addSym (addSym live i) l
+  -- After a guard the last physical copy of the product may disappear.
+  -- Its operand still witnesses the element bound of a live byte cursor.
+  for d in a.edges do
+    if live.contains d.lhs then
+      if let .scaled i _ := d.rhs then live := addSym live i
   let hasDead := a.edges.any fun d =>
     (d.lhs.isGhost && !live.contains d.lhs) || (d.rhs.isGhost && !live.contains d.rhs)
   if !hasDead then return {a with reg}
@@ -889,7 +891,7 @@ def zeroedPrologue (p : Arm64Policy) (code : Array Arm64Insn) : Bool := Id.run d
   if let some (.addImm false .w64 .x29 .sp k) := code[pc]? then
     if k == 0 then pc := pc+1
   let some (.addImm true .w64 .sp .sp frame) := code[pc]? | return false
-  pc := pc+1 + (if p.cold then Cold.count else 0)
+  pc := pc+1 + (if p.cold then (Cold.saved p code).length else 0)
   for (off,size) in p.arrays do
     if off % wordBytes != 0 || size == 0 || off + size > frame.toNat then return false
     for i in [:(size + wordBytes - 1) / wordBytes] do

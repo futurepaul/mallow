@@ -164,4 +164,46 @@ theorem Exec.path {M : Type} {row : Nat → Row} {next : Nat → M → Nat → M
   | start => exact .start
   | more _ step ih => exact .more ih (edge step) step
 
+
+/-- The layout is reconstructed from native writes, including calls and
+    restore instructions. Its positions are dense, independent of register
+    number. A missing save cannot remove a body write from this list. -/
+def selected {α} (regs : List α) (lo hi : Nat) (writes : Nat → α → Bool) :=
+  regs.filter fun r => (List.range' lo (hi-lo)).any fun pc => writes pc r
+
+theorem index_iff {α} [BEq α] [LawfulBEq α] {xs : List α} (nd : xs.Nodup)
+    {i : Nat} (hi : i < xs.length) (d r : α) (hr : xs.idxOf r < xs.length) :
+    xs.getD i d = r ↔ i = xs.idxOf r := by
+  rw [List.getD_eq_getElem?_getD,List.getElem?_eq_getElem hi,Option.getD_some]
+  constructor
+  · intro eq
+    rw [← eq,nd.idxOf_getElem]
+  · rintro rfl
+    exact List.getElem_idxOf hr
+
+/-- Put the compact frame proof and the untouched-register proof together.
+    Only writes on checked in-procedure edges need a slot. -/
+theorem complete {M α : Type} [BEq α] [LawfulBEq α] {regs : List α}
+    {lo hi row entry pc t} {next : Nat → M → Nat → M → Prop}
+    {writes : Nat → α → Bool} (read : M → α → BitVec 64) (d : α)
+    (ok : check (selected regs lo hi writes).length lo hi row = true)
+    (run : Path row next lo entry pc t)
+    (saved : ∀ i < (selected regs lo hi writes).length,
+      read t ((selected regs lo hi writes).getD i d) = read entry ((selected regs lo hi writes).getD i d))
+    (keep : ∀ pc s dst u, next pc s dst u → ∀ r ∈ regs, writes pc r = false → read u r = read s r) :
+    ∀ r ∈ regs, read t r = read entry r := by
+  intro r hr
+  by_cases mem : r ∈ selected regs lo hi writes
+  · have h := List.idxOf_lt_length_of_mem mem
+    simpa [List.getD,List.getElem?_eq_getElem h] using saved _ h
+  simp only [selected,List.mem_filter,hr,true_and,List.any_eq_true,not_exists,not_and] at mem
+  simp only [check,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true] at ok
+  suffices lo ≤ pc ∧ pc < hi ∧ read t r = read entry r from this.2.2
+  clear saved
+  induction run with
+  | start => exact ⟨Nat.le_refl _,ok.1.1,rfl⟩
+  | @more pc s dst u _ edge st ih =>
+    have here : pc ∈ List.range' lo (hi-lo) := List.mem_range'_1.mpr (by omega)
+    have bounds := ((ok.2 pc here).2 dst edge).1
+    exact ⟨bounds.1,bounds.2,(keep _ _ _ _ st r hr (by simpa using mem pc here)).trans ih.2.2⟩
 end MallowCert.Core.ColdFrame

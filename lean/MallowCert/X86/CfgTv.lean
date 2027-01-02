@@ -1289,7 +1289,7 @@ entry. The separate safety theorem covers every possible oracle. -/
 theorem checked_oracle {code rows} (ok : checkLanes code rows = true)
     (s : MachineState) (rid : Nat) {row result i} (h : (s.pc,row) ∈ rows)
     (hi : code[s.pc]? = some i) (value : row.resolve i s rid = some result) :
-    (scalarOracle code s rid).vecOracle s.vecCount = result := by
+    (scalarOracle code s rid).vecOracle s.vecCount = i.commitVector s.vregs result := by
   obtain ⟨j,hj,eq,_⟩ := checkLanes_sound ok h
   rw [hi] at hj
   cases hj
@@ -1325,7 +1325,7 @@ theorem checked_binary_lane {code rows} (ok : checkLanes code rows = true)
   obtain ⟨v,rfl,proj⟩ := pure_projection eq
   let result := Core.Simd.binary (Mach.SimdRow.width w) l op (s.vregs a) (s.vregs b)
   let out : VecResult := {bank := fun i => if i.val == d.val then result else s.vregs i}
-  have hval : (scalarOracle code s rid).vecOracle s.vecCount = out := by
+  have hval : (scalarOracle code s rid).vecOracle s.vecCount = (MachInsn.vecPure v).commitVector s.vregs out := by
     apply checked_oracle ok s rid h hi
     simp [Mach.SimdRow.resolve,Mach.SimdRow.eval,bin,hw,guard,
       Nat.mod_eq_of_lt a.isLt,Nat.mod_eq_of_lt b.isLt,out,result]
@@ -1337,7 +1337,10 @@ theorem checked_binary_lane {code rows} (ok : checkLanes code rows = true)
   subst t
   change Core.Simd.lane l (((scalarOracle code s rid).vecOracle s.vecCount).bank d) j = _
   rw [hval]
-  simp only [out,beq_self_eq_true,↓reduceIte]
+  have dst : (MachInsn.vecPure v).vectorDst = some d := by
+    cases v <;> simp [MachInsn.simdRow,Mach.VecPureOp.row,Mach.VecOperand.arg] at eq
+    all_goals simp [MachInsn.vectorDst,Fin.ext_iff,eq]
+  simp only [MachInsn.commitVector,dst,out,beq_self_eq_true,↓reduceIte]
   exact Core.Simd.lane_binary _ _ _ _ _ hj
 
 end X86.Cfg

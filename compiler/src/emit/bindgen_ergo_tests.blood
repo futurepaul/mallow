@@ -476,6 +476,28 @@ test "verify_abi_layouts covers every layout and traps on a size or alignment th
     }
 }
 
+test "Rust CPU features follow calls, cyclic table targets and the default" {
+    let direct = ergo_rust(DIRECT_POPCNT)
+    let table = ergo_rust(TABLE_COUNTS)
+    for f in ["avx2", "bmi2", "popcnt"] {
+        let check = "is_x86_feature_detected!(\"$f\")"
+        assert direct.split(check).len() == 2
+        assert table.split(check).len() == 2
+    }
+    assert table.contains("is_x86_feature_detected!(\"lzcnt\")")
+    let base = ergo_rust(BASELINE_COUNTS)
+    assert base.contains("pub fn basic(n: u64) -> u64 {")
+    assert !base.contains("is_x86_feature_detected!")
+}
+
+test "Rust CPU features distinguish VEX and 512-bit FMA" {
+    let vex = ergo_rust("target x86_64(+avx2); export proc narrow() { vfmadd231ps ymm0, ymm1, ymm2; vzeroupper; }")
+    assert vex.contains("is_x86_feature_detected!(\"fma\")")
+    let evex = ergo_rust("target x86_64(+avx512f); export proc wide() { vfmadd231ps zmm0, zmm1, zmm2; vzeroupper; }")
+    assert evex.contains("is_x86_feature_detected!(\"avx512f\")")
+    for f in ["avx2", "fma", "avx512vl"] { assert !evex.contains("is_x86_feature_detected!(\"$f\")") }
+}
+
 test "bindgen --rust offers safe wrappers only for kernels that Lean covers" {
     let src = """
         target x86_64;

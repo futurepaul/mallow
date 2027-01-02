@@ -1,0 +1,105 @@
+namespace mallow.emit
+
+// Compute this on the original module, before bindgen drops private helpers.
+priv fn required_cpu_features(ir: mallow.ir.IrModule, root: str, extra: Vec<str> = []) -> Vec<str> {
+    let features: Vec<str> = []
+    for raw in ir.index.target_features { require_feature(mut features, raw, ir.target) }
+    for raw in extra { require_feature(mut features, raw, ir.target) }
+    if !(ir.target is .X86_64) { return features }
+
+    let pending: Vec<str> = [root.clone()]
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < pending.len() {
+        let name = pending[i].clone()
+        i += 1
+        if !seen.insert(name.clone()) { continue }
+        for pr in ir.procs {
+            if pr.name != name { continue }
+            let wide: Set<str> = Set.new()
+            for v in pr.vals {
+                if v.ty is .Prim(.V512) { let _ = wide.insert(v.name.clone()) }
+            }
+            for op in pr.ops {
+                if op is .Call { callee, .. } {
+                    pending.push(callee.clone())
+                } else if op is .TailCallTable { default_proc, targets, .. } {
+                    pending.push(default_proc.clone())
+                    for target in targets { pending.push(target.clone()) }
+                } else {
+                    infer_x86_op(op, wide, mut features)
+                }
+            }
+            break
+        }
+    }
+    // Mallow admits BMI2 shifts under +avx2. The CPU reports distinct bits.
+    if features.contains("avx2") { require_feature(mut features, "bmi2") }
+    features
+}
+
+// Normalize declarations and instruction spellings to runtime feature names.
+priv fn require_feature(mut features: Vec<str>, raw: str, target: mallow.syntax.TargetArch = .X86_64) {
+    if raw.starts_with("-") { return }
+    let f = if raw.starts_with("+") { let tail: view str = raw[1..]; tail.to_owned() } else { raw.clone() }
+    let name = match f {
+        "crc32" if target is .Arm64 => "crc"
+        "crc32" if target is .X86_64 => "sse4.2"
+        "tzcnt" if target is .X86_64 => "bmi1"
+        _ => f
+    }
+    if !features.contains(name) { features.push(name) }
+}
+
+priv fn zmm_operand(wide: Set<str>, raw: str) -> bool {
+    wide.contains(raw) || mallow.ir.physical_vector_bytes(raw) == .Some(64)
+}
+
+priv fn infer_x86_op(op: mallow.ir.IrOp, wide: Set<str>, mut features: Vec<str>) {
+    if op is .PrefixMask { bits, .. } | .MaskFromGpr { bits, .. } | .MaskToGpr { bits, .. } | .MaskAlu { bits, .. } {
+        require_feature(mut features, "avx512f")
+        if bits > 16 { require_feature(mut features, "avx512bw") }
+        // prefix_mask emits BZHI before KMOV.
+        if op is .PrefixMask { .. } { require_feature(mut features, "bmi2") }
+        return
+    }
+    let (m, zmm) = match op {
+        .ScalarBitOp { op: mnemonic, .. } => (mnemonic.clone(), false)
+        .InlineAsm { mnemonic, operands, .. } | .SimdPure { mnemonic, operands }
+        | .SimdMaskOp { mnemonic, operands, .. } => (mnemonic.clone(), operands.any({ v => zmm_operand(wide, v) }))
+        .SimdLoad { mnemonic, dst_vec: v, .. } | .SimdStore { mnemonic, src_vec: v, .. }
+        | .SimdFromGpr { mnemonic, dst_vec: v, .. } | .SimdToGpr { mnemonic, src_vec: v, .. } => (mnemonic.clone(), zmm_operand(wide, v))
+        _ => return
+    }
+    // Bit counts are classified as Base in the instruction allowlist.
+    if m == "popcnt" || m == "lzcnt" || m == "tzcnt" || m == "crc32" {
+        require_feature(mut features, m)
+        return
+    }
+    let kind = if mallow.isa.x86_insn_metadata(m) is .Some(spec) { spec.feature } else { mallow.isa.X86Feature.Base }
+    let masked = op is .SimdMaskOp { .. }
+    if zmm || masked || kind is .Evex | .Vbmi | .Vbmi2 | .Vnni {
+        require_feature(mut features, "avx512f")
+        if !zmm { require_feature(mut features, "avx512vl") }
+        if mallow.isa.evex_bw_op(m) || (masked && !(kind is .Vbmi2)) {
+            require_feature(mut features, "avx512bw")
+        }
+    } else if m.starts_with("v") {
+        require_feature(mut features, "avx")
+    }
+    // The 512-bit form of vfmadd231ps is covered by AVX-512F.
+    if !zmm && m == "vfmadd231ps" { require_feature(mut features, "fma") }
+    let feature = match kind {
+        .Bmi2 => "bmi2"
+        .Avx2 if !zmm && !masked => "avx2"
+        .Vbmi => "avx512vbmi"
+        .Vbmi2 => "avx512vbmi2"
+        .Vnni => "avx512vnni"
+        .F16c => "f16c"
+        .Aes => "aes"
+        .Pclmulqdq => "pclmulqdq"
+        .Sha => "sha"
+        .Base | .Avx2 | .Evex => return
+    }
+    require_feature(mut features, feature)
+}

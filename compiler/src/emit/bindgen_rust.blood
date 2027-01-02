@@ -247,19 +247,6 @@ priv fn emit_rust_extern(mut out: str, pr: mallow.ir.IrProc, trusted: Option<str
     out.push("        pub fn ${rust_ident(pr.name)}(${std.text.join(params, ", ")})${rust_return(pr)};\n")
 }
 
-// `is_*_feature_detected!` spellings. AVX2 also admits BMI2 in Mallow.
-priv fn rust_features(target: mallow.syntax.TargetArch, declared: Vec<str>) -> Vec<str> {
-    let result: Vec<str> = []
-    for item in declared {
-        if item.starts_with("-") { continue }
-        let feature = item.replace("+", "")
-        let name: str = if feature == "crc32" { if target is .Arm64 { "crc" } else { "sse4.2" } } else { feature }
-        if !result.contains(name) { result.push(name) }
-    }
-    if target is .X86_64 && result.contains("avx2") && !result.contains("bmi2") { result.push("bmi2") }
-    result
-}
-
 // References must satisfy every memory precondition of the export.
 priv fn rust_safe_wrapper(pr: mallow.ir.IrProc) -> bool {
     for p in pr.abi_params {
@@ -364,7 +351,7 @@ pub fn emit_rust_bindings(set: BindingSet, trusted: Map<str, str>, opts: RustBin
         let fault = trusted.get_cloned(pr.name)
         emit_rust_extern(mut calls, pr, fault)
         if fault.is_none() && rust_safe_wrapper(pr) {
-            emit_rust_wrapper(mut wrappers, idx, pr, rust_features(ir.target, set.features.get_cloned(pr.name) ?? []))
+            emit_rust_wrapper(mut wrappers, idx, pr, set.features.get_cloned(pr.name) ?? [])
         }
     }
     if !ir.procs.is_empty() {

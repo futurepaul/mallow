@@ -80,39 +80,6 @@ priv fn x86_path(tier: DispatchTierKind) -> bool {
     tier is .X86Base | .X86Avx2 | .X86Avx512 | .HostScalar
 }
 
-// Mallow permits some instruction mnemonics even without a target feature.
-// A baseline must remain safe through calls to local helpers, too.
-priv fn infer_x86_features(ir: mallow.ir.IrModule, root: str, mut features: Vec<str>) {
-    let pending: Vec<str> = [root.clone()]
-    let seen: Set<str> = Set.new()
-    let i: u64 = 0
-    while i < pending.len() {
-        let name = pending[i].clone()
-        i += 1
-        if !seen.insert(name.clone()) { continue }
-        for pr in ir.procs {
-            if pr.name != name { continue }
-            for op in pr.ops {
-                if op is .Call { callee, .. } {
-                    pending.push(callee.clone())
-                } else if op is .ScalarBitOp { op: mnemonic, .. } | .InlineAsm { mnemonic, .. } {
-                    match mnemonic {
-                        "popcnt" => features.push("popcnt")
-                        "crc32" => features.push("sse4.2")
-                        "tzcnt" => features.push("bmi1")
-                        "lzcnt" => features.push("lzcnt")
-                        _ => { if mnemonic.starts_with("v") { features.push("avx") } }
-                    }
-                } else if op is .SimdPure { .. } | .SimdLoad { .. } | .SimdStore { .. }
-                    | .SimdFromGpr { .. } | .SimdToGpr { .. } | .PrefixMask { .. }
-                    | .MaskFromGpr { .. } | .MaskToGpr { .. } | .MaskAlu { .. } | .SimdMaskOp { .. } {
-                    features.push("avx")
-                }
-            }
-        }
-    }
-}
-
 priv fn valid_feature(tier: DispatchTierKind, f: str) -> bool {
     match tier {
         .X86Base | .HostScalar => false
@@ -137,21 +104,11 @@ priv fn checked_target(entry: DispatchEntry, mut errors: Vec<str>) -> DispatchTa
         .GpuPtx | .HostScalar => true
     }
     if !arch_ok { errors.push("${entry.name}: ${t.tier} has wrong target ${entry.ir.target.name()}") }
-    // Never allow the caller to omit a feature declared by the compiled module.
-    let features = t.features.clone()
-    for f in entry.ir.index.target_features { features.push(f.clone()) }
-    if x86_path(t.tier) && entry.ir.target is .X86_64 {
-        infer_x86_features(entry.ir, t.symbol, mut features)
-    }
-    t.features = []
-    for raw in features {
-        if raw.starts_with("-") { continue }
-        let f = if raw.starts_with("+") { let tail: view str = raw[1..]; tail.to_owned() } else { raw.clone() }
-        if t.features.contains(f) { continue }
+    t.features = required_cpu_features(entry.ir, t.symbol, t.features)
+    for f in t.features {
         if !valid_feature(t.tier, f) {
-            errors.push("${entry.name}: unsupported feature '$raw' for ${t.tier} (${t.symbol})")
+            errors.push("${entry.name}: unsupported feature '$f' for ${t.tier} (${t.symbol})")
         }
-        t.features.push(f.clone())
     }
     t.features.sort()
     if t.min_len > 0 && !(t.tier is .GpuPtx) {

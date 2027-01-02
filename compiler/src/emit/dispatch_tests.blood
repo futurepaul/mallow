@@ -20,6 +20,40 @@ priv fn rejects(entries: Vec<DispatchEntry>, fragment: str) {
     assert std.text.join(errors, "\n").contains(fragment)
 }
 
+// Shared with Rust binding tests so both entry paths guard the same kernels.
+priv const DIRECT_POPCNT: str = """
+    target x86_64(+avx2, +bmi2);
+    export proc fast(n: u64) -> u64 { lease k: u64 = 0; popcnt k, n; return k; }
+    """
+
+priv const TABLE_COUNTS: str = """
+    target x86_64(+avx2);
+    table handlers = [step, count];
+    export proc fast(n: u64) -> u64 { return step(n); }
+    proc step(n: u64) -> u64 { return tailcall handlers[n else leading](n + 1); }
+    proc count(n: u64) -> u64 { lease k: u64 = 0; popcnt k, n; return k; }
+    proc leading(n: u64) -> u64 { lease k: u64 = 0; lzcnt k, n; return k; }
+    """
+
+priv const BASELINE_COUNTS: str = """
+    target x86_64;
+    proc unused(n: u64) -> u64 { lease k: u64 = 0; popcnt k, n; return k; }
+    export proc basic(n: u64) -> u64 { return n; }
+    export proc hint(xs: slice<u8>) { prefetcht0 [xs.ptr]; }
+    """
+
+test "dispatch CPU features follow calls, cyclic table targets and the default" {
+    let base = dispatch_entry("probe", .X86Base, "basic", BASELINE_COUNTS)
+    let hint = dispatch_entry("hint", .X86Base, "hint", BASELINE_COUNTS)
+    assert build_dispatch_plan("demo", [hint]) is .Ok(_)
+    for row in [(DIRECT_POPCNT, "MW_AVX2 | MW_POPCNT"), (TABLE_COUNTS, "MW_AVX2 | MW_POPCNT | MW_LZCNT")] {
+        let fast = dispatch_entry("probe", .X86Avx2, "fast", row.0)
+        let .Ok(plan) = build_dispatch_plan("demo", [base.clone(), fast]) else { assert false; return }
+        assert plan.procs[0].tiers[1].features.is_empty()
+        assert emit_c_dispatch_source(plan).contains(row.1)
+    }
+}
+
 test "dispatch validates types, mutability, arity, return types, definitions and baselines" {
     let base = probe_entry(.X86Base, "basic")
     rejects([base.clone(), probe_entry(.X86Base, "again")], "duplicate tier")

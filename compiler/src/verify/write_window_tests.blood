@@ -1,0 +1,196 @@
+namespace mallow.verify
+
+priv fn window_report(src: str) -> ModuleVerifyReport {
+    let compiled = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert compiled.diags.is_empty()
+    verify_module(compiled.ir, VerifyConfig.default())
+}
+
+priv fn rejects_window(src: str) {
+    assert mallow.diag.has_code(window_report(src).diags, "E0811")
+}
+
+test "write_window JSON writer reads live objects before the output and composes with bail" {
+    let report = window_report("""
+        export proc write_json_str(h:mut slice<u64>, start:u64, end:u64)->u32
+          requires start <= end
+          requires end <= h.len
+          on_bail(0) unchanged
+          writes h[start..end]
+        {
+            if start == 0 { return 0; }
+            lease ch:u64 = h[start - 1];
+            if ch == 0 { return 0; }
+            lease pos:u64 = start;
+            while pos < end {
+                h[pos] = ch;
+                pos += 1;
+            }
+            return 1;
+        }
+        """)
+    assert report.diags.is_empty()
+    assert report.assumptions.any({ s => s.contains("source IR only") })
+}
+
+test "write_window loop reads the whole slice and writes only the declared range" {
+    assert window_report("""
+        export proc copy(h:mut slice<u64>, start:u64, end:u64)
+          requires start <= end requires end <= h.len writes h[start..end] {
+            for i in start..end { h[i] = h[0]; }
+        }
+        """).diags.is_empty()
+}
+
+test "write_window rejects live object and one past stores at the store span" {
+    let prefix = "export proc f(h:mut slice<u64>, start:u64, end:u64) requires start > 0 requires start <= end requires end < h.len writes h[start..end] {\n"
+    for index in ["start - 1", "end"] {
+        let report = window_report("$prefix  h[$index] = 7;\n}")
+        assert report.diags.len() == 1
+        let d = report.diags[0]
+        assert d.code == "E0811" && d.line == 2 && d.col == 3
+        assert d.help.contains("writes h[start..end]")
+    }
+    rejects_window("export proc f(h:mut slice<u64>, start:u64) requires h.len > 0 writes h[start..h.len] { h[0] = 1; }")
+}
+
+test "write_window checks parameter types and rejects unsafe blocks" {
+    for clause in ["missing[0..1]", "n[0..1]", "xs[0..1]", "h[bad..1]", "h[h..1]", "h[0..flag]",
+                   "h[0..f]", "h[0..18446744073709551616]"] {
+        let src = "export proc f(h:mut slice<u8>, xs:slice<u8>, n:u64, flag:bool, f:f32) writes $clause {}"
+        assert mallow.diag.has_code(mallow.ir.compile_to_ir(src, .None).diags, "E0811")
+    }
+    for src in [
+        "export proc f(h:mut slice<u8>) writes h[0..h.len] { unsafe { nop; } }",
+        "export proc f(h:mut slice<u8>) writes h[0..h.len] { return; unsafe { nop; } }",
+        "inline proc g() { unsafe { nop; } } export proc f(h:mut slice<u8>) writes h[0..h.len] { g(); }"
+    ] { assert mallow.diag.has_code(mallow.ir.compile_to_ir(src, .None).diags, "E0811") }
+}
+
+test "write_window forwards readonly, immutable, contained and empty windows" {
+    let src = """
+        readonly proc inspect(dst:mut slice<u64>) {}
+        proc observe(dst:slice<u64>) {}
+        proc fill(lo:u64, dst:mut slice<u64>, hi:u64) writes dst[lo..hi] {
+            if lo < hi { if hi <= dst.len { dst[lo] = 1; } }
+        }
+        export proc f(h:mut slice<u64>, start:u64, end:u64)
+          requires start < end requires end <= h.len writes h[start..end] {
+            inspect(h);
+            observe(h);
+            fill(start + 1, h, end - 1);
+            fill(end, h, start);
+            fill(0, h, 0);
+        }
+        """
+    assert window_report(src).diags.is_empty()
+    rejects_window(src.replace("end - 1", "end + 1"))
+    rejects_window(src.replace("readonly ", ""))
+    rejects_window(src.replace("start + 1", "0"))
+}
+
+test "write_window checks all table tailcall targets and the default" {
+    let src = """
+        table entries = [one];
+        proc one(dst:mut slice<u64>, x:u64)->u64 writes dst[x..dst.len] { return x; }
+        readonly proc other(dst:mut slice<u64>, x:u64)->u64 { return x; }
+        export proc f(h:mut slice<u64>, start:u64)->u64 writes h[start..h.len] {
+            return tailcall entries[start else other](h, start);
+        }
+        """
+    assert window_report(src).diags.is_empty()
+    rejects_window(src.replace("writes dst[x..dst.len]", ""))
+    rejects_window(src.replace("readonly ", ""))
+}
+
+test "write_window enforces independent windows and little endian store width" {
+    let src = """
+        export proc f(h:mut slice<u8>, b:mut slice<u64>) requires h.len >= 16 requires b.len >= 2
+          writes h[4..8] writes b[1..b.len] {
+            store_u32_le(h, 4, u32(7));
+            b[1] = 0;
+        }
+        """
+    assert window_report(src).diags.is_empty()
+    rejects_window(src.replace("h, 4", "h, 5"))
+    rejects_window(src.replace("b[1] =", "b[0] ="))
+}
+
+test "write_window SIMD stores use byte displacement and full width on wider elements" {
+    let src = """
+        target x86_64(+avx2);
+        export proc f(h:mut slice<u64>) requires h.len >= 8 writes h[1..5] {
+            lease v:v256;
+            vmovdqu v, [h.ptr];
+            vmovdqu [h.ptr + 8], v;
+            vzeroupper;
+        }
+        """
+    assert window_report(src).diags.is_empty()
+    rejects_window(src.replace("+ 8", "+ 7"))
+    rejects_window(src.replace("+ 8", "+ 9"))
+}
+
+test "write_window workspace imports bounds by argument and verifies defining bodies" {
+    let root = WorkspaceSource { path: "main.mlw", src: """
+        import "lib.mlw";
+        export proc f(h:mut slice<u64>, start:u64) writes h[start..h.len] { put(h, start); }
+        """ }
+    let lib = WorkspaceSource { path: "lib.mlw", src: """
+        export proc put(dst:mut slice<u64>, lo:u64) writes dst[lo..dst.len] {
+            if lo < dst.len { dst[lo] = 1; }
+        }
+        """ }
+    assert check_workspace_sources([root.clone(), lib.clone()], .None).diags.is_empty()
+    for changed in [lib.src.replace("writes dst[lo..dst.len]", ""), lib.src.replace("dst[lo..", "dst[0.."),
+                    lib.src.replace("dst[lo] =", "dst[0] =")] {
+        let bad = WorkspaceSource { path: "lib.mlw", src: changed.clone() }
+        assert mallow.diag.has_code(check_workspace_sources([root.clone(), bad], .None).diags, "E0811")
+    }
+}
+
+test "write_window preserves entry bounds and checks sub-slice offsets and forwarded views" {
+    rejects_window("export proc f(h:mut slice<u64>, start:u64) requires h.len > 0 writes h[start..h.len] { start = 0; h[start] = 1; }")
+    let src = """
+        proc fill(dst:mut slice<u8>) writes dst[0..dst.len] {}
+        export proc f(h:mut slice<u8>) requires h.len >= 4 writes h[2..4] {
+            lease dst:mut slice<u8> = h[2..4];
+            dst[0] = 5;
+            fill(h[2..4]);
+        }
+        """
+    assert window_report(src).diags.is_empty()
+    rejects_window(src.replace("= h[2..4]", "= h[0..2]"))
+    rejects_window(src.replace("fill(h[2..4])", "fill(h[0..2])"))
+}
+
+test "write_window checks both scaled addresses and computed byte indices" {
+    let src = """
+        target x86_64(+avx2);
+        export proc f(h:mut slice<u64>, start:u64, end:u64)
+          requires start <= end requires end <= h.len writes h[start..end] {
+            if end < 4 { return; }
+            if start > end - 4 { return; }
+            lease v:v256;
+            lease offset:u64 = start * 8;
+            vmovdqu v, [h.ptr + offset];
+            vmovdqu [h.ptr + offset], v;
+            vzeroupper;
+        }
+        """
+    for operand in ["offset", "start*8"] {
+        let body = src.replace("+ offset", "+ $operand")
+        assert window_report(body).diags.is_empty()
+        rejects_window(body.replace("writes h[start..end]", "writes h[end..h.len]"))
+        rejects_window(body.replace("writes h[start..end]", "writes h[0..start]"))
+    }
+}
+
+test "write_window checks active mask lanes and unsigned literal limits" {
+    let src = masked_probe().replace("i:u64) {", "i:u64) writes dst[i..dst.len] {")
+    assert window_report(src).diags.is_empty()
+    rejects_window(src.replace("i..dst.len", "i..i"))
+    let wide = "export proc f(h:mut slice<u8>) requires h.len > 0 writes h[0..18446744073709551615] { h[0] = 7; }"
+    assert window_report(wide).diags.is_empty()
+    rejects_window(wide.replace("0..18446744073709551615", "18446744073709551615..0"))
+}

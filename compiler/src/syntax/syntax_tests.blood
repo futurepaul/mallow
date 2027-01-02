@@ -871,3 +871,26 @@ test "E0208 follows GPU helper calls and direct native assembly calls" {
     assert parsed.diags.is_empty()
     assert expand_module(move parsed.module, .X86_64).diags.is_empty()
 }
+
+test "write_window syntax formats multiple clauses with requires and bail idempotently" {
+    let src = """
+        export proc f(h:mut slice<u64>, b:mut slice<u8>, start:u64, end:u64)->u32
+        writes h [ start .. end ] on_bail(0) unchanged requires start<=end
+        writes b[0 .. b . len] no_spill {return 0;}
+        """
+    let .Ok(once) = format_source(src) else { assert false; return }
+    assert once.contains("no_spill on_bail(0) unchanged\n  requires")
+    assert once.contains("\n  writes h[start..end]\n  writes b[0..b.len]\n{")
+    assert format_source(once) == .Ok(once.clone())
+}
+
+test "write_window syntax rejects unsupported procedure kinds and malformed bounds" {
+    for kind in ["unsafe", "io", "gpu", "inline", "readonly"] {
+        let parsed = parse_source("$kind proc f(h:mut slice<u8>) writes h[0..h.len] {}")
+        assert mallow.diag.has_code(parsed.diags, "E0811")
+    }
+    assert mallow.diag.has_code(parse_source("extern proc f(h:mut slice<u8>) writes h[0..1];").diags, "E0811")
+    for range in ["-1..2", "1..=3", "0..x+1", "0..", "0..h.ptr", "0..1.5"] {
+        assert mallow.diag.has_code(parse_source("proc f(h:mut slice<u8>) writes h[$range] {}").diags, "E0811")
+    }
+}

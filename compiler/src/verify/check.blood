@@ -297,6 +297,7 @@ pub fn check_proc_with_invs(
     let safe_pdom = verify_pdom_sound(pr, pdom)
     let def_op = build_def_op_map(pr)
     let entry = build_entry_inv(idx, pr)
+    let windows = resolve_write_windows(idx, pr, entry, mut diags)
     for p in pr.abi_params {
         if p.ty is .Ptr { is_bare: false, .. } | .Pool { .. } {
             if entry.caps.get_cloned(p.val.idx) is .Some(.RawPtr) {
@@ -408,6 +409,7 @@ pub fn check_proc_with_invs(
                         diags.push(mallow.diag.Diag.at("E0341", sp, "cannot prove `check static` condition in '${pr.name}'"))
                     }
                 }
+                for w in windows { check_window_op(st, idx, pr, w, op, sp, mut diags) }
                 step_op(
                     mut st, idx, pr, def_op, op, sp, summaries, true,
                     mut total_checks, mut elided_checks, mut diags
@@ -2423,6 +2425,166 @@ priv fn refine_compound_le(mut st: BlockInv, pr: mallow.ir.IrProc, def_op: Map<u
     }
 }
 
+// Resolve once against the entry ABI. Copies and sub-slices retain the
+// parent's length node, and lowered slice stores use physical indices.
+priv struct ResolvedWindow {
+    len: u32
+    lo: PredTerm
+    hi: PredTerm
+    text: str
+}
+
+priv fn resolve_write_windows(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, entry: BlockInv,
+    mut diags: Vec<mallow.diag.Diag>) -> Vec<ResolvedWindow> {
+    let out: Vec<ResolvedWindow> = []
+    let .Some(pi) = idx.proc_by_name.get_cloned(pr.name) else { return out }
+    for w in idx.procs[pi].write_windows {
+        if w.param < pr.abi_params.len()
+            && entry.caps.get_view(pr.abi_params[w.param].val.idx) is .Some(.SlicePtr { len_vid, .. })
+            && resolve_pred_atom(pr, entry.caps, w.lo, .None) is .Some(lo)
+            && resolve_pred_atom(pr, entry.caps, w.hi, .None) is .Some(hi) {
+            out.push(ResolvedWindow { len: len_vid, lo, hi, text: w.text.clone() })
+        } else {
+            diags.push(mallow.diag.Diag.at("E0811", pr.span, "cannot resolve `${w.text}` against procedure parameters"))
+        }
+    }
+    out
+}
+
+// Prove lhs <= rhs + offset over mathematical integers. Never wrap an
+// endpoint when combining a literal with the width or displacement.
+priv fn window_le(st: BlockInv, lhs: PredTerm, rhs: PredTerm, offset: i64 = 0) -> bool {
+    if lhs.raw <= MAX_LEN_63.to_u64() && rhs.raw <= MAX_LEN_63.to_u64()
+        && pred_offset(lhs, rhs) is .Some(delta) && checked_add_i64(delta, offset) is .Some(bound)
+        && st.dbm.prove_le(lhs.node, rhs.node, bound) { return true }
+    if lhs.signed || rhs.signed { return false }
+    let hi = unsigned_pred_range(st, lhs).1
+    let lo = unsigned_pred_range(st, rhs).0
+    if offset >= 0 { return hi <= lo || hi - lo <= offset.to_u64() }
+    hi <= lo && (0 - offset).to_u64() <= lo - hi
+}
+
+priv fn window_slice(st: BlockInv, base: mallow.ir.ValId, w: ResolvedWindow) -> bool {
+    st.caps.get_view(base.idx) is .Some(.SlicePtr { len_vid, .. }) && len_vid == w.len
+}
+
+priv fn window_store(st: BlockInv, w: ResolvedWindow, index: u32, first: i64, past: i64) -> bool {
+    let ix = PredTerm { node: index }
+    window_le(st, w.lo, ix, first) && window_le(st, ix, w.hi, 0 - past)
+}
+
+priv fn window_simd(st: BlockInv, w: ResolvedWindow, base: u32, index: Option<mallow.ir.ValId>,
+    scale: u64, disp: i64, bytes: u32, mask: Option<u8>) -> bool {
+    let .Some(.SlicePtr { elem_size, .. }) = st.caps.get_view(base) else { return false }
+    if disp < 0 || disp > 2_147_483_647 || elem_size == 0 { return false }
+    let es = elem_size.to_i64()
+    let ix = if index is .Some(v) { v.idx } else { ZERO_NODE }
+    let need = disp + bytes.to_i64()
+    if index.is_some() && std.num.max(scale, 1) != es.to_u64() {
+        // A modular product only gives an upper bound. The lower bound
+        // additionally requires no wrap, e.g. index <= the slice length.
+        if scale > 1 { return false }
+        let lower = window_le(st, w.lo, PredTerm { node: ZERO_NODE }, disp / es)
+        let upper = false
+        for p in st.products {
+            if p.stride != es { continue }
+            if byte_product_past(st, ix, p, need) is .Some(past)
+                && window_le(st, PredTerm { node: p.index }, w.hi, 0 - past) { upper = true }
+            if st.dbm.prove_le(p.index, w.len, 0) && st.dbm.prove_le(p.result, ix, disp)
+                && window_le(st, w.lo, PredTerm { node: p.index }) { lower = true }
+        }
+        return lower && upper
+    }
+    // Round the first byte down and the exclusive end up to elements.
+    if window_store(st, w, ix, disp / es, (need + es - 1) / es) { return true }
+    // check_masked_mem separately validates lane size, scale and mask bits.
+    if mask is .Some(k) && disp == 0 && st.mask_prefixes.get_cloned(k) is .Some(prefix) {
+        let count = prefix.0
+        if st.dbm.prove_le(count, ZERO_NODE, 0) { return true }
+        if !window_le(st, w.lo, PredTerm { node: ix }) { return false }
+        if ix == ZERO_NODE { return window_le(st, PredTerm { node: count }, w.hi) }
+        if st.dbm.upper_i64(count) is .Some(n) && n >= 0 && window_le(st, PredTerm { node: ix }, w.hi, 0 - n) { return true }
+        for sum in st.limits {
+            if sum.offset == ix && st.dbm.prove_le(count, sum.limit, 0)
+                && window_le(st, PredTerm { node: sum.length }, w.hi) { return true }
+        }
+    }
+    false
+}
+
+// View endpoints are relative to the borrowed slice. Its length replaces
+// the parent length, and the view's origin shifts both endpoints equally.
+priv fn subwindow(st: BlockInv, w: ResolvedWindow, child: mallow.ir.WriteWindow,
+    lo: PredTerm, hi: PredTerm, view_arg: Option<mallow.ir.SliceView>) -> bool {
+    if view_arg is .Some(v) {
+        let length = PredTerm { node: v.len.idx }
+        let a = if child.lo is .ParamLen(_) { length } else { lo }
+        let b = if child.hi is .ParamLen(_) { length } else { hi }
+        if window_le(st, b, a) { return true }
+        if st.dbm.const_i64(v.lo.idx) is .Some(k) && k >= 0 {
+            return window_le(st, w.lo, a, k) && window_le(st, b, w.hi, 0 - k)
+        }
+        return window_le(st, w.lo, PredTerm { node: v.lo.idx }) && window_le(st, PredTerm { node: ZERO_NODE }, a)
+            && window_le(st, b, length) && window_le(st, PredTerm { node: v.hi.idx }, w.hi)
+    }
+    window_le(st, hi, lo) || (window_le(st, w.lo, lo) && window_le(st, hi, w.hi))
+}
+
+priv fn window_call(st: BlockInv, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, w: ResolvedWindow,
+    callee: str, args: Vec<mallow.ir.ValId>, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    for i in 0..args.len() {
+        if !window_slice(st, args[i], w) { continue }
+        let covered = false
+        if idx.proc_by_name.get_cloned(callee) is .Some(ci) {
+            let sig = idx.procs[ci]
+            if sig.effect is .Readonly { continue }
+            if i < sig.params.len() && sig.params[i].ty is .Slice { is_mut: false, .. } { continue }
+            for child in sig.write_windows {
+                if child.param != i { continue }
+                let .Some(lo) = resolve_call_atom(st, pr, idx, callee, args, child.lo, .None) else { continue }
+                let .Some(hi) = resolve_call_atom(st, pr, idx, callee, args, child.hi, .None) else { continue }
+                if subwindow(st, w, child, lo, hi, pr.views.get_cloned(args[i].idx)) {
+                    covered = true
+                    break
+                }
+            }
+        }
+        if !covered {
+            diags.push(mallow.diag.Diag.with_help("E0811", span, "cannot prove call to '$callee' respects `${w.text}`",
+                "pass the slice to a readonly procedure or prove its declared write window is empty or contained in `${w.text}`"))
+        }
+    }
+}
+
+priv fn check_window_op(st: BlockInv, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, w: ResolvedWindow,
+    op: mallow.ir.IrOp, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    let ok = match op {
+        .StoreSlice { base, index, .. } => !window_slice(st, base, w) || window_store(st, w, index.idx, 0, 1)
+        .StoreLe { base, index, bytes, .. } => !window_slice(st, base, w) || window_store(st, w, index.idx, 0, bytes.to_i64())
+        .VecStore4 { buf, index, .. } => {
+            let .Some(.SlicePtr { len_vid, elem_size, .. }) = st.caps.get_view(buf.idx) else { return }
+            len_vid != w.len || window_simd(st, w, buf.idx, .Some(index), elem_size.to_u64(), 0, 16, .None)
+        }
+        .SimdStore { base, index, scale, disp, bytes, mask, .. } => !window_slice(st, base, w)
+            || window_simd(st, w, base.idx, index, scale, disp, bytes, mask)
+        .Call { callee, args, .. } | .ViewCall { callee, args } | .GpuSubmit { kernel: callee, args, .. } => {
+            window_call(st, idx, pr, w, callee, args, span, mut diags)
+            return
+        }
+        .TailCallTable { default_proc, targets, args, .. } => {
+            window_call(st, idx, pr, w, default_proc, args, span, mut diags)
+            for name in targets { window_call(st, idx, pr, w, name, args, span, mut diags) }
+            return
+        }
+        .IoSubmit { args } => !args.any({ a => window_slice(st, a, w) })
+        _ => return
+    }
+    if !ok {
+        diags.push(mallow.diag.Diag.with_help("E0811", span, "cannot prove store is within `${w.text}`",
+            "prove the entire store fits `${w.text}`, including its width and excluding the upper bound"))
+    }
+}
+
 priv fn check_masked_mem(st: BlockInv, k: u8, lane: u32, base: u32, index: Option<mallow.ir.ValId>,
     scale: u64, disp: i64, store: bool) -> bool {
     let .Some(p) = st.mask_prefixes.get_cloned(k) else { return false }
@@ -2445,12 +2607,16 @@ priv fn check_masked_mem(st: BlockInv, k: u8, lane: u32, base: u32, index: Optio
     st.dbm.prove_le(count, len_vid, 0) || st.dbm.prove_le(ZERO_NODE, len_vid, 0 - need)
 }
 
+priv fn byte_product_past(st: BlockInv, ix: u32, p: ByteProduct, need: i64) -> Option<i64> {
+    let .Some(diff) = st.dbm.dist(ix, p.result) else { return .None }
+    let .Some(total) = checked_add_i64(need, diff) else { return .None }
+    .Some(if total <= 0 { 0i64 } else { 1 + (total - 1) / p.stride })
+}
+
 priv fn byte_slice_bound(st: BlockInv, ix: u32, len: u32, es: i64, need: i64, guarded: bool) -> bool {
     for p in st.products {
         if p.stride != es { continue }
-        let .Some(diff) = st.dbm.dist(ix, p.result) else { continue }
-        let .Some(total) = checked_add_i64(need, diff) else { continue }
-        let units = if total <= 0 { 0i64 } else { 1 + (total - 1) / es }
+        let .Some(units) = byte_product_past(st, ix, p, need) else { continue }
         if st.dbm.prove_le(p.index, len, 0 - units)
             || (guarded && units > 0 && index_fits_guarded_u32(st, p.index, units.to_u64())) {
             return true

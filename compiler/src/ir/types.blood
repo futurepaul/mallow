@@ -271,8 +271,57 @@ priv fn freeze_effect(effect: mallow.syntax.ProcEffect, ret: IrType, mut diags: 
     }
 }
 
+/// The parameter position identifies the constrained argument at each call.
+/// Bounds use the same entry values and substitutions as requires predicates.
+pub struct WriteWindow {
+    pub param: u64
+    pub lo: PredAtom
+    pub hi: PredAtom
+    pub text: str
+}
+
+priv fn freeze_write_bound(b: mallow.syntax.WriteBound, slice: str, params: Vec<FrozenParam>,
+    mut diags: Vec<mallow.diag.Diag>) -> Option<PredAtom> {
+    let name = b.token.text
+    if b.is_len {
+        if name == slice { return .Some(.ParamLen(name.clone())) }
+    } else if b.token.kind is .IntLit {
+        if mallow.syntax.parse_int_lit(name) is .Some(n) { return .Some(.Const(n.to_i64())) }
+    } else {
+        for p in params {
+            if p.name == name && p.ty.lang_ty() is .Some(t) && lang_is_int(t) {
+                return .Some(.Param(name.clone()))
+            }
+        }
+    }
+    diags.push(mallow.diag.Diag.at("E0811", b.token.span,
+        "invalid `writes` bound '${b.text()}': expected an integer parameter, non-negative integer literal or `$slice.len`"))
+    .None
+}
+
+priv fn freeze_write_windows(windows: Vec<mallow.syntax.WriteWindow>, params: Vec<FrozenParam>,
+    mut diags: Vec<mallow.diag.Diag>) -> Vec<WriteWindow> {
+    let out: Vec<WriteWindow> = []
+    for w in windows {
+        let param = params.len()
+        for i in 0..params.len() {
+            if params[i].name == w.slice { param = i; break }
+        }
+        if param == params.len() || !(params[param].ty is .Slice { is_mut: true, .. }) {
+            diags.push(mallow.diag.Diag.at("E0811", w.span,
+                "`writes` target '${w.slice}' must name a `mut slice<T>` parameter"))
+            continue
+        }
+        let .Some(lo) = freeze_write_bound(w.lo, w.slice, params, mut diags) else { continue }
+        let .Some(hi) = freeze_write_bound(w.hi, w.slice, params, mut diags) else { continue }
+        out.push(WriteWindow { param, lo, hi, text: w.text() })
+    }
+    out
+}
+
 /// Frozen procedure signature (Parallel Compiler Rule #1).
 pub struct FrozenProcSig {
+    pub write_windows: Vec<WriteWindow> = []
     pub effect: EffectContract = .Unrestricted
     pub cold: bool = false
     pub fuel: Option<str> = .None
@@ -1179,6 +1228,7 @@ pub fn freeze_module(
         idx.proc_by_name.insert(pr.name.clone(), idx.procs.len())
         idx.procs.push(FrozenProcSig {
             effect: freeze_effect(pr.effect, ret_ty, mut diags)
+            write_windows: freeze_write_windows(pr.write_windows, params, mut diags)
             cold: pr.cold
             fuel: pr.fuel.clone()
             id: proc_id
@@ -1245,6 +1295,7 @@ pub fn freeze_module(
         idx.proc_by_name.insert(ep.name.clone(), idx.procs.len())
         idx.procs.push(FrozenProcSig {
             effect: freeze_effect(ep.effect, ret_ty, mut diags)
+            write_windows: freeze_write_windows(ep.write_windows, params, mut diags)
             id: proc_id
             name: ep.name.clone()
             ret_distinct: if ep.ret_ty is .Some(tid) { distinct_name(m, idx, tid) } else { "" }

@@ -408,7 +408,31 @@ priv fn parse_block_type(mut p: Parser) -> TypeId {
     p.module.add_type(TypeNode { kind: .Named("block(${std.text.join(items, ", ")})"), span: sp })
 }
 
+priv fn parse_write_bound(mut p: Parser) -> Option<WriteBound> {
+    if peek_kind(p) is .IntLit { return .Some(WriteBound { token: advance(mut p), is_len: false }) }
+    if !is_name_like(peek_kind(p)) { return .None }
+    let token = advance(mut p)
+    let is_len = eat(mut p, .Dot)
+    if is_len {
+        if peek_text(p) != "len" { return .None }
+        p.pos += 1
+    }
+    .Some(WriteBound { token, is_len })
+}
+
+priv fn parse_write_window(mut p: Parser, span: mallow.diag.Span) -> Option<WriteWindow> {
+    if !is_name_like(peek_kind(p)) { return .None }
+    let slice = advance(mut p).text
+    if !eat(mut p, .LBracket) { return .None }
+    let .Some(lo) = parse_write_bound(mut p) else { return .None }
+    if !eat(mut p, .DotDot) { return .None }
+    let .Some(hi) = parse_write_bound(mut p) else { return .None }
+    if !eat(mut p, .RBracket) { return .None }
+    .Some(WriteWindow { slice, lo, hi, span })
+}
+
 priv struct ProcSignature {
+    write_windows: Vec<WriteWindow>
     effect: ProcEffect
     params: Vec<Param>
     ret_ty: Option<TypeId>
@@ -494,6 +518,7 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
     let ensures_clauses: Vec<ExprId> = []
     let clobbers: Vec<str> = []
     let workgroup_expr: Option<ExprId> = .None
+    let write_windows: Vec<WriteWindow> = []
     let effect: ProcEffect = .Unrestricted
     let no_spill = false
     let no_bounds_checks = false
@@ -509,6 +534,17 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
             let _ = expect(mut p, .LParen, "'('")
             workgroup_expr = .Some(parse_expr(mut p))
             let _ = expect(mut p, .RParen, "')'")
+        } else if peek_kind(p) is .Ident && peek_text(p) == "writes" {
+            let at = advance(mut p).span
+            if is_extern { push_diag(mut p, mallow.diag.Diag.at("E0811", at, "`writes` requires a procedure body")) }
+            if parse_write_window(mut p, at) is .Some(w) {
+                write_windows.push(w)
+            } else {
+                push_diag(mut p, mallow.diag.Diag.with_help("E0811", at, "expected `writes slice[start..end]`",
+                    "use integer parameters, non-negative integer literals or the slice length as bounds"))
+                while !(peek_kind(p) is .RBracket | .LBrace | .Semi | .Eof) { p.pos += 1 }
+                let _ = eat(mut p, .RBracket)
+            }
         } else if peek_kind(p) is .Ident && peek_text(p) == "on_bail" {
             let at = advance(mut p).span
             if is_extern || effect is .OnBail(_) {
@@ -549,7 +585,7 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
             break
         }
     }
-    ProcSignature { effect, params, ret_ty, requires_clauses, ensures_clauses, clobbers, workgroup_expr, no_spill, no_bounds_checks }
+    ProcSignature { write_windows, effect, params, ret_ty, requires_clauses, ensures_clauses, clobbers, workgroup_expr, no_spill, no_bounds_checks }
 }
 
 priv fn parse_extern_proc_decl(mut p: Parser) {
@@ -894,6 +930,10 @@ priv fn parse_proc_decl(mut p: Parser) {
     let is_entry = is_export && (kind is .Safe | .Io)
     let allow_guarded = kind is .Safe | .Io
     let sig = parse_proc_signature(mut p, false, is_unsafe, is_inline && !is_unsafe && !is_gpu, is_entry, allow_guarded)
+    if !sig.write_windows.is_empty() && (readonly || !(kind is .Safe)) {
+        push_diag(mut p, mallow.diag.Diag.at("E0811", sig.write_windows[0].span,
+            "`writes` requires a safe proc and cannot annotate readonly, inline, unsafe, io or gpu procedures"))
+    }
     if readonly && sig.effect is .OnBail(_) {
         push_diag(mut p, mallow.diag.Diag.at("E0810", start_sp, "`readonly` cannot be combined with `on_bail`"))
     }
@@ -902,8 +942,22 @@ priv fn parse_proc_decl(mut p: Parser) {
             else { "`readonly` and `on_bail` require a safe proc and cannot annotate unsafe, io or gpu kernels" }
         push_diag(mut p, mallow.diag.Diag.at("E0810", start_sp, msg))
     }
+    let first_stmt = p.module.stmts.len()
     let body = parse_block(mut p)
+    if !sig.write_windows.is_empty() {
+        // Include dead code and inactive target branches. Lowering separately
+        // catches unsafe blocks introduced by expansion.
+        for i in first_stmt..p.module.stmts.len() {
+            if p.module.stmts[i].kind is .Unsafe { .. } {
+                push_diag(mut p, mallow.diag.Diag.at("E0811", p.module.stmts[i].span,
+                    "`writes` cannot be checked in a procedure containing an `unsafe` block"))
+                sig.write_windows = []
+                break
+            }
+        }
+    }
     p.module.procs.push(ProcDecl {
+        write_windows: sig.write_windows
         effect: if readonly { .Readonly } else { sig.effect }
         cold
         fuel

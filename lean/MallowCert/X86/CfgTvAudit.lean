@@ -194,3 +194,5 @@ run_cmd do
   for mod in modules do
     unless seen.contains mod do throwError "{mod} missing from x86 CFG-TV audit"
   logInfo m!"Audited {total} x86 CFG-TV theorems, 0 native bv_decide checks, 0 forbidden axioms, 0 unexpected axioms, 0 sorry. Axioms used: {used}"
+#print axioms MallowCert.X86.Cfg.checked_fp
+#print axioms MallowCert.X86.Cfg.checked_fp_result

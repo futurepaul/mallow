@@ -14,6 +14,7 @@ abbrev Width := Wasm.Word
 
 inductive Op where
   | un (op : Unary)
+  | fp (w : Width) (op : FBin)
   | bin (w : Width) (op : Bin)
   | cmp (w : Width) (op : Cmp)
   | quot (w : Width) (op : DivOp) (guarded : Bool)
@@ -29,6 +30,7 @@ def bits (x : Value) : W := BitVec.ofNat 64 x.bits
 
 def eval : Algebra Op
   | .un o, x, _, _ => bits (unary o x.toNat)
+  | .fp w o, x, y, _ => bits (scalarFP w o x.toNat y.toNat)
   | .bin w o, x, y, _ => bits (alu w o x.toNat y.toNat)
   | .cmp w o, x, y, _ => bits (comparison w o x.toNat y.toNat)
   | .quot w o g, x, y, _ =>
@@ -121,17 +123,13 @@ def splitTest (x : E) (yes no : Nat) (a : Sym) : Out :=
   | .lit k => .next (if k != 0 then yes else no) a
   | _ => .test x yes no a
 
--- A Wasm scalar fits in one word, including the opaque bits of either
--- float width. Keep their provenance across locals, selects and ABI moves.
--- FP calculations use Core's request/reply protocol. The opcode and input
--- words are observable, but no numeric property of the reply is assumed.
--- Numeric function indices cannot collide with these event names.
+-- The integral rounding intrinsics lack an IEEE model. Keep these as
+-- opcode- and operand-specific requests. All other scalar FP is pure.
 def fpUnary : Unary → Bool
-  | .fp .. | .convert .. | .sat .. | .reinterpret .. | .promote | .demote => true
+  | .fp _ .ceil | .fp _ .floor | .fp _ .trunc => true
   | _ => false
 
 def unaryTag (o : Unary) := s!"\x00u{o.opcode.toNat}"
-def floatTag (w : Width) (o : FBin) := s!"\x00f{(FBin.opcode w o).toNat}"
 
 def ordinary (m : WasmModule) (a : Sym) (j : Nat) (i : WasmInsn) (k : Nat) : Option Out :=
   match i, a.stack with
@@ -162,7 +160,7 @@ def ordinary (m : WasmModule) (a : Sym) (j : Nat) (i : WasmInsn) (k : Nat) : Opt
   | .fconst n, xs => some (.next j (a.withStack (.lit (bits ⟨.f32,n.toNat⟩) :: xs)))
   | .dconst n, xs => some (.next j (a.withStack (.lit (bits ⟨.f64,n.toNat⟩) :: xs)))
   | .float w o, y :: x :: xs =>
-    some (.effect (.call (floatTag w o)) [x,y] j (a.withStack (.reply k :: xs)))
+    some (.next j (a.withStack (.app (.fp w o) x y z :: xs)))
   | _, _ => none
 
 def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
@@ -193,7 +191,7 @@ def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
     ordinary m a (pc+1) i req.1
 
 def silent : WasmInsn → Prop
-  | .mem .. | .call .. | .float .. | .ret => False
+  | .mem .. | .call .. | .ret => False
   | .unary o => fpUnary o = false
   | _ => True
 
@@ -207,8 +205,6 @@ def observe (m : WasmModule) (s : WasmMachine) (i : WasmInsn) (e : Event) (args 
     ∃ x a rest, s.stack = x :: a :: rest ∧ args = [bits a,0,bits x]
   | .unary o, .call name =>
     fpUnary o = true ∧ name = unaryTag o ∧ ∃ x rest, s.stack = x :: rest ∧ args = [bits x]
-  | .float w o, .call name =>
-    name = floatTag w o ∧ ∃ y x rest, s.stack = y :: x :: rest ∧ args = [bits x,bits y]
   | .call idx, .call name =>
     ∃ f, m.funcs[idx]? = some f ∧ name = toString idx ∧
       args = ((s.stack.take f.sig.args.length).reverse.map bits)
@@ -499,12 +495,10 @@ theorem ordinary_ok {i k tr} (h : Agrees v r a s) (addr : At c s pc)
     obtain ⟨d,ys,st₂,hd,rest⟩ := pop rest
     rw [st₂] at st
     cases ok
-    cases w <;> simp [execute,st,fetch,bind,Except.bind,pure,Except.pure] at run <;> subst t
-    all_goals
-      refine ⟨⟨rfl,b,d,ys,st,by simp [model,lang,hb,hd]⟩,addr.advance ls rfl rfl,fun reply =>
-        h.keep rfl ⟨tail,?_⟩⟩
-      simp [model,response,value] at reply
-      simp [Term.eval,rest,reply]
+    simp [execute,st,fetch,bind,Except.bind,pure,Except.pure] at run
+    subst t
+    refine ⟨trivial,addr.advance ls rfl rfl,h.keep rfl ⟨tail,?_⟩⟩
+    simp [Term.eval,eval,rest,nat_eq hb (bounds b (by simp [st])),nat_eq hd (bounds d (by simp [st]))]
   · contradiction
 
 theorem Agrees.same (h : Agrees v r a s) (hl : t.locals = s.locals) (st : t.stack = s.stack) :

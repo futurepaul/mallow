@@ -109,3 +109,58 @@ test "x86 CFG-TV rejects integer SIMD opcode, operand and mask mutations with fr
         assert good.cfg.checked_procs == 1 && good.cfg.skipped_procs == 0
     }
 }
+
+test "x86 CFG-TV rejects ADDSS to SUBSS and MULSS to ADDSS with fresh safety" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc probe(x:f32,y:f32)->f32 { return x + y * x; }", .None)
+        assert c.diags.is_empty()
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        for mul in [false, true] {
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let good = certify_with_policy(c.ir, xm, policy)?
+            assert good.cfg.checked_procs == 1
+            let .Safe(body) = xm.procs[0].body.clone() else { assert false; return }
+            let changed = false
+            for i in 0..body.len() {
+                let .VecPure { op: .Sse { op, dst, src } } = body[i].clone() else { continue }
+                if (mul && op is .Mulss) || (!mul && op is .Addss) {
+                    body[i] = .VecPure { op: .Sse { op: if mul { .Addss } else { .Subss }, dst, src } }
+                    changed = true
+                    break
+                }
+            }
+            assert changed
+            xm.procs[0].body = .Safe(move body)
+            let elf = emit_x86_elf64(xm)?
+            let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+            assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
+        }
+    }
+}
+
+test "x86 CFG-TV distinguishes CVTSI2SD from a bit transfer with identical GPR effects" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc probe(x:i32)->f64 { return f64(x); }", .None)
+        assert c.diags.is_empty()
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let good = certify_with_policy(c.ir, xm, policy)?
+        assert good.cfg.checked_procs == 1
+        let .Safe(body) = xm.procs[0].body.clone() else { assert false; return }
+        let changed = false
+        for i in 0..body.len() {
+            if body[i] is .GprToVec { op: .Cvtsi2sd, dst, src, w } {
+                body[i] = .GprToVec { op: .Movd, dst, src, w }
+                changed = true
+                break
+            }
+        }
+        assert changed
+        xm.procs[0].body = .Safe(move body)
+        let elf = emit_x86_elf64(xm)?
+        let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+        assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+        assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
+    }
+}

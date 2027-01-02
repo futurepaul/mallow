@@ -52,3 +52,4 @@ run_cmd do
   for mod in modules do
     unless seen.contains mod do throwError "{mod} missing from PTX CFG-TV audit"
   logInfo m!"Audited {total} PTX CFG-TV theorems, 0 native bv_decide checks, 0 forbidden axioms, 0 unexpected axioms, 0 sorry. Axioms used: {used}"
+#print axioms MallowCert.Ptx.Cfg.transitions_of_advance

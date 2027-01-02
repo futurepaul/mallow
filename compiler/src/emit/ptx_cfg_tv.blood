@@ -57,10 +57,17 @@ priv fn ptx_cfg_call(mut out: Vec<u8>, callee: str, d: u32, args: Vec<u32>) {
 priv fn ptx_cfg_op(mut out: Vec<u8>, pr: mallow.ir.IrProc, op: mallow.ir.IrOp) -> bool {
     match op {
         .Return { .. } | .CheckAssert { .. } => out.push(CFG_TV_OP_NOP)
-        .Const { dst, value, .. } => {
+        .Const { dst, value, float_text, .. } => {
             out.push(CFG_TV_OP_CONST)
             out.push_u32_le(2 * dst.idx)
-            out.push_u64_le(value.to_u64())
+            let ty = pr.vals[dst.idx.to_u64()].ty
+            if ty is .Prim(.F32) {
+                out.push_u64_le(if float_text.is_empty() { std.f32.to_bits(value.to_f32()).to_u64() }
+                    else {
+                        let .Some(raw) = mallow.ir.float_bits(float_text, ty) else { return false }
+                        raw
+                    })
+            } else { out.push_u64_le(value.to_u64()) }
         }
         .Cast { dst, src, .. } | .Copy { dst, src } => {
             out.push(if op is .Cast { .. } { CFG_TV_OP_CAST } else { CFG_TV_OP_COPY })
@@ -92,13 +99,12 @@ priv fn ptx_cfg_op(mut out: Vec<u8>, pr: mallow.ir.IrProc, op: mallow.ir.IrOp) -
                 out.push(CFG_TV_OP_RAW_COPY)
                 out.push_u32_le(2 * dst.idx)
                 out.push_u32_le(2 * base.idx + 1)
-            } else if layout_name == "u32x4" {
+            } else if layout_name == "u32x4" || layout_name == "f32x4" {
                 out.push(CFG_TV_OP_SIMD_TO_GPR)
                 out.push_u32_le(2 * dst.idx)
                 out.push_u32_le(2 * base.idx)
                 out.push_u32_le(offset / 4)
-            } else if layout_name == "f32x4" { out.push(CFG_TV_OP_NOP) }
-            else { ptx_cfg_call(mut out, "$layout_name.$field", dst.idx, []) }
+            } else { ptx_cfg_call(mut out, "$layout_name.$field", dst.idx, []) }
         }
         .LoadSlice { dst: reg, base, index, elem_size: size } | .StoreSlice { base, index, val: reg, elem_size: size } => {
             let .Buffer { elem_label, elem_size, .. } = pr.vals[base.idx.to_u64()].ty else { return false }
@@ -135,7 +141,7 @@ priv fn ptx_cfg_op(mut out: Vec<u8>, pr: mallow.ir.IrProc, op: mallow.ir.IrOp) -
             if mallow.ir.shared_row_slot(callee) is .Some((load, slot)) {
                 let ty = if load == "ld_shared_v4_u32" { "v4.u32" } else { "ldmatrix" }
                 ptx_cfg_mem(mut out, false, d.idx, 0, args[0].idx, 4, 0, ty, pr.slots[slot.to_u64()].name)
-            } else if t.is_float() || (t.is_vec4() && mallow.ir.mma_fragment(callee).is_none()) {
+            } else if (t.is_vec4() && mallow.ir.mma_fragment(callee).is_none()) {
                 out.push(CFG_TV_OP_NOP)
             } else {
                 ptx_cfg_call(mut out, callee, d.idx, args.map { arg => 2 * arg.idx })
@@ -148,7 +154,7 @@ priv fn ptx_cfg_op(mut out: Vec<u8>, pr: mallow.ir.IrProc, op: mallow.ir.IrOp) -
 
 priv fn ptx_cfg_word(pr: mallow.ir.IrProc, v: mallow.ir.ValId) -> bool {
     let t = mallow.isa.ptx_type_for_ir(pr.vals[v.idx.to_u64()].ty)
-    !t.is_vec4() && !t.is_float()
+    !t.is_vec4()
 }
 
 priv fn ptx_cfg_edge(mut out: Vec<u8>, pr: mallow.ir.IrProc, e: mallow.ir.IrEdge) {

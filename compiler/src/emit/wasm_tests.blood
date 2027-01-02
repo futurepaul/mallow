@@ -402,3 +402,15 @@ test "wasm32 secret rejects repinned private dividend in the actual body" {
         assert status is .Rejected && mallow.verify.mach_check_error(status).contains("constant-time")
     }
 }
+
+test "wasm32 CFG-TV rejects f32.add to f32.sub with fresh safety" {
+    provide { mallow.verify.MwCert } {
+        let src = "target wasm32; export proc probe(x:f32,y:f32)->f32 { return x + y; }"
+        let .Ok(a) = emit_wasm_artifact(mallow.ir.compile_to_ir(src, .None).ir) else { assert false; return }
+        let .Ok(b) = emit_wasm_artifact(mallow.ir.compile_to_ir(src.replace("+", "-"), .None).ir) else { assert false; return }
+        assert a.cfg.checked_procs == 1 && a.wasm != b.wasm
+        assert mallow.verify.check_wasm_cfg_tv_inproc(a.cfg.wire(), a.policy, a.cert, a.wasm) is .Ok
+        assert mallow.verify.check_wasm_object_inproc(a.policy, b.cert, b.wasm) is .Ok
+        assert mallow.verify.check_wasm_cfg_tv_inproc(a.cfg.wire(), a.policy, b.cert, b.wasm) is .Rejected
+    }
+}

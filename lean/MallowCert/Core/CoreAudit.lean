@@ -1,4 +1,5 @@
 import Lean
+import MallowCert.Core.ScalarFp
 import MallowCert.Core.Requires
 import MallowCert.Core.CfgTv
 import MallowCert.Core.Caps
@@ -10,7 +11,7 @@ open MallowCert MallowCert.Core
 open Lean in
 run_cmd do
   let env ← getEnv
-  let modules := [`MallowCert.Core.Requires, `MallowCert.Core.CfgTv, `MallowCert.Core.Abi, `MallowCert.Core.DiffGraph, `MallowCert.Core.Caps, `MallowCert.Core.ConstTime]
+  let modules := [`MallowCert.Core.Requires, `MallowCert.Core.CfgTv, `MallowCert.Core.Abi, `MallowCert.Core.DiffGraph, `MallowCert.Core.Caps, `MallowCert.Core.ConstTime, `MallowCert.Core.ScalarFp]
   let mut total : Nat := 0
   let mut stated : Nat := 0
   let mut seen : List Name := []

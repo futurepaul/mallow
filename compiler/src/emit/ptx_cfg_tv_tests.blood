@@ -87,3 +87,22 @@ test "PTX CFG-TV reports atomic kernels as skipped while retaining safety certif
         assert mallow.verify.check_ptx_artifact_inproc(a.cfg.wire, a.cfg.coverage, a.policy, a.cert, " ${a.ptx}") is .Rejected
     }
 }
+
+test "PTX CFG-TV rejects add.rn to sub.rn and fma.rn to fma.rn.ftz with fresh safety" {
+    provide { mallow.verify.MwCert } {
+        let a = gpu_artifact("""
+            target ptx;
+            gpu proc probe(dst:mut buffer<f32>, x:f32, y:f32) workgroup(1) {
+              if dst.len > 0 { dst[0] = fma_f32(x, y, x + y); }
+            }
+            """)
+        pxt_checked(a)
+        for (old, new) in [("add.rn.f32", "sub.rn.f32"), ("fma.rn.f32", "fma.rn.ftz.f32")] {
+            let text = a.ptx.replace(old, new)
+            assert a.ptx != text
+            let cert = encode_ptx_cert(text)
+            assert mallow.verify.check_ptx_inproc(a.policy, cert, text) is .Ok
+            assert mallow.verify.check_ptx_cfg_tv_inproc(a.cfg.wire, a.policy, cert, text) is .Rejected
+        }
+    }
+}

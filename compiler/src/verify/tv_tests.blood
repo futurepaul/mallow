@@ -680,3 +680,23 @@ test "TV export-lean regenerates ARM64 ELF Mach-O and wasm32 graphs and rejects 
         }
     }
 }
+
+test "TV export-lean regenerates the PTX kernel and rejects policy, text, certificate and witness substitution" {
+    provide { std.sys.Host, MwCert } {
+        let ws = check_workspace_paths(["../examples/deterministic_sim/kernel.mlw"], WorkspaceOptions {
+            target_override: .Some(.Ptx), certify: .None, deny_unsafe: true
+        })
+        assert ws.diags.is_empty()
+        let .Ok(a) = artifact_inputs(ws.modules, 0, false) else { assert false; return }
+        let .Ok(out) = export_lean_spec(ws.modules, 0, a, "step") else { assert false; return }
+        assert out.exported == ["step"] && out.text == std.sys.Fs.read_text("../examples/deterministic_sim/PtxStep.lean")?
+        for i in 0..4 {
+            let bad = a.clone()
+            if i == 0 { bad.policy[0] ^= 1 }
+            if i == 1 { bad.object[0] ^= 1 }
+            if i == 2 { bad.cert[0] ^= 1 }
+            if i == 3 { bad.cfg_tv.clear() }
+            assert export_lean_spec(ws.modules, 0, bad, "step") is .Err(_)
+        }
+    }
+}

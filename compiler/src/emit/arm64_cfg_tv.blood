@@ -382,6 +382,49 @@ priv fn cfg_q_home(pr: mallow.ir.IrProc, code: Arm64Code, operand: str) -> Arm64
     fail ElfEmitError { message: "ARM64 CFG-TV unknown vector '$key'" }
 }
 
+// Source operation plus physical scalar register assignments. No
+// instruction bytes or selected mnemonics are copied into this witness.
+priv fn cfg_scalar_fp(mut out: Vec<u8>, name: str, dbl: bool, d: u8, x: u8, y: u8 = 0, z: u8 = 0) {
+    out.push(CFG_TV_OP_SCALAR_FP)
+    cfg_name(mut out, name)
+    out.push(if dbl { 1 } else { 0 })
+    for r in [d, x, y, z] { out.push(r) }
+}
+
+priv fn cfg_fp_bin(op: mallow.syntax.BinOp) -> str {
+    match op { .Add => "add", .Sub => "sub", .Mul => "mul", .Div => "div", _ => "" }
+}
+
+priv fn cfg_arm_fp_reg(code: Arm64Code, v: mallow.ir.ValId, scratch: u8) -> u8 {
+    if code.homes[v.idx.to_u64()].primary is .FpReg(r) { r.code().to_u8() } else { scratch }
+}
+
+priv fn cfg_arm_fp(mut out: Vec<u8>, pr: mallow.ir.IrProc, code: Arm64Code, op: mallow.ir.IrOp) {
+    let (name, d, args): (str, mallow.ir.ValId, Vec<mallow.ir.ValId>) = match op {
+        .BinOp { op: bop, dst, lhs, rhs } => (cfg_fp_bin(bop), dst, [lhs, rhs])
+        .UnOp { dst, op: .Neg, operand } => ("neg", dst, [operand])
+        .Cast { dst, src, .. } if pr.vals[src.idx.to_u64()].ty.is_float()
+            && pr.vals[dst.idx.to_u64()].ty != pr.vals[src.idx.to_u64()].ty => ("convert", dst, [src])
+        .Call { dst: .Some(dst), callee, args: xs } => {
+            let key = match callee {
+                "sqrt" | "sqrt_f32" => "sqrt"
+                "min" | "max" => callee.clone()
+                "fma" | "fma_f32" => "fma"
+                _ => return
+            }
+            (key, dst, xs.clone())
+        }
+        _ => return
+    }
+    let ty = pr.vals[d.idx.to_u64()].ty
+    if !ty.is_float() || name.is_empty() { return }
+    // min/max select between the temporary FMIN/FMAX and the second input.
+    let dst = if name == "min" || name == "max" { 16u8 } else { cfg_arm_fp_reg(code, d, 16) }
+    cfg_scalar_fp(mut out, name, ty is .Prim(.F64), dst, cfg_arm_fp_reg(code, args[0], 16),
+        if args.len() > 1 { cfg_arm_fp_reg(code, args[1], 17) } else { 0 },
+        if args.len() > 2 { cfg_arm_fp_reg(code, args[2], 18) } else { 0 })
+}
+
 priv fn cfg_neon(mut out: Vec<u8>, pr: mallow.ir.IrProc, code: Arm64Code, op: mallow.ir.IrOp) fails { ElfEmitError } {
     match op {
         .SimdLoad { dst_vec: key, .. } | .SimdStore { src_vec: key, .. } => {
@@ -487,6 +530,7 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
                 out.push(CFG_TV_OP_NOP)
                 continue
             }
+            cfg_arm_fp(mut out, pr, code, op)
             cfg_neon(mut out, pr, code, op)?
             cfg_op(mut out, idx, pr, op, scope, mi)?
             if op is .Return { value } { returned = .Some(value) }

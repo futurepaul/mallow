@@ -11,6 +11,7 @@ deriving instance Lean.ToExpr for MallowCert.Wasm.DivOp
 deriving instance Lean.ToExpr for MallowCert.Wasm.BitCount
 deriving instance Lean.ToExpr for MallowCert.Wasm.FUnary
 deriving instance Lean.ToExpr for MallowCert.Wasm.Unary
+deriving instance Lean.ToExpr for MallowCert.Wasm.FBin
 deriving instance Lean.ToExpr for MallowCert.Wasm.Cfg.Op
 deriving instance Lean.ToExpr for Home
 deriving instance Lean.ToExpr for IrOp

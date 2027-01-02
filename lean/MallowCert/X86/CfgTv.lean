@@ -1088,6 +1088,23 @@ def packed : MachInsn → Bool
   | .vecToGpr .vpmovmskb .. => true
   | _ => false
 
+def checkFp (code : Array MachInsn) (lo hi : Nat) (rows : Core.ScalarFp.Rows) :=
+  Core.ScalarFp.check Mach.fpRow code lo hi rows
+
+theorem checked_fp {code lo hi rows} (ok : checkFp code lo hi rows = true)
+    {pc row} (h : (pc,row) ∈ rows) :
+    ∃ i, code[pc]? = some i ∧ Mach.fpRow i = some row ∧
+      ∀ bank, (Mach.fpRow i).map (·.eval Core.Ieee754.x86SseProfile bank) =
+        some (row.eval Core.Ieee754.x86SseProfile bank) := by
+  obtain ⟨i,hi,eq⟩ := Core.ScalarFp.checked ok h
+  exact ⟨i,hi,eq,fun _ => by rw [eq]; rfl⟩
+
+theorem checked_fp_result {code lo hi rows} (ok : checkFp code lo hi rows = true)
+    {pc row} (h : (pc,row) ∈ rows) (s : MachineState) (rid : Nat) :
+    ∃ i, code[pc]? = some i ∧ i.scalarResult s rid = some (Mach.fpResult s.vregs i row) := by
+  obtain ⟨i,hi,eq,_⟩ := checked_fp ok h
+  exact ⟨i,hi,by simp [MachInsn.scalarResult,eq]⟩
+
 abbrev LaneRows := List (Nat × Mach.SimdRow)
 
 def checkLanes (code : Array MachInsn) (rows : LaneRows) :=

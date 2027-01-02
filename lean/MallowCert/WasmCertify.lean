@@ -1807,17 +1807,8 @@ theorem Progress.localSet {k : Nat} (a : Active p limits c t s) (n : Next p limi
 
 theorem unary_type (op : Unary) (x : Nat) : (unary op x).ty = op.types.2 := by
   cases op <;> try rfl
-  case convert dst src sign => cases dst <;> rfl
   case fp w op => cases w <;> cases op <;> rfl
-  case sat dst src sign => simp only [unary,Unary.types,saturate]; split <;> split <;> rfl
   case reinterpret w b => cases b <;> rfl
-
-theorem float_type (op : FBin) (x y : Nat) :
-    (floatBin op (fpValue x) (fpValue y)).ty = op.result .w32 ∧
-    (doubleBin op (doubleValue x) (doubleValue y)).ty = op.result .w64 := by
-  cases op <;> constructor <;> try rfl
-  all_goals simp only [floatBin,doubleBin]
-  all_goals repeat' first | rfl | split
 
 set_option maxHeartbeats 900000 in
 theorem progress (layout : SafeWasmModule p m) (a : Active p limits c t s) (n : Next p limits root result c s u)
@@ -1897,13 +1888,9 @@ theorem progress (layout : SafeWasmModule p m) (a : Active p limits c t s) (n : 
     refine Progress.binary a n (l := w.ty) (r := w.ty) (ty := .i32) body (comparison w op) (fun _ _ => rfl) ?_ (fun _ => trivial)
     intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
   | float w op =>
-    cases w
-    · refine Progress.binary a n (l := .f32) (r := .f32) (ty := op.result .w32) body
-        (fun x y => floatBin op (fpValue x) (fpValue y)) (fun x y => (float_type op x y).1) ?_ (fun _ => trivial)
-      intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
-    · refine Progress.binary a n (l := .f64) (r := .f64) (ty := op.result .w64) body
-        (fun x y => doubleBin op (doubleValue x) (doubleValue y)) (fun x y => (float_type op x y).2) ?_ (fun _ => trivial)
-      intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
+    refine Progress.binary a n (l := w.fty) (r := w.fty) (ty := op.result w) body
+      (scalarFP w op) (fun _ _ => rfl) ?_ (fun _ => trivial)
+    intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
   | vector op =>
     refine Progress.binary a n (l := .v128) (r := .v128) (ty := .v128) body (vector op) (fun _ _ => rfl) ?_ (fun _ => trivial)
     intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
@@ -2303,7 +2290,7 @@ private theorem advance (ok : execute m s i = .ok z) (good : ordinary r (tags s.
       | exact ⟨rfl,rfl,rfl,rfl,rfl⟩
       | exact ⟨rfl,rfl,by simp [Ne.symm ne,good],rfl,rfl⟩
       | contradiction
-      | simp only [bind_ok,pure_ok,access] at ok
+      | simp only [access] at ok
       | split at ok
 
 /-- At ordinary PCs the remaining list shrinks. A restart instead lands

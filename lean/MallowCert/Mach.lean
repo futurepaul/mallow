@@ -1,4 +1,4 @@
-import MallowCert.Core.Simd
+import MallowCert.Core.ScalarFp
 import MallowCert.Certify
 import MallowCert.WireReader
 
@@ -1118,7 +1118,7 @@ def MachInsn.integerResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : 
 
 /-! Executable scalar instance of the vector oracle. The checker proves
 safety for *every* vector result, including this one. Arithmetic uses the
-host IEEE operations under the default masked, round-to-nearest MXCSR.
+shared x86 SSE profile under the default masked, round-to-nearest MXCSR.
 Only the scalar lane is replaced in legacy register operations. -/
 namespace Mach
 
@@ -1128,32 +1128,17 @@ private def scalarLane (bank : VecBank) (dst : VecOperand) (upper : BitVec 512)
   let lane := (upper &&& ~~~mask) ||| (bits.toBitVec.zeroExtend 512 &&& mask)
   { bank := fun i => if i == dst.index then lane else bank i }
 
-private def sseResult (bank : VecBank) (op : SseOp) (d l r : VecOperand) (avx : Bool) : VecResult :=
+private def sseTransfer (bank : VecBank) (op : SseOp) (d l r : VecOperand) (avx : Bool) : Option VecResult := do
   let lhs := bank l.index
   let rhs := bank r.index
   let upper := if avx then (lhs.truncate 128).zeroExtend 512 else lhs
-  let a := Float.ofBits lhs.toNat.toUInt64
-  let b := Float.ofBits rhs.toNat.toUInt64
-  let x := Float32.ofBits lhs.toNat.toUInt32
-  let y := Float32.ofBits rhs.toNat.toUInt32
-  let sd := fun (v : Float) => scalarLane bank d upper true v.toBits
-  let ss := fun (v : Float32) => scalarLane bank d upper false v.toBits.toUInt64
   match op with
   | .movaps =>
     let lane := (lhs &&& ~~~(0xffffffffffffffffffffffffffffffff#512)) ||| (rhs.truncate 128).zeroExtend 512
-    { bank := fun i => if i == d.index then lane else bank i }
-  | .movss | .movsd => scalarLane bank d upper (op == .movsd) rhs.toNat.toUInt64
-  | .addsd => sd (a + b) | .subsd => sd (a - b)
-  | .mulsd => sd (a * b) | .divsd => sd (a / b)
-  | .addss => ss (x + y) | .subss => ss (x - y)
-  | .mulss => ss (x * y) | .divss => ss (x / y)
-  -- The second source wins ties and unordered comparisons, including its
-  -- original sign and NaN payload. Never use a commutative min/max here.
-  | .minsd => sd (if a < b then a else b) | .maxsd => sd (if a > b then a else b)
-  | .minss => ss (if x < y then x else y) | .maxss => ss (if x > y then x else y)
-  | .sqrtsd => sd b.sqrt | .sqrtss => ss y.sqrt
-  | .cvtss2sd => sd y.toFloat | .cvtsd2ss => ss b.toFloat32
-  | .ucomiss | .ucomisd => { bank, flags := ucomisFlags (op == .ucomisd) lhs rhs }
+    return { bank := fun i => if i == d.index then lane else bank i }
+  | .movss | .movsd => return scalarLane bank d upper (op == .movsd) rhs.toNat.toUInt64
+  | .ucomiss | .ucomisd => return { bank, flags := ucomisFlags (op == .ucomisd) lhs rhs }
+  | _ => failure
 
 private def scalarVex : VecRRROp → Option SseOp
   | .vaddss => some .addss | .vsubss => some .subss
@@ -1162,20 +1147,50 @@ private def scalarVex : VecRRROp → Option SseOp
   | .vmovss => some .movss | .vmovsd => some .movsd
   | _ => none
 
-private def cvtt (w : Width) (v : Float) : UInt64 :=
-  -- The masked invalid result is the signed integer indefinite value.
-  if w == .w32 then
-    if v ≥ -2147483648.0 && v < 2147483648.0 then v.toInt32.toUInt32.toUInt64 else 0x80000000
-  else if v ≥ -9223372036854775808.0 && v < 9223372036854775808.0 then v.toInt64.toUInt64
-  else 0x8000000000000000
+def sseRow (d l r : VecOperand) : SseOp → Option Core.ScalarFp.Row
+  | .addss => some ⟨.add,false,d.index,l.index,r.index,0⟩
+  | .addsd => some ⟨.add,true,d.index,l.index,r.index,0⟩
+  | .subss => some ⟨.sub,false,d.index,l.index,r.index,0⟩
+  | .subsd => some ⟨.sub,true,d.index,l.index,r.index,0⟩
+  | .mulss => some ⟨.mul,false,d.index,l.index,r.index,0⟩
+  | .mulsd => some ⟨.mul,true,d.index,l.index,r.index,0⟩
+  | .divss => some ⟨.div,false,d.index,l.index,r.index,0⟩
+  | .divsd => some ⟨.div,true,d.index,l.index,r.index,0⟩
+  | .minss => some ⟨.min,false,d.index,l.index,r.index,0⟩
+  | .minsd => some ⟨.min,true,d.index,l.index,r.index,0⟩
+  | .maxss => some ⟨.max,false,d.index,l.index,r.index,0⟩
+  | .maxsd => some ⟨.max,true,d.index,l.index,r.index,0⟩
+  | .sqrtss => some ⟨.sqrt,false,d.index,r.index,0,0⟩
+  | .sqrtsd => some ⟨.sqrt,true,d.index,r.index,0,0⟩
+  | .cvtss2sd => some ⟨.convert,true,d.index,r.index,0,0⟩
+  | .cvtsd2ss => some ⟨.convert,false,d.index,r.index,0,0⟩
+  | _ => none
+
+def fpRow : MachInsn → Option Core.ScalarFp.Row
+  | .vecPure (.sse op d r) => sseRow d d r op
+  | .vecPure (.rrr op d l r) => (scalarVex op).bind (sseRow d l r)
+  | _ => none
+
+/-- Evaluate the same row that the source checker compares. SSE keeps
+the other lanes, VEX copies bits 127:32 from the left operand. -/
+def fpResult (bank : VecBank) (i : MachInsn) (r : Core.ScalarFp.Row) : VecResult :=
+  let get := fun n => bank (Fin.ofNat 32 n)
+  let upper := match i with
+    | .vecPure (.rrr ..) => ((get r.x).truncate 128).zeroExtend 512
+    | _ => get r.dst
+  let low := r.eval Core.Ieee754.x86SseProfile (fun n => (get n).truncate 64)
+  let mask : BitVec 512 := if r.dbl then 0xffffffffffffffff else 0xffffffff
+  let lane := (upper &&& ~~~mask) ||| (low.zeroExtend 512 &&& mask)
+  {bank := fun j => if j.val == r.dst then lane else bank j}
 
 end Mach
 
 def MachInsn.scalarResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : Option VecResult := do
   let bank := s.vregs
+  if let some r := Mach.fpRow ins then return Mach.fpResult bank ins r
   match ins with
-  | .vecPure (.sse op d r) => return Mach.sseResult bank op d d r false
-  | .vecPure (.rrr op d l r) => return Mach.sseResult bank (← Mach.scalarVex op) d l r true
+  | .vecPure (.sse op d r) => Mach.sseTransfer bank op d d r false
+  | .vecPure (.rrr op d l r) => Mach.sseTransfer bank (← Mach.scalarVex op) d l r true
   | .vecLoad op _ d m =>
     guard (op == .movss || op == .movsd || op == .vmovss || op == .vmovsd)
     let addr := evalMemAddr s.regs s.mem m.toMem.addr
@@ -1188,10 +1203,10 @@ def MachInsn.scalarResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : O
     return { bank, data := bank r.index }
   | .gprToVec op d r w =>
     let bits := (readBits w (s.regs.get r)).toNat.toUInt64
-    let signed := (signExtendBits w (s.regs.get r)).toNat.toUInt64.toInt64
+    let signed := (signExtendBits w (s.regs.get r)).toInt
     match op with
-    | .cvtsi2sd => return Mach.scalarLane bank d (bank d.index) true signed.toFloat.toBits
-    | .cvtsi2ss => return Mach.scalarLane bank d (bank d.index) false signed.toFloat32.toBits.toUInt64
+    | .cvtsi2sd => return Mach.scalarLane bank d (bank d.index) true (Core.Ieee754.FpFormat.binary64.fromInt .rne signed).toNat.toUInt64
+    | .cvtsi2ss => return Mach.scalarLane bank d (bank d.index) false (Core.Ieee754.FpFormat.binary32.fromInt .rne signed).toNat.toUInt64
     | .movq | .movd | .vmovq | .vmovd =>
       let upper := if op == .movq || op == .movd then bank d.index &&& ~~~(0xffffffffffffffffffffffffffffffff#512) else 0
       return Mach.scalarLane bank d upper (w == .w64) bits
@@ -1199,8 +1214,8 @@ def MachInsn.scalarResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : O
     let bits := (bank r.index).toNat.toUInt64
     let v ← match op with
       | .movq | .movd | .vmovq | .vmovd => some bits
-      | .cvttsd2si => some (Mach.cvtt w (Float.ofBits bits))
-      | .cvttss2si => some (Mach.cvtt w (Float32.ofBits bits.toUInt32).toFloat)
+      | .cvttsd2si => some (Core.Ieee754.FpFormat.binary64.trunc Core.Ieee754.x86SseProfile w.bits true bits.toBitVec).toNat.toUInt64
+      | .cvttss2si => some (Core.Ieee754.FpFormat.binary32.trunc Core.Ieee754.x86SseProfile w.bits true bits.toUInt32.toBitVec).toNat.toUInt64
       | _ => none
     return { bank, data := v.toBitVec.zeroExtend 512 }
   | _ => none

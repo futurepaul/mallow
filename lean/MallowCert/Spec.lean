@@ -1,5 +1,6 @@
 import MallowCert.Arm64.CfgTvFfi
 import MallowCert.Wasm.CfgTvFfi
+import MallowCert.Ptx.CfgTvFfi
 import MallowCert.X86.CfgTvFfi
 
 /-! Executable CFG specifications for exact ELF objects. Every observation is
@@ -451,5 +452,59 @@ end WasmProc
 
 #print axioms Arm64Proc.sound
 #print axioms WasmProc.sound
+
+abbrev PtxGraph := Graph Ptx.Cfg.Fn Ptx.PtxReg
+
+structure PtxProc where
+  artifact : Binary
+  name : String
+  graph : PtxGraph
+
+namespace PtxProc
+open Ptx
+
+def lookup (b : Binary) (name : String) : Option PtxGraph := do
+  let m ← decodePtxCert b.cert
+  guard (m.name == name)
+  let w ← Ptx.Cfg.decode b.cfg m
+  return ⟨w.ir,w.cert.cuts⟩
+
+def accepted (a : PtxProc) : Bool :=
+  let b := a.artifact
+  Ptx.Cfg.status b.cfg b.policy b.cert b.bytes == 0 && decide (lookup b a.name = some a.graph)
+
+/-- PTX has no register arguments. ld.param and launch registers supply
+the input words as named effects, in the order checked by PXT1. -/
+def trace (a : PtxProc) (fuel : Nat) (_args : List Word64) (r : Replies) : Trace :=
+  let m := Ptx.Cfg.model
+  a.graph.run m.lang (inputs m) fuel 0 (fun _ => 0) r
+
+def Matches (a : PtxProc) (_args : List Word64) (out : Trace) : Prop :=
+  let b := a.artifact
+  ∃ p m w, decodePtxPolicy b.policy = some p ∧ decodePtxCert b.cert = some m ∧
+    checkPtx b.policy b.cert b.bytes = 0 ∧ (renderPtx m).toUTF8 = b.bytes ∧
+    certify m p ∧ m.name = a.name ∧ Ptx.Cfg.decode b.cfg m = some w ∧
+    a.graph = ⟨w.ir,w.cert.cuts⟩ ∧ ∀ regs,
+      ImplementsTrace Ptx.Cfg.model (Ptx.Cfg.code m) ⟨0,regs⟩ out
+
+theorem sound {a : PtxProc} (ok : a.accepted) (fuel : Nat) (args : List Word64) (r : Replies) :
+    a.Matches args (a.trace fuel args r) := by
+  simp only [accepted,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  obtain ⟨file,p,m,w,hp,hm,text,safe,hw,sim⟩ := ptx_checkObject_cfg_tv_sound ok.1
+  have found := ok.2
+  by_cases name : m.name = a.name
+  · simp [lookup,hm,hw,name,guard] at found
+    have eq := found
+    refine ⟨p,m,w,hp,hm,file,text,safe,name,hw,eq.symm,?_⟩
+    intro regs
+    unfold trace
+    rw [← eq]
+    exact graph_sound (sim fuel regs) r
+  · simp [lookup,hm,name,guard] at found
+    contradiction
+
+end PtxProc
+
+#print axioms PtxProc.sound
 
 end MallowCert.Spec

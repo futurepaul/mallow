@@ -571,6 +571,7 @@ structure Witness where
   ir : Proc
   cert : Cert
   lanes : LaneRows
+  scalars : Core.ScalarFp.Rows
 
 private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) : WireDecode Witness := do
   let lo := q.start
@@ -602,6 +603,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
   let nb ← count 8192
   guard (nb > 0)
   let mut lanes := []
+  let mut scalars := []
   let mut pcs := #[]
   let mut blocks := #[]
   for bi in [:nb] do
@@ -628,12 +630,22 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
       let first ← byte
+      if first == opScalarFp then
+        let some op := Core.ScalarFp.Op.parse (← name) | failure
+        let dbl ← byte
+        guard (dbl ≤ 1 && prev < atPC)
+        let row : Core.ScalarFp.Row := ⟨op,dbl == 1,(← byte).toNat,(← byte).toNat,(← byte).toNat,(← byte).toNat⟩
+        -- Allocation may surround the arithmetic with moves or spills.
+        -- Only the PC comes from the code. The source supplies every operand.
+        let pos := ((List.range (atPC-prev)).find? fun j =>
+          (code[prev+j]?.bind fpView).isSome).getD 0
+        scalars := (prev+pos,row) :: scalars
       if first == opSimd then
         let row ← readSimd prev atPC
         lanes := row :: lanes
         ops := .record n row.1 :: ops
       prev := atPC
-      let tag ← if first == opSimd then byte else pure first
+      let tag ← if first == opSimd || first == opScalarFp then byte else pure first
       let mut seq := []
       if tag == opCall then
         let (f,slots,body) ← readCall fmt q.targets ts
@@ -658,6 +670,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
             | _ => false
           sizes := sizes.insert id (if leaf then 1 else cost)
         ops := op :: ops
+      if first == opScalarFp then ops := .record n atPC :: ops
       if let [.copy d _, .copy _ _] := seq then
         if homes[d]?.join.isSome then ops := .record d atPC :: ops
       if let some op := seq.getLast? then
@@ -715,7 +728,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
   for (f,_) in calls do guard (callApart cert (outgoing q.targets f))
   let targets := q.targets.map fun t =>
     if let some slots := calls[t.name]? then {t with args := slots.reverse} else t
-  return ⟨q.name,ir,{cert with targets},lanes.reverse⟩
+  return ⟨q.name,ir,{cert with targets},lanes.reverse,scalars.reverse⟩
 
 private def readModule (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : WireDecode (List Witness) := do
   guard ((← u32) == armMagic)
@@ -737,7 +750,8 @@ def decode (tv : ByteArray) (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : 
   ((readModule fmt p o).run ⟨tv,0⟩).map Prod.fst
 
 def valid (o : ObjectSpec) (w : Witness) :=
-  checkLanes o.code w.cert w.lanes && checkArm64CfgTv w.ir o.code w.cert
+  checkLanes o.code w.cert w.lanes && checkFp o.code w.cert.start w.cert.stop w.scalars &&
+    checkArm64CfgTv w.ir o.code w.cert
 
 @[export mw_lean_check_arm64_cfg_tv]
 def status (tv policy cert bytes : ByteArray) : UInt32 :=
@@ -797,6 +811,7 @@ def explain (tv policy cert bytes : ByteArray) : String := Id.run do
       if o.code[pc]?.bind vectorView != some row then
         return s!"ARM64 CFG-TV '{w.name}' PC {pc}: SIMD {repr row} mismatch"
     if !checkLanes o.code w.cert w.lanes then return s!"ARM64 CFG-TV '{w.name}': unexpected SIMD instruction"
+    if !checkFp o.code w.cert.start w.cert.stop w.scalars then return s!"ARM64 CFG-TV '{w.name}': scalar FP operand or opcode mismatch"
     for b in [:w.ir.blocks.size] do
       if !checkBlock (model emptyImage w.cert) w.ir o.code w.cert.toBlockHomeCert b then
         let pc := (w.cert.cuts[b]?.map (·.pc)).getD 0

@@ -49,3 +49,27 @@ test "arm64 CFG-TV rejects integer SIMD opcode and operand mutations with fresh 
         }
     }
 }
+
+test "arm64 CFG-TV rejects FADD to FSUB with fresh safety on ELF and Mach-O" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target arm64; export proc probe(x:f32,y:f32)->f32 { return x + y; }", .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, original, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 1
+            check_arm64_artifact(policy, cert, original, cfg)?
+            let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), fmt is .MachO64)
+            for i in 0..code.insns.len() {
+                if code.insns[i].clone() is .Fp { w, d, expr: .Binary { op: .Fadd, n, m } } {
+                    code.insns[i] = .Fp { w, d, expr: .Binary { op: .Fsub, n, m } }
+                }
+            }
+            let bad = arm_matrix(code)?
+            let wire = arm_certificate(bad)?
+            let file = arm_image(bad, fmt)?
+            assert file != original
+            assert mallow.verify.check_arm64_object_inproc(policy, wire, file) is .Ok
+            assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, wire, file) is .Rejected
+        }
+    }
+}

@@ -1,5 +1,5 @@
 import MallowCert.Arm64.Crypto
-import MallowCert.Core.Simd
+import MallowCert.Core.ScalarFp
 
 namespace MallowCert.Arm64
 
@@ -258,81 +258,65 @@ def branch (s : State) (take : Bool) (delta : Int) : Option State := do
   guard (0 ≤ target && target < 2^64)
   return { s with pc := target.toNat }
 
-private def State.single (s : State) (n : Arm64VReg) : Float32 :=
-  Float32.ofBits (s.v n).toNat.toUInt32
+open Core.Ieee754
 
-private def State.double (s : State) (n : Arm64VReg) : Float :=
-  Float.ofBits (s.v n).toNat.toUInt64
+def ScalarFP.scalar : ScalarFP → Core.ScalarFp.Op
+  | .fadd => .add | .fsub => .sub | .fmul => .mul | .fdiv => .div
+  | .fmin => .min | .fmax => .max
 
-private def doubleExtremum (lo : Bool) (a b : Float) : Float :=
-  if a.isNaN || b.isNaN then a + b
-  else if a == b then Float.ofBits (if lo then a.toBits ||| b.toBits else a.toBits &&& b.toBits)
-  else if (a < b) == lo then a else b
+def FPExpr.row (w : Arm64Width) (d : Arm64VReg) : FPExpr → Option Core.ScalarFp.Row
+  | .binary op n m => some ⟨op.scalar,w == .w64,d.code.toNat,n.code.toNat,m.code.toNat,0⟩
+  | .fma n m a => some ⟨.fma,w == .w64,d.code.toNat,n.code.toNat,m.code.toNat,a.code.toNat⟩
+  | .unary .sqrt n => some ⟨.sqrt,w == .w64,d.code.toNat,n.code.toNat,0,0⟩
+  | .unary .neg n => some ⟨.neg,w == .w64,d.code.toNat,n.code.toNat,0,0⟩
+  | .unary .convert n => some ⟨.convert,w == .w64,d.code.toNat,n.code.toNat,0,0⟩
+  | _ => none
+
+def fpFormat (w : Arm64Width) := Core.ScalarFp.format (w == .w64)
+
+-- FRINTM, FRINTP and FRINTZ remain opaque to the scalar IEEE checker.
+private def roundIntegral (w : Arm64Width) (op : FPUnary) (x : Q) : Q :=
+  if w == .w32 then
+    let a := Float32.ofBits x.toNat.toUInt32
+    let v := match op with
+      | .floor => a.floor | .ceil => a.ceil | _ => if a < 0 then a.ceil else a.floor
+    BitVec.ofNat 128 v.toBits.toNat
+  else
+    let a := Float.ofBits x.toNat.toUInt64
+    let v := match op with
+      | .floor => a.floor | .ceil => a.ceil | _ => if a < 0 then a.ceil else a.floor
+    BitVec.ofNat 128 v.toBits.toNat
 
 def evalFP (s : State) (w : Arm64Width) (expr : FPExpr) : Q :=
   let bits := fun n => (clip w ((s.v n).truncate 64)).zeroExtend 128
+  let read := fun n => (s.v n).truncate 64
+  let compute := fun (op : Core.ScalarFp.Op) x y z =>
+    (op.eval arm64DefaultProfile (fpFormat w) x y z).zeroExtend 128
   match expr with
   | .bits n => (clip w (s.read n)).zeroExtend 128
   | .select n m c => bits (if s.nzcv.holds c then n else m)
   | .unary .mov n => bits n
-  | .unary .neg n => bits n ^^^ (1 <<< (w.bits-1))
-  | _ =>
-    match w with
-    | .w32 =>
-      let f := s.single
-      let value : Float32 := match expr with
-        | .binary op n m =>
-          let a := f n
-          let b := f m
-          match op with
-          | .fadd => a+b | .fsub => a-b | .fmul => a*b | .fdiv => a/b
-          | .fmin => extremum true a b | .fmax => extremum false a b
-        | .fma n m a => (f n).fma (f m) (f a)
-        | .unary .convert n => (s.double n).toFloat32
-        | .unary .sqrt n => (f n).sqrt
-        | .unary .floor n => (f n).floor
-        | .unary .ceil n => (f n).ceil
-        | .unary .trunc n => if f n < 0 then (f n).ceil else (f n).floor
-        | .int u iw n =>
-          let a := (signed iw (s.read n)).toNat.toUInt64
-          if u then (clip iw (s.read n)).toNat.toUInt64.toFloat32 else a.toInt64.toFloat32
-        | _ => 0
-      BitVec.ofNat 128 value.toBits.toNat
-    | .w64 =>
-      let f := s.double
-      let value : Float := match expr with
-        | .binary op n m =>
-          let a := f n
-          let b := f m
-          match op with
-          | .fadd => a+b | .fsub => a-b | .fmul => a*b | .fdiv => a/b
-          | .fmin => doubleExtremum true a b | .fmax => doubleExtremum false a b
-        | .fma n m a => (f n).fma (f m) (f a)
-        | .unary .convert n => (s.single n).toFloat
-        | .unary .sqrt n => (f n).sqrt
-        | .unary .floor n => (f n).floor
-        | .unary .ceil n => (f n).ceil
-        | .unary .trunc n => if f n < 0 then (f n).ceil else (f n).floor
-        | .int u iw n =>
-          let a := (signed iw (s.read n)).toNat.toUInt64
-          if u then (clip iw (s.read n)).toNat.toUInt64.toFloat else a.toInt64.toFloat
-        | _ => 0
-      BitVec.ofNat 128 value.toBits.toNat
+  | .unary .neg n => compute .neg (read n) 0 0
+  | .unary .sqrt n => compute .sqrt (read n) 0 0
+  | .unary .convert n => compute .convert (read n) 0 0
+  | .unary op n => roundIntegral w op (s.v n)
+  | .binary op n m => compute op.scalar (read n) (read m) 0
+  | .fma n m a => compute .fma (read n) (read m) (read a)
+  | .int u iw n =>
+    let a := (s.read n).truncate iw.bits
+    ((fpFormat w).fromInt .rne (if u then a.toNat else a.toInt)).zeroExtend 128
 
 def fpFlags (s : State) (w : Arm64Width) (n : Arm64VReg) (m : Option Arm64VReg) : NZCV :=
-  let read := fun v => if w == .w32 then (s.single v).toFloat else s.double v
-  let a := read n
-  let b := (m.map read).getD 0
-  let unordered := a.isNaN || b.isNaN
-  ⟨decide (a < b), a == b, unordered || a ≥ b, unordered⟩
+  let f := fpFormat w
+  let a := (s.v n).truncate f.width
+  let b := ((m.map s.v).getD 0).truncate f.width
+  let p := arm64DefaultProfile
+  let lt := f.cmpLt p a b
+  ⟨lt,f.cmpEq p a b,!lt,f.cmpUnordered p a b⟩
 
 def fpInteger (s : State) (w iw : Arm64Width) (u : Bool) (n : Arm64VReg) : X :=
-  let a := if w == .w32 then (s.single n).toFloat else s.double n
-  if a.isNaN then 0
-  else if u then BitVec.ofNat 64 (min a.toUInt64.toNat (2^iw.bits-1))
-  else
-    let lim := (2 : Int)^(iw.bits-1)
-    clip iw (BitVec.ofInt 64 (max (-lim) (min (lim-1) a.toInt64.toInt)))
+  let f := fpFormat w
+  (f.trunc arm64DefaultProfile iw.bits (!u) ((s.v n).truncate f.width)).zeroExtend 64
 
 /-- Checked small step. Undefined encodings, unresolved references,
     wrapped addresses and Mallow division by zero have no successful step.

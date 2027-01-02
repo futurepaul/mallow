@@ -99,7 +99,7 @@ priv fn usage_text() -> str {
           mallow --version | -V
           mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--require-ptx-race-static] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
           mallow verify [--hermetic] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--assumptions] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
-          mallow export-lean [--target x86_64|arm64|wasm32] [--emit elf|macho|wasm] <file.mlw> [--only <name>] -o <Impl.lean>
+          mallow export-lean [--target x86_64|arm64|wasm32|ptx] [--emit elf|macho|wasm|ptx] <file.mlw> [--only <name>] -o <Impl.lean>
           mallow import-wasm <file.wasm> [--export <name>...] [-m <ModuleName>] -o <RefWasm.lean>
           mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def> [--lean-file <Spec.lean>] [--lean-dir <dir>] [--import <Module>] [--trials N] [--seed S] [--emit-types <Types.lean>]
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
@@ -164,7 +164,7 @@ priv fn usage_text() -> str {
         Name each function with --export, or omit it for all functions. -m defaults to RefWasm.
 
         export-lean writes a Lean module for the proof. It embeds the object and proves CFG trace
-        refinement for each compared x86_64, arm64 or wasm32 export. Exports that it cannot represent are listed
+        refinement for each compared x86_64, arm64, wasm32 or PTX export. Exports that it cannot represent are listed
         with the line and the construct. --only takes one procedure, exported or not.
 
         On x86_64, arm64, wasm32 and PTX, Lean compares procedures with their source where it
@@ -2122,12 +2122,13 @@ priv fn cmd_export_lean(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.
         i += 1
     }
     if path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow export-lean [--target x86_64|arm64|wasm32] [--emit elf|macho|wasm] <file.mlw> [--only <name>] -o <Impl.lean>")
+        std.sys.Stdio.eprintln("usage: mallow export-lean [--target x86_64|arm64|wasm32|ptx] [--emit elf|macho|wasm|ptx] <file.mlw> [--only <name>] -o <Impl.lean>")
         return 2
     }
     if wanted.is_none() {
         if emit == "macho" { wanted = .Some(.Arm64) }
         if emit == "wasm" { wanted = .Some(.Wasm32) }
+        if emit == "ptx" { wanted = .Some(.Ptx) }
     }
     let target = match mallow.verify.load_lean_target(path, only, wanted) {
         .Ok(t) => t
@@ -2138,10 +2139,11 @@ priv fn cmd_export_lean(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.
         .X86_64 => emit.is_empty() || emit == "elf"
         .Arm64 => emit.is_empty() || emit == "elf" || emit == "macho"
         .Wasm32 => emit.is_empty() || emit == "wasm"
+        .Ptx => emit.is_empty() || emit == "ptx"
         _ => false
     }
     if !compatible {
-        std.sys.Stdio.eprintln("error: export-lean requires x86_64 ELF, arm64 ELF/Mach-O or wasm32")
+        std.sys.Stdio.eprintln("error: export-lean requires x86_64 ELF, arm64 ELF/Mach-O, wasm32 or PTX")
         return 2
     }
     let inputs = match mallow.verify.artifact_inputs(target.modules, 0, emit == "macho") {

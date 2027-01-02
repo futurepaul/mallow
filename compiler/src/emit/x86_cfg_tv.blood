@@ -432,6 +432,51 @@ priv fn x86_cfg_simd(mut out: Vec<u8>, b: X86ProcBuilder, oi: u64, op: mallow.ir
     }
 }
 
+priv fn cfg_xmm(b: X86ProcBuilder, v: mallow.ir.ValId, scratch: u64) -> u8 {
+    let h = b.homes[v.idx.to_u64()].primary
+    if h is .Xmm(r) { r.reg.number() } else { b.fp_scratch[scratch].reg.number() }
+}
+
+priv fn x86_cfg_scalar(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) {
+    if b.fp_scratch.is_empty() { return }
+    let tmp = b.fp_scratch[1].reg.number()
+    let aux = b.fp_scratch[0].reg.number()
+    let (name, d, lhs, rhs) = match op {
+        .BinOp { dst, op: bop, lhs: l, rhs: r } => (cfg_fp_bin(bop), dst, l, r)
+        .Call { dst: .Some(dst), callee, args } if is_inline_math(b.index, callee) => {
+            let dbl = b.pr.vals[dst.idx.to_u64()].ty is .Prim(.F64)
+            if callee == "sqrt" { cfg_scalar_fp(mut out, "sqrt", dbl, tmp, cfg_xmm(b, args[0], 2)); return }
+            if callee == "floor" || callee == "ceil" {
+                cfg_scalar_fp(mut out, if callee == "floor" { "sub" } else { "add" }, dbl, tmp, tmp, aux)
+                return
+            }
+            if callee != "min" && callee != "max" { return }
+            (callee.clone(), dst, args[0], args[1])
+        }
+        .Cast { dst, src, .. } => {
+            let a = b.pr.vals[src.idx.to_u64()].ty
+            let t = b.pr.vals[dst.idx.to_u64()].ty
+            if a.is_float() && t.is_float() && a != t {
+                cfg_scalar_fp(mut out, "convert", t is .Prim(.F64), tmp, cfg_xmm(b, src, 2))
+            } else if a is .Prim(.U64) && t.is_float() {
+                cfg_scalar_fp(mut out, "add", t is .Prim(.F64), aux, aux, aux)
+            } else if a.is_float() && t is .Prim(.U64) {
+                cfg_scalar_fp(mut out, "sub", a is .Prim(.F64), tmp, tmp, aux)
+            }
+            return
+        }
+        _ => return
+    }
+    let ty = b.pr.vals[d.idx.to_u64()].ty
+    if !ty.is_float() || name.is_empty() { return }
+    let l = cfg_xmm(b, lhs, 1)
+    let r = cfg_xmm(b, rhs, 0)
+    let dst = cfg_xmm(b, d, 1)
+    let vex = b.index.has_avx() && ty is .Prim(.F32)
+    if !vex && dst == r && dst != l { dst = tmp }
+    cfg_scalar_fp(mut out, name, ty is .Prim(.F64), dst, if vex { l } else { dst }, r)
+}
+
 priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X86CfgSource fails { ElfEmitError } {
     let (reason, why) = x86_cfg_reason(b, dead)
     let pr = b.pr
@@ -476,6 +521,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             let end_pc = if tramp[bi].to_u64() == bi { b.op_end_pc[oi] } else { pc }
             out.push_u32_le(end_pc)
             let op = pr.ops[oi]
+            x86_cfg_scalar(mut out, b, op)
             x86_cfg_simd(mut out, b, oi, op)
             if x86_cfg_xmm_transfer(b, op) is .Some((id, bytes)) {
                 out.push(CFG_TV_OP_SIMD_TO_GPR)

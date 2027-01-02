@@ -5,6 +5,8 @@
   Differential-tested directly against real x86-64 silicon!
 -/
 
+import MallowCert.Core.Ieee754
+
 namespace MallowCert
 
 /-- 16 canonical x86-64 general-purpose register families. -/
@@ -181,15 +183,12 @@ def evalCond (c : Cond) (f : Flags) : Bool :=
 monotone except for NaNs. PF is not observed by our condition codes:
 ZF && CF uniquely identifies unordered, ZF && !CF identifies equality. -/
 def ucomisFlags (dbl : Bool) (a b : BitVec 512) : Flags :=
-  let sign : Nat := if dbl then 2^63 else 2^31
-  let inf : Nat := if dbl then 0x7ff0000000000000 else 0x7f800000
-  let x := a.toNat % sign
-  let y := b.toNat % sign
-  let sx := a.getLsbD (if dbl then 63 else 31)
-  let sy := b.getLsbD (if dbl then 63 else 31)
-  if x > inf || y > inf then { zf := true, cf := true }
-  else if x == y && (x == 0 || sx == sy) then { zf := true }
-  else { cf := if sx != sy then sx else if sx then x > y else x < y }
+  let f := if dbl then Core.Ieee754.FpFormat.binary64 else .binary32
+  let x := a.truncate f.width
+  let y := b.truncate f.width
+  let p := Core.Ieee754.x86SseProfile
+  let nan := f.cmpUnordered p x y
+  { zf := nan || f.cmpEq p x y, cf := nan || f.cmpLt p x y }
 
 #guard ucomisFlags true 0x8000000000000000 0 == { zf := true }
 #guard ucomisFlags false 0x7f800001 1 == { zf := true, cf := true }

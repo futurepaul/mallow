@@ -614,12 +614,43 @@ structure Witness where
   ir : Proc
   cert : Cert
 
+-- The integer projection preserves the GPR effects but erases the
+-- distinction between reinterpreting bits and converting a number.
+inductive Conversion where
+  | fromInt (dbl : Bool) (width : Width) (src : Reg)
+  | toInt (dbl : Bool) (width : Width) (dst : Reg)
+  deriving DecidableEq
+
+def conversion : MachInsn → Option Conversion
+  | .gprToVec .cvtsi2sd _ r w => some (.fromInt true w r)
+  | .gprToVec .cvtsi2ss _ r w => some (.fromInt false w r)
+  | .vecToGpr .cvttsd2si r _ w _ => some (.toInt true w r)
+  | .vecToGpr .cvttss2si r _ w _ => some (.toInt false w r)
+  | _ => none
+
+private def conversions (tag dst src : UInt8) : List Conversion :=
+  let dbl := dst == tyF64 || src == tyF64
+  if tag == x86OpRound || tag == x86OpTrunc then
+    [.toInt dbl .w64 .rax,.fromInt dbl .w64 .rax]
+  else if fp dst && !fp src then
+    [.fromInt dbl (if src == tyI32 then .w32 else .w64) .rax] ++
+      (if src == tyU64 then [.fromInt dbl .w64 .r10] else [])
+  else if !fp dst && fp src then
+    [.toInt dbl (if dst == tyI32 then .w32 else .w64) .rax] ++
+      (if dst == tyU64 then [.toInt dbl .w64 .r10] else [])
+  else []
+
+def checkConversions (code : Array MachInsn) (rows : List (Nat × Conversion)) :=
+  Core.Simd.checkRows conversion (fun i => (conversion i).isSome) code 0 code.size rows
+
 -- Preserve the scalar Spec quotation API. Validation always consumes
 -- the complete witness, including its register-level source operations.
 structure NativeWitness extends Witness where
   lanes : LaneRows
+  scalars : Core.ScalarFp.Rows
+  casts : List (Nat × Conversion)
 
-private def readProc (nm : String) (lo hi : Nat) : WireDecode NativeWitness := do
+private def readProc (nm : String) (lo hi : Nat) (code : Array MachInsn) : WireDecode NativeWitness := do
   let baseRid := (← u32).toNat
   let mut ren : Std.HashMap String String := {}
   for _ in [:(← count)] do
@@ -648,6 +679,8 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode NativeWitness := d
   let nb ← count 8192
   guard (nb > 0)
   let mut lanes := []
+  let mut scalars := []
+  let mut casts := []
   let mut pcs := #[]
   let mut empty := #[]
   let mut blocks := #[]
@@ -676,9 +709,26 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode NativeWitness := d
       let tag ← byte
       let mut subtag := tag
       let mut after := none
+      if tag == opScalarFp then
+        let some op := Core.ScalarFp.Op.parse (← name) | failure
+        let dbl ← byte
+        guard (dbl ≤ 1 && prev < atPC)
+        let row : Core.ScalarFp.Row := ⟨op,dbl == 1,(← byte).toNat,(← byte).toNat,(← byte).toNat,(← byte).toNat⟩
+        -- Allocation may surround the arithmetic with moves or spills.
+        -- Only the PC comes from the code. The source supplies every operand.
+        let pos := ((List.range (atPC-prev)).find? fun j =>
+          (code[prev+j]?.bind Mach.fpRow).isSome).getD 0
+        scalars := (prev+pos,row) :: scalars
+        subtag ← byte
       if tag == opSimd then
         let row ← readSimd prev atPC
         lanes := row :: lanes
+        -- Explicit AVX scalar operations already carry all three physical
+        -- operands in the SIMD witness. Only scalar register forms qualify.
+        if let [(d,16),(a,16),(b,16)] := row.2.args then
+          if ["vaddss","vsubss","vmulss","vdivss","vminss","vmaxss"].contains row.2.name then
+            let some op := Core.ScalarFp.Op.parse ((row.2.name.drop 1).dropEnd 2).toString | failure
+            scalars := (row.1,⟨op,false,d,a,b,0⟩) :: scalars
         subtag ← byte
         -- A scalar XMM home needs two effects at the same end PC.
         -- The vector input follows the first extraction. All other
@@ -686,6 +736,16 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode NativeWitness := d
         if (row.2.form == .input && subtag == opSimdToGpr) || subtag == x86OpReload then
           after := some row.1
         else ops := .record n row.1 :: ops
+      if subtag == opCast || subtag == x86OpRound || subtag == x86OpTrunc then
+        let cursor ← get
+        let d ← idField n
+        let a ← idField n
+        set cursor
+        let expected := conversions subtag ts[d]! ts[a]!
+        if !expected.isEmpty then
+          let positions := (List.range (atPC-prev)).filter fun j => (code[prev+j]?.bind conversion).isSome
+          for (c,k) in expected.zipIdx do
+            casts := ((positions[k]?.map (prev + ·)).getD hi,c) :: casts
       prev := atPC
       let seq ← readOp ts homes baseRid ren subtag
       for op in seq do
@@ -700,6 +760,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode NativeWitness := d
           sizes := sizes.insert id (if leaf then 1 else cost)
         ops := op :: ops
       if let some pos := after then ops := .record n pos :: ops
+      if tag == opScalarFp then ops := .record n atPC :: ops
       if let [.copy d _, .copy _ _] := seq then
         if homes[d]?.join.isSome then ops := .record d atPC :: ops
       if let some op := seq.getLast? then
@@ -755,7 +816,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode NativeWitness := d
         let some loc := homes[homeId]?.join | failure
         hs := (id,loc) :: hs
     cuts := cuts.push (Core.CfgTv.Cut.mk starts[bi]! hs)
-  return ⟨⟨nm,ir,⟨lo,hi,cuts,homes.push (some (.imm 0))⟩⟩,lanes.reverse⟩
+  return ⟨⟨nm,ir,⟨lo,hi,cuts,homes.push (some (.imm 0))⟩⟩,lanes.reverse,scalars.reverse,casts.reverse⟩
 
 private def readModule (m : WireMachModule) : WireDecode (List NativeWitness) := do
   guard ((← u32) == x86Magic && (← count) == m.procs.length)
@@ -766,7 +827,7 @@ private def readModule (m : WireMachModule) : WireDecode (List NativeWitness) :=
     let reason ← byte
     guard ([checkedRow,skipUnsafe,skipFuel,skipGuard,skipStorage,skipType,skipStackArgs,
       skipAsm,skipIntrinsic,skipExtended,x86SkipGuardedEnd,x86SkipStackFp].contains reason)
-    if reason == checkedRow then checked := (← readProc nm 0 b.insns.size) :: checked
+    if reason == checkedRow then checked := (← readProc nm 0 b.insns.size b.insns) :: checked
   guard ((← get).remaining == 0)
   return checked.reverse
 
@@ -778,7 +839,8 @@ def decode (tv : ByteArray) (m : WireMachModule) : Option (List Witness) :=
 
 def valid (m : WireMachModule) (w : NativeWitness) : Bool :=
   match m.procs.find? (·.name == w.name) with
-  | some b => checkLanes b.insns w.lanes && checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid
+  | some b => checkLanes b.insns w.lanes && checkFp b.insns 0 b.insns.size w.scalars &&
+      checkConversions b.insns w.casts && checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid
   | none => false
 
 /-- Reuse the object checker's decoded module for both checks. -/
@@ -796,7 +858,9 @@ theorem status_lanes_sound {tv policy cert elf} (ok : status tv policy cert elf 
     checkObjectWithPolicy policy cert elf = 0 ∧
     ∃ m ws, decodeWireMachModule cert = some m ∧ decodeNative tv m = some ws ∧
       ∀ w ∈ ws, ∃ b ∈ m.procs, b.name = w.name ∧
-        checkLanes b.insns w.lanes = true ∧ checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid = true := by
+        ((checkLanes b.insns w.lanes = true ∧ checkFp b.insns 0 b.insns.size w.scalars = true) ∧
+          checkConversions b.insns w.casts = true) ∧
+        checkX86CfgTv w.ir (b.toBundle m).prog w.cert b.cert.maxRid = true := by
   unfold status at ok
   split at ok
   · rename_i p m hp hm
@@ -814,7 +878,7 @@ theorem status_lanes_sound {tv policy cert elf} (ok : status tv policy cert elf 
         unfold valid at chk
         split at chk
         · rename_i b hb
-          exact ⟨b,List.mem_of_find?_eq_some hb,by simpa using List.find?_some hb,Bool.and_eq_true_iff.mp chk⟩
+          exact ⟨b,List.mem_of_find?_eq_some hb,by simpa using List.find?_some hb,by simpa only [Bool.and_eq_true] using chk⟩
         · contradiction
       · contradiction
     · contradiction
@@ -844,6 +908,8 @@ def explain (tv policy cert elf : ByteArray) : String := Id.run do
       if b.insns[pc]?.bind MachInsn.simdRow != some row then
         return s!"x86 CFG-TV '{w.name}' PC {pc}: SIMD {row.name} operand or opcode mismatch"
     if !checkLanes b.insns w.lanes then return s!"x86 CFG-TV '{w.name}': unexpected SIMD instruction"
+    if !checkFp b.insns 0 b.insns.size w.scalars then return s!"x86 CFG-TV '{w.name}': scalar FP operand or opcode mismatch"
+    if !checkConversions b.insns w.casts then return s!"x86 CFG-TV '{w.name}': FP conversion mismatch"
     let code := (b.toBundle m).prog
     for bi in [:w.ir.blocks.size] do
       if !checkBlock (model code b.cert.maxRid) w.ir code w.cert bi then

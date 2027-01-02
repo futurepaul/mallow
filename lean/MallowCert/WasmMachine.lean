@@ -1,5 +1,6 @@
 import MallowCert.Core.Requires
 import MallowCert.WasmMach
+import MallowCert.Core.Ieee754
 
 namespace MallowCert.Wasm
 
@@ -190,51 +191,30 @@ def divide (w : Word) (op : DivOp) (guarded : Bool) (x y : Nat) : Exec Value := 
     | .divU => ↑(x/y)
     | .remU => ↑(x%y)
 
-def floatBin (op : FBin) (a b : Float32) : Value :=
-  match op with
-  | .add => fpBits (a+b)
-  | .sub => fpBits (a-b)
-  | .mul => fpBits (a*b)
-  | .div => fpBits (a/b)
-  | .eq => truth (a == b)
-  | .ne => truth (a != b)
-  | .lt => truth (a < b)
-  | .le => truth (a ≤ b)
-  | .gt => truth (a > b)
-  | .ge => truth (a ≥ b)
-  | .min | .max =>
-    if a.isNaN || b.isNaN then fpBits (a+b)
-    else if a == b then
-      ⟨.f32, (if op == .min then a.toBits ||| b.toBits else a.toBits &&& b.toBits).toNat⟩
-    else fpBits (if (a < b) == (op == .min) then a else b)
+open Core.Ieee754
 
-def doubleBin (op : FBin) (a b : Float) : Value :=
-  match op with
-  | .add => doubleBits (a+b)
-  | .sub => doubleBits (a-b)
-  | .mul => doubleBits (a*b)
-  | .div => doubleBits (a/b)
-  | .eq => truth (a == b)
-  | .ne => truth (a != b)
-  | .lt => truth (a < b)
-  | .le => truth (a ≤ b)
-  | .gt => truth (a > b)
-  | .ge => truth (a ≥ b)
-  | .min | .max =>
-    if a.isNaN || b.isNaN then doubleBits (a+b)
-    else if a == b then
-      ⟨.f64, (if op == .min then a.toBits ||| b.toBits else a.toBits &&& b.toBits).toNat⟩
-    else doubleBits (if (a < b) == (op == .min) then a else b)
+def Word.format : Word → FpFormat
+  | .w32 => .binary32
+  | .w64 => .binary64
 
-/-- Wasm trunc_sat. Widening binary32 is exact. The Lean fixed-width
-    conversions clamp infinities and out-of-range values and truncate toward zero. -/
-def saturate (d : Word) (sign : Bool) (x : Float) : Value :=
-  if x.isNaN then word d 0 else
-  word d <| match d, sign with
-    | .w32, true => x.toInt32.toInt
-    | .w32, false => x.toUInt32.toNat
-    | .w64, true => x.toInt64.toInt
-    | .w64, false => x.toUInt64.toNat
+def scalarFP (w : Word) (op : FBin) (x y : Nat) : Value :=
+  let f := w.format
+  let a := BitVec.ofNat f.width x
+  let b := BitVec.ofNat f.width y
+  let p := wasm32Profile
+  ⟨op.result w,match op with
+    | .add => (f.add p .rne a b).toNat
+    | .sub => (f.sub p .rne a b).toNat
+    | .mul => (f.mul p .rne a b).toNat
+    | .div => (f.div p .rne a b).toNat
+    | .min => (f.min p a b).toNat
+    | .max => (f.max p a b).toNat
+    | .eq => (f.cmpEq p a b).toNat
+    | .ne => (!f.cmpEq p a b).toNat
+    | .lt => (f.cmpLt p a b).toNat
+    | .le => (f.cmpLe p a b).toNat
+    | .gt => (f.cmpLt p b a).toNat
+    | .ge => (f.cmpLe p b a).toNat⟩
 
 def count (w : Word) (op : BitCount) (x : Nat) : Value :=
   let v := BitVec.ofNat w.bits x
@@ -248,23 +228,22 @@ def unary (op : Unary) (x : Nat) : Value :=
   | .wrap => word .w32 x
   | .extend sign => word .w64 (if sign then signed 32 x else x)
   | .count w op => count w op x
-  | .fp w .neg => ⟨w.fty, x ^^^ (1 <<< (w.bits-1))⟩
-  | .fp .w32 .sqrt => fpBits f.sqrt
+  | .fp w .neg => ⟨w.fty,(w.format.negOp wasm32Profile (BitVec.ofNat _ x)).toNat⟩
+  | .fp w .sqrt => ⟨w.fty,(w.format.sqrt wasm32Profile .rne (BitVec.ofNat _ x)).toNat⟩
   | .fp .w32 .ceil => fpBits f.ceil
   | .fp .w32 .floor => fpBits f.floor
   | .fp .w32 .trunc => fpBits (if f < 0 then f.ceil else f.floor)
-  | .fp .w64 .sqrt => doubleBits d.sqrt
   | .fp .w64 .ceil => doubleBits d.ceil
   | .fp .w64 .floor => doubleBits d.floor
   | .fp .w64 .trunc => doubleBits (if d < 0 then d.ceil else d.floor)
-  | .promote => doubleBits f.toFloat
-  | .demote => fpBits d.toFloat32
+  | .promote => ⟨.f64,(f32ToF64 wasm32Profile (BitVec.ofNat _ x)).toNat⟩
+  | .demote => ⟨.f32,(f64ToF32 wasm32Profile .rne (BitVec.ofNat _ x)).toNat⟩
   | .reinterpret w toFloat => ⟨if toFloat then w.fty else w.ty, x⟩
-  | .convert .w32 w sign =>
-    fpBits (if sign then (signed w.bits x).toInt64.toFloat32 else x.toUInt64.toFloat32)
-  | .convert .w64 w sign =>
-    doubleBits (if sign then (signed w.bits x).toInt64.toFloat else x.toUInt64.toFloat)
-  | .sat w src sign => saturate w sign (if src == .w32 then f.toFloat else d)
+  | .convert dst src sign =>
+    let v := BitVec.ofNat src.bits x
+    ⟨dst.fty,(dst.format.fromInt .rne (if sign then v.toInt else v.toNat)).toNat⟩
+  | .sat dst src sign =>
+    ⟨dst.ty,(src.format.trunc wasm32Profile dst.bits sign (BitVec.ofNat _ x)).toNat⟩
 
 def vector (op : VecBin) (x y : Nat) : Value :=
   let lane := fun (a b : Nat) =>
@@ -275,10 +254,10 @@ def vector (op : VecBin) (x y : Nat) : Value :=
     | .add32 => a+b
     | .sub32 => a+2^32-b
     | .mul32 => a*b
-    | .addF => (floatBin .add (fpValue a) (fpValue b)).bits
-    | .subF => (floatBin .sub (fpValue a) (fpValue b)).bits
-    | .mulF => (floatBin .mul (fpValue a) (fpValue b)).bits
-    | .divF => (floatBin .div (fpValue a) (fpValue b)).bits
+    | .addF => (scalarFP .w32 .add a b).bits
+    | .subF => (scalarFP .w32 .sub a b).bits
+    | .mulF => (scalarFP .w32 .mul a b).bits
+    | .divF => (scalarFP .w32 .div a b).bits
   ⟨.v128, (List.range 4).foldr (fun i acc =>
     let part := fun (n : Nat) => (n >>> (32*i)) % 2^32
     lane (part x) (part y) % 2^32 + (acc <<< 32)) 0⟩
@@ -392,8 +371,7 @@ def execute (m : WasmModule) (s : WasmMachine) (i : WasmInsn) : Exec WasmMachine
   | .divConst w op k =>
     let v ← divide w op false (← fetch x).bits (word w k).bits
     return { s with stack := v :: s.stack.tail }
-  | .float .w64 op => return bin (doubleBin op (doubleValue (← fetch y).bits) (doubleValue (← fetch x).bits))
-  | .float .w32 op => return bin (floatBin op (fpValue (← fetch y).bits) (fpValue (← fetch x).bits))
+  | .float w op => return bin (scalarFP w op (← fetch y).bits (← fetch x).bits)
   | .vector op => return bin (vector op (← fetch y).bits (← fetch x).bits)
   | .views len =>
     unless validViews (s.localBits len) (← fetch s.stack[3]?).bits

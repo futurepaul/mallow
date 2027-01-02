@@ -979,3 +979,5 @@ run_cmd do
         unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
           throwError "{name} depends on forbidden axiom {ax}"
   logInfo m!"Audited {count} ARM64 theorems, 0 forbidden axioms, 0 sorry"
+#print axioms MallowCert.Arm64.Cfg.checked_fp
+#print axioms MallowCert.Arm64.Cfg.checked_fp_result

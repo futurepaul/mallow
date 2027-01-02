@@ -50,7 +50,7 @@ private def exitField (n blocks : Nat) : WireDecode Exit := do
 abbrev U := IrOp Fn
 abbrev Types := Array PtxType
 
-private def scalar (t : PtxType) := !t.floating && t.bytes ≤ 8
+private def scalar (t : PtxType) := t != .f16 && t.bytes ≤ 8
 private def wide (t : PtxType) := t.bytes == 8
 private def regTy : PtxType → PtxType
   | .u8 | .u16 => .u32
@@ -69,7 +69,9 @@ private def coerce (ts : Types) (x d : Nat) (dst : PtxType) (move := false) : Li
   let t := regTy dst
   let n := ts.size + 10
   if !scalar t then []
-  else if src.floating then [getInput d s!"cvt.rzi.{t.text}.f32"]
+  else if src == .f32 && t == .f32 then [if move && x != d then low d x else .copy d x]
+  else if src == .f32 then [.unop d (.toInt (wide t) t.signed) x]
+  else if t == .f32 then [.unop d (.fromInt (wide src) src.signed) x]
   else if src == .pred && t != .pred then
     [.const n 1,.const (n+1) 0,.select d (.tri (if wide t then .sel64 else .sel)) n (n+1) x]
   else if src == t && (!move || t == .pred || wide t) then [.copy d x]
@@ -82,7 +84,8 @@ private def compare (ts : Types) (d a b : Nat) (cmp : Cmp) : List U := Id.run do
   let l := ts[a]!
   let r := ts[b]!
   if l.floating || r.floating then
-    return [getInput d ("setp." ++ cmp.text ++ ".f32")]
+    let n := ts.size
+    return coerce ts a n .f32 ++ coerce ts b (n+1) .f32 ++ [.binop d (.compare cmp) n (n+1)]
   let signed := l.signed || r.signed
   let w := wide l || wide r
   let t : PtxType := if w then (if signed then .s64 else .u64) else if signed then .s32 else .u32
@@ -106,6 +109,11 @@ private def binary (ts : Types) (d a b : Nat) (tag : UInt8) : Option (List U) :=
   let y := x+1
   let w := wide t
   if !scalar t then return []
+  if t == .f32 then
+    let op ← match tag with
+      | binAdd => pure Core.ScalarFp.Op.add | binSub => pure .sub
+      | binMul => pure .mul | binDiv => pure .div | _ => failure
+    return coerce ts a x t ++ coerce ts b y t ++ [.binop d (.fp op false) x y]
   let op ← match tag with
     | binEq => return compare ts d a b .eq
     | binNe => return compare ts d a b (if ts[a]!.floating || ts[b]!.floating then .neu else .ne)
@@ -167,14 +175,23 @@ private def intrinsic (ts : Types) (d : Nat) (nm : String) (args : List Nat) : O
     | _ => failure
   match nm,args with
   | "warp_shfl_down",[x,y] =>
-    let data := if ts[x]!.floating then getInput n "from.fp" else low n x
+    let data := low n x
     return coerce ts y (n+1) .u32 ++ [data,.call (some n) "shfl.down" [n,n+1]] ++
       (if scalar ts[d]! then [low d n] else [])
   | "min",[x,y] | "max",[x,y] =>
     if !scalar ts[d]! then return []
-    return coerce ts x n ts[d]! ++ coerce ts y (n+1) ts[d]! ++
-      [bin d (if nm == "min" then .min32 else .max32) n (n+1)]
-  | "f32_to_bits",[_] => return [getInput d "from.fp"]
+    let op := if ts[d]! == .f32 then Fn.fp (if nm == "min" then .min else .max) false
+      else Fn.bin (if nm == "min" then .min32 else .max32)
+    return coerce ts x n ts[d]! ++ coerce ts y (n+1) ts[d]! ++ [.binop d op n (n+1)]
+  | "f32_to_bits",[x] | "f32_from_bits",[x] => return [low d x]
+  | "fma",[x,y,z] | "fma_f32",[x,y,z] => return [.select d (.fp .fma false) x y z]
+  | "sqrt_f32",[x] => return coerce ts x n .f32 ++ [.unop d (.fp .sqrt false) n]
+  | _,[x] =>
+    let op ← match nm with
+      | "rsqrt_f32" => pure Op.rsqrt_approx | "rcp_f32" => pure .rcp_approx
+      | "sin_f32" => pure .sin_approx | "cos_f32" => pure .cos_approx
+      | "exp2_f32" => pure .ex2_approx | _ => failure
+    return coerce ts x n .f32 ++ [.call (some d) ("opaque." ++ op.text ++ ".f32") [n]]
   | "dp4a_i32",[x,y,z] | "dp4a_u32",[x,y,z] =>
     return [.select d (.tri (if nm == "dp4a_i32" then .dotS else .dotU)) x y z]
   | "mma_m16n8k16_s8",_ => return [.call none Mma.k16_s8.text []]
@@ -203,6 +220,8 @@ private def readOp (ts : Types) : WireDecode (List U) := do
     let a ← id
     let t := ts[d]!
     if !scalar t then return []
+    if t == .pred && ts[a]! == .f32 then
+      return [.const n 0,.binop d (.compare .neu) a n]
     if t == .pred && ts[a]! != .pred then
       return [low d a,.const n 0,low n n,bin d .ne d n]
     return coerce ts a d t true ++
@@ -213,6 +232,9 @@ private def readOp (ts : Types) : WireDecode (List U) := do
     let x ← id
     let op ← byte
     if !scalar ts[d]! then return []
+    if ts[d]! == .f32 then
+      guard (op == unNeg)
+      return coerce ts x n .f32 ++ [.unop d (.fp .neg false) n]
     if ts[x]! == .pred then return [.const n 0,bin d .eq x n]
     if op == unBitNot then return [.call (some d) "not.b32" [x]]
     guard (op == unNot)

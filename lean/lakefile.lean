@@ -101,3 +101,8 @@ lean_lib WasmImportAudit where
 lean_lib WasmOracleDemo where
   srcDir := "../examples/wasm_oracle_demo"
   roots := #[`RefWasm, `OracleX86, `OracleArm64, `OracleMachO, `Equiv]
+
+@[default_target]
+lean_lib DeterministicSimDemo where
+  srcDir := "../examples/deterministic_sim"
+  roots := #[`X86Step, `Arm64Step, `WasmStep, `PtxStep, `DeterministicSim]

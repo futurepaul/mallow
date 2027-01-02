@@ -1522,6 +1522,47 @@ def packed : Arm64Insn → Bool
   | .ldrQ _ n _ | .strQ _ n _ => n != .sp
   | _ => false
 
+def fpView : Arm64Insn → Option Core.ScalarFp.Row
+  | .fp w d e => e.row w d
+  | _ => none
+
+def checkFp (code : Array Arm64Insn) (lo hi : Nat) (rows : Core.ScalarFp.Rows) :=
+  Core.ScalarFp.check fpView code lo hi rows
+
+theorem checked_fp {code lo hi rows} (ok : checkFp code lo hi rows = true)
+    {pc row} (h : (pc,row) ∈ rows) :
+    ∃ i, code[pc]? = some i ∧ fpView i = some row ∧
+      ∀ bank, (fpView i).map (·.eval Core.Ieee754.arm64DefaultProfile bank) =
+        some (row.eval Core.Ieee754.arm64DefaultProfile bank) := by
+  obtain ⟨i,hi,eq⟩ := Core.ScalarFp.checked ok h
+  exact ⟨i,hi,eq,fun _ => by rw [eq]; rfl⟩
+
+/-- At a checked instruction the updated destination holds the IEEE
+result for the actual incoming register contents, even under aliasing. -/
+theorem checked_fp_result {code lo hi rows} (ok : checkFp code lo hi rows = true)
+    {pc row} (h : (pc,row) ∈ rows) {im s t i} (hi : code[pc]? = some i)
+    (run : step im s i = some t) (bank : Core.ScalarFp.Bank)
+    (inputs : ∀ n : Arm64VReg, bank n.code.toNat = (s.v n).truncate 64) :
+    ∃ d : Arm64VReg, d.code.toNat = row.dst ∧
+      (t.v d).truncate 64 = row.eval Core.Ieee754.arm64DefaultProfile bank := by
+  obtain ⟨j,hj,eq⟩ := Core.ScalarFp.checked ok h
+  rw [hi] at hj
+  cases hj
+  cases i <;> simp only [fpView] at eq <;> try contradiction
+  case fp w d e =>
+    cases hv : (Arm64Insn.fp w d e).valid <;> simp [step,hv,guard] at run
+    · contradiction
+    subst t
+    refine ⟨d,?_⟩
+    simp only [State.putV]
+    cases e <;> try (simp [FPExpr.row] at eq; done)
+    case' unary op n => cases op
+    case' binary op n m => cases op
+    all_goals simp [FPExpr.row] at eq
+    all_goals subst row
+    all_goals simp [Core.ScalarFp.Row.eval,inputs,evalFP,fpFormat]
+    all_goals cases w <;> rfl
+
 abbrev LaneRows := List (Nat × VectorAction)
 def checkLanes (code : Array Arm64Insn) (cert : Cert) (rows : LaneRows) :=
   Core.Simd.checkRows vectorView packed code cert.start cert.stop rows

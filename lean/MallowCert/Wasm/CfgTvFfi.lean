@@ -61,7 +61,7 @@ private def readType : WireDecode UInt8 := do
   guard (t ≤ wasmTyF64)
   return t
 
--- Wasm has a separate void type and opaque f32 and f64 payloads.
+-- Wasm has a separate void type and raw f32 and f64 payloads.
 private def floating (t : UInt8) := t == wasmTyF32 || t == wasmTyF64
 private def width (t : UInt8) : Width := if t == tyU64 || t == tyI64 || t == wasmTyF64 then .w64 else .w32
 private def valType (t : UInt8) := if floating t then (width t).fty else (width t).ty
@@ -73,19 +73,19 @@ private def coerce (fromW toW : Width) (signed : Bool) (d a : Nat) : List U :=
   if fromW == toW then [.copy d a]
   else [.cast d (.un (if toW == .w32 then .wrap else .extend signed)) a]
 
-private def unaryEvent (d : Nat) (o : Unary) (a : Nat) : U :=
-  .call (some d) (unaryTag o) [a]
+private def unaryOp (d : Nat) (o : Unary) (a : Nat) : U :=
+  if fpUnary o then .call (some d) (unaryTag o) [a] else .unop d (.un o) a
 
-private def floatEvent (d : Nat) (w : Width) (o : FBin) (a b : Nat) : U :=
-  .call (some d) (floatTag w o) [a,b]
+private def floatOp (d : Nat) (w : Width) (o : FBin) (a b : Nat) : U :=
+  .binop d (.fp w o) a b
 
 private def convert (src dst : UInt8) (signed : Bool) (d a : Nat) : List U :=
   let x := width src
   let y := width dst
   if floating src && floating dst then
-    if x == y then [.copy d a] else [unaryEvent d (if y == .w64 then .promote else .demote) a]
-  else if floating src then [unaryEvent d (.sat y x signed) a]
-  else if floating dst then [unaryEvent d (.convert y x signed) a]
+    if x == y then [.copy d a] else [unaryOp d (if y == .w64 then .promote else .demote) a]
+  else if floating src then [unaryOp d (.sat y x signed) a]
+  else if floating dst then [unaryOp d (.convert y x signed) a]
   else coerce x y signed d a
 
 private def asType (ts : Array UInt8) (a d : Nat) (t : UInt8) : List U :=
@@ -103,7 +103,7 @@ private def narrow (t : UInt8) (d n : Nat) : List U :=
   | _ => []
 
 private def truthOp (ts : Array UInt8) (d a : Nat) : U :=
-  if floating ts[a]! then floatEvent d (width ts[a]!) .ne a ts.size
+  if floating ts[a]! then floatOp d (width ts[a]!) .ne a ts.size
   else .binop d (.cmp (width ts[a]!) .ne) a ts.size
 
 private def binary (ts : Array UInt8) (tag : UInt8) (d a b : Nat) : Option (List U) := do
@@ -130,7 +130,7 @@ private def binary (ts : Array UInt8) (tag : UInt8) (d a b : Nat) : Option (List
       | binGt => pure .gt
       | binGe => pure .ge
       | _ => failure
-    return asType ts a x work ++ asType ts b y work ++ [floatEvent d (width work) op x y] ++
+    return asType ts a x work ++ asType ts b y work ++ [floatOp d (width work) op x y] ++
       (if tag ≥ binEq then coerce .w32 dst false d d else [])
   let w := if tag < binEq then dst else
     if width ts[a]! == .w64 || width ts[b]! == .w64 then Wasm.Word.w64 else .w32
@@ -166,7 +166,7 @@ private def unaryOps (ts : Array UInt8) (tag : UInt8) (d a : Nat) : Option (List
   let x := n+2
   match tag with
   | unNeg =>
-    if floating t then return convert ts[a]! t true x a ++ [unaryEvent d (.fp w .neg) x]
+    if floating t then return convert ts[a]! t true x a ++ [unaryOp d (.fp w .neg) x]
     return coerce (width ts[a]!) w true x a ++ [.binop d (.bin w .sub) n x] ++ narrow t d n
   | unNot => return [truthOp ts x a,.unop d (.un (.eqz .w32)) x] ++ coerce .w32 w false d d
   | unBitNot =>
@@ -313,7 +313,7 @@ private def readOp (ts : Array UInt8) (statics : Statics) : WireDecode (List U) 
     if floating ts[d]! then
       let t := ts[d]!
       let op := if tag == opMin || tag == opMinU64 then FBin.min else .max
-      return asType ts a (n+2) t ++ asType ts b (n+3) t ++ [floatEvent d (width t) op (n+2) (n+3)]
+      return asType ts a (n+2) t ++ asType ts b (n+3) t ++ [floatOp d (width t) op (n+2) (n+3)]
     let sx := tag < opMinU64 && (sign ts[d]! || sign ts[a]! || sign ts[b]!)
     let cmp := if tag == opMin || tag == opMinU64 then (if sx then Cmp.ltS else .ltU)
                else (if sx then Cmp.gtS else .gtU)
@@ -351,7 +351,7 @@ private def readOp (ts : Array UInt8) (statics : Statics) : WireDecode (List U) 
       | wasmFpF64FromBits => pure (.reinterpret .w64 true)
       | _ => failure
     guard (op.types == (valType ts[a]!, valType ts[d]!))
-    return [unaryEvent d op a]
+    return [unaryOp d op a]
   | _ => failure
 
 -- Edge conversions are simultaneous. Keep the true and false arms'

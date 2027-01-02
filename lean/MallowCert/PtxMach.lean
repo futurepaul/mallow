@@ -31,7 +31,7 @@ def PtxType.parse (s : String) : Option PtxType :=
   [.pred, .b16, .b32, .b64, .u8, .u16, .u32, .u64, .s8, .s16, .s32, .s64, .f16, .f32, .v4_f32, .v4_u32].find? fun v => v.text == s
 
 inductive Op where
-  | mov | neg | notOp | addOp | subOp | mulOp | mul_lo | mul_wide | mad_lo | divOp | rem | minOp | maxOp | andOp | orOp | xorOp | shl | shr | selp | add_rn | sub_rn | mul_rn | dp4a_s | dp4a_u | div_rn | fma_rn | rsqrt_approx | rcp_approx | ex2_approx | sqrt_rn | sin_approx | cos_approx | lg2_approx | sqrt_approx | absOp | clz | popc | brev
+  | mov | neg | notOp | addOp | subOp | mulOp | mul_lo | mul_wide | mad_lo | divOp | rem | minOp | maxOp | andOp | orOp | xorOp | shl | shr | selp | add_rn | sub_rn | mul_rn | dp4a_s | dp4a_u | div_rn | fma_rn | rsqrt_approx | rcp_approx | ex2_approx | sqrt_rn | sin_approx | cos_approx | lg2_approx | sqrt_approx | absOp | add_ftz | sub_ftz | mul_ftz | div_ftz | fma_ftz | sqrt_ftz | min_ftz | max_ftz | neg_ftz | abs_ftz | clz | popc | brev
   deriving BEq, Repr, Inhabited
 
 def Op.text : Op → String
@@ -70,16 +70,27 @@ def Op.text : Op → String
   | .lg2_approx => "lg2.approx"
   | .sqrt_approx => "sqrt.approx"
   | .absOp => "abs"
+  | .add_ftz => "add.rn.ftz"
+  | .sub_ftz => "sub.rn.ftz"
+  | .mul_ftz => "mul.rn.ftz"
+  | .div_ftz => "div.rn.ftz"
+  | .fma_ftz => "fma.rn.ftz"
+  | .sqrt_ftz => "sqrt.rn.ftz"
+  | .min_ftz => "min.ftz"
+  | .max_ftz => "max.ftz"
+  | .neg_ftz => "neg.ftz"
+  | .abs_ftz => "abs.ftz"
+
   | .clz => "clz"
   | .popc => "popc"
   | .brev => "brev"
 
 def Op.parse (s : String) : Option Op :=
-  [.mov, .neg, .notOp, .addOp, .subOp, .mulOp, .mul_lo, .mul_wide, .mad_lo, .divOp, .rem, .minOp, .maxOp, .andOp, .orOp, .xorOp, .shl, .shr, .selp, .add_rn, .sub_rn, .mul_rn, .dp4a_s, .dp4a_u, .div_rn, .fma_rn, .rsqrt_approx, .rcp_approx, .ex2_approx, .sqrt_rn, .sin_approx, .cos_approx, .lg2_approx, .sqrt_approx, .absOp, .clz, .popc, .brev].find? fun v => v.text == s
+  [.mov, .neg, .notOp, .addOp, .subOp, .mulOp, .mul_lo, .mul_wide, .mad_lo, .divOp, .rem, .minOp, .maxOp, .andOp, .orOp, .xorOp, .shl, .shr, .selp, .add_rn, .sub_rn, .mul_rn, .dp4a_s, .dp4a_u, .div_rn, .fma_rn, .rsqrt_approx, .rcp_approx, .ex2_approx, .sqrt_rn, .sin_approx, .cos_approx, .lg2_approx, .sqrt_approx, .absOp, .add_ftz, .sub_ftz, .mul_ftz, .div_ftz, .fma_ftz, .sqrt_ftz, .min_ftz, .max_ftz, .neg_ftz, .abs_ftz, .clz, .popc, .brev].find? fun v => v.text == s
 
 inductive Cmp where
   | eq | ne | neu | lt | le | gt | ge
-  deriving BEq, Repr, Inhabited
+  deriving DecidableEq, BEq, Repr, Inhabited
 
 def Cmp.text : Cmp → String
   | .eq => "eq"
@@ -290,10 +301,11 @@ def Mma.parse (s : String) : Option Mma :=
 
 def Op.arity : Op → Nat
   | .mov | .neg | .notOp | .rsqrt_approx | .rcp_approx | .ex2_approx | .sqrt_rn
-  | .sin_approx | .cos_approx | .lg2_approx | .sqrt_approx | .absOp | .clz | .popc | .brev => 1
+  | .sin_approx | .cos_approx | .lg2_approx | .sqrt_approx | .absOp | .sqrt_ftz | .neg_ftz | .abs_ftz | .clz | .popc | .brev => 1
   | .addOp | .subOp | .mulOp | .mul_lo | .mul_wide | .divOp | .rem | .minOp | .maxOp
-  | .andOp | .orOp | .xorOp | .shl | .shr | .div_rn | .add_rn | .sub_rn | .mul_rn => 2
-  | .mad_lo | .selp | .fma_rn | .dp4a_s | .dp4a_u => 3
+  | .andOp | .orOp | .xorOp | .shl | .shr | .div_rn | .add_rn | .sub_rn | .mul_rn
+  | .add_ftz | .sub_ftz | .mul_ftz | .div_ftz | .min_ftz | .max_ftz => 2
+  | .mad_lo | .selp | .fma_rn | .fma_ftz | .dp4a_s | .dp4a_u => 3
 
 inductive PtxInsn where
   | label (name : String)
@@ -442,7 +454,8 @@ def decodeInsn (line : String) : Option PtxInsn := do
   let operation ← Op.parse (String.intercalate "." op.reverse)
   match operation with
   | .dp4a_s | .dp4a_u => guard (t == .s32)
-  | .add_rn | .sub_rn | .mul_rn => guard (t == .f32)
+  | .add_rn | .sub_rn | .mul_rn
+  | .add_ftz | .sub_ftz | .mul_ftz | .div_ftz | .fma_ftz | .sqrt_ftz | .min_ftz | .max_ftz | .neg_ftz | .abs_ftz => guard (t == .f32)
   | _ => pure ()
   guard (src.length == operation.arity)
   return .alu operation t d (← src.mapM Arg.parse)

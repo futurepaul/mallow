@@ -332,15 +332,29 @@ def linked (m : ProgramModule) (b : ProcBundle) (a : AbsState)
       globalsAvailable b m.linkGlobals a && externalPost m b pc io
   | some c => checkTarget b pc a io args c
 
-def checkReturn (a : AbsState) : RetBound → Bool
+def coldSavedGpr : List Reg := [.rcx,.rdx,.rsi,.rdi,.r8,.r9,.r10,.r11]
+
+def checkReturn (a : AbsState) (result : RetBound) : Bool :=
+  (!result.cold || coldSavedGpr.all (fun r => a.regVals r == r.toNat)) &&
+  match result.fact with
   | .none => true
   | .atMost k => decide ((a.getInterval (a.regVals .rax)).hi ≤ k)
   | .below r => checkSlack a (a.regVals .rax) r.toNat 1
 
 theorem checkReturn_sound {maxRid globals s a env result}
     (hs : Satisfies maxRid globals s a env) (ok : checkReturn a result = true) :
-    RetBound.accepts s.entry (s.regs.get .rax) result = true := by
-  cases result with
+    RetBound.accepts s.entry (s.regs.get .rax) result = true ∧
+    (result.cold = true → ∀ r ∈ coldSavedGpr, s.regs.get r = s.entry.get r) := by
+  obtain ⟨fact,cold⟩ := result
+  simp only [checkReturn,Bool.and_eq_true] at ok
+  obtain ⟨keep,ok⟩ := ok
+  constructor
+  case right =>
+    intro hc r hr
+    change cold = true at hc
+    simp [hc,List.all_eq_true] at keep
+    rw [hs.regVals, keep r hr, hs.saved r (Reg.mem_all r)]
+  cases fact with
   | none => rfl
   | atMost k =>
     simp only [RetBound.accepts, decide_eq_true_eq, hs.regVals]
@@ -350,12 +364,12 @@ theorem checkReturn_sound {maxRid globals s a env result}
     exact BitVec.lt_def.mpr (checkSlack_sound hs ok)
 
 def checkTailReturn (b c : ProcBundle) (a : AbsState) : Bool :=
-  match b.result with
+  !(b.result.cold || c.result.cold) && match b.result.fact with
   | .none => true
-  | .atMost k => !c.exported && match c.result with
+  | .atMost k => !c.exported && match c.result.fact with
     | .atMost k' => decide (k' ≤ k)
     | _ => false
-  | .below r => !c.exported && match c.result with
+  | .below r => !c.exported && match c.result.fact with
     | .below r' => r' == r && a.regVals r == r.toNat
     | _ => false
 
@@ -834,7 +848,8 @@ def returnsCleanly (b : ProcBundle) (s : MachineState) : Prop :=
     ∃ reg, s.mem.regions id = some reg ∧ reg.alive = true ∧ reg.inFlight = false) ∧
   (∀ g ∈ b.cert.globals, g.rid ∉ b.retained →
     ∃ reg, s.mem.regions g.rid = some reg ∧ reg.alive = true ∧ reg.inFlight = false) ∧
-  RetBound.accepts s.entry (s.regs.get .rax) b.result = true
+  RetBound.accepts s.entry (s.regs.get .rax) b.result = true ∧
+  (b.result.cold = true → ∀ r ∈ coldSavedGpr, s.regs.get r = s.entry.get r)
 
 theorem return_sound {m : ProgramModule} {b : ProcBundle} {s : MachineState} {a env}
     (hp : s.pc < b.prog.size) (ha : b.cert.invs[s.pc]? = some a)
@@ -1343,16 +1358,20 @@ def saveCaller (b : ProcBundle) (s : MachineState) : MachineState :=
 
 def resume (b : ProcBundle) (s : MachineState) (ρ : RegionMap) := restore (saveCaller b s) ρ.inverse
 
-private theorem resume_regs {s t : MachineState} {c} (clean : returnsCleanly c t)
+theorem resume_regs {s t : MachineState} {c} (clean : returnsCleanly c t)
     (entry : t.entry = s.regs) :
     t.regs.set .rsp (s.regs.get .rsp) =
-      ⟨fun r => if r.isCallerSaved then t.regs.get r else s.regs.get r⟩ := by
+      ⟨fun r => if (if c.exported then RetBound.none else c.result).clobbers r then t.regs.get r else s.regs.get r⟩ := by
   have saved := clean.2.1
   rw [entry] at saved
   unfold RegFile.set
   congr 1
   funext r
-  cases r <;> first | rfl | exact saved _ (by decide)
+  have extra := clean.2.2.2.2.2
+  rw [entry] at extra
+  cases c.exported <;> simp only [Bool.false_eq_true, ↓reduceIte, RetBound.clobbers] <;>
+    cases hr : c.result.cold <;> cases r <;>
+    first | rfl | exact saved _ (by decide) | exact extra hr _ (by decide)
 
 def AtInvariant (b : ProcBundle) (s : MachineState) : Prop :=
   s.pc < b.prog.size ∧ ∃ a env, b.cert.invs[s.pc]? = some a ∧
@@ -1376,7 +1395,7 @@ theorem writeBack_preserves {b c : ProcBundle} {s t : MachineState} {a e env nam
     rw [agrees]
     split
     · rfl
-    · rw [← entry]; exact clean.2.2.2.2
+    · rw [← entry]; exact clean.2.2.2.2.1
   have step := step_preserves_certified b.prog b.cert cert model hp env ⟨a, ha, hm⟩
   simp only [stepConcrete, model, ins, ok, Insn.stackSafe, Bool.not_true, Bool.false_eq_true,
     ↓reduceIte] at step
@@ -1386,7 +1405,7 @@ theorem writeBack_preserves {b c : ProcBundle} {s t : MachineState} {a e env nam
   have merged := writeBack_effect effect
   refine ⟨lt, post, env', hpost, ?_⟩
   simp only [resume, restore, saveCaller, ins]
-  rw [resume_regs clean entry]
+  rw [resume_regs clean entry, ← agrees]
   refine { sat with
     pending := fun j hj => by
       obtain ⟨lt, old, hold, status⟩ := sat.pending j hj
@@ -1598,30 +1617,36 @@ theorem tailReturn_clean {b c : ProcBundle} {s t : MachineState} {e0 a env idx s
         simpa [hinv] using h
       obtain ⟨reg, hr, hal, hnf⟩ := clean.2.2.1 ce hce i hi_live hi_free
       exact ⟨reg, by simp [resume, restore, saveCaller, mergeRegions, hinv, hr], hal, hnf⟩
-  · simp only [resume, restore, saveCaller, RegFile.set, show (Reg.rax ≠ Reg.rsp) by decide, ↓reduceIte]
-    cases hres : b.result with
+  · constructor
+    case right =>
+      intro cold
+      simp [checkTailReturn,cold] at hret_c
+    simp only [resume, restore, saveCaller, RegFile.set, show (Reg.rax ≠ Reg.rsp) by decide, ↓reduceIte]
+    unfold checkTailReturn at hret_c
+    replace hret_c := (Bool.and_eq_true _ _ |>.mp hret_c).2
+    unfold RetBound.accepts
+    cases hres : b.result.fact with
     | none => rfl
     | atMost k =>
-      simp only [checkTailReturn, hres, Bool.and_eq_true] at hret_c
-      cases hcres : c.result with
+      simp only [hres, Bool.and_eq_true] at hret_c
+      cases hcres : c.result.fact with
       | none | below _ => simp [hcres] at hret_c
       | atMost k' =>
         simp only [hcres, decide_eq_true_eq] at hret_c
-        have hct := clean.2.2.2.2
+        have hct := clean.2.2.2.2.1
         simp only [hcres, RetBound.accepts, decide_eq_true_eq] at hct
-        simp only [RetBound.accepts, decide_eq_true_eq]
+        simp only [decide_eq_true_eq]
         exact BitVec.le_trans hct hret_c.2
     | below r =>
-      simp only [checkTailReturn, hres, Bool.and_eq_true] at hret_c
-      cases hcres : c.result with
+      simp only [hres, Bool.and_eq_true] at hret_c
+      cases hcres : c.result.fact with
       | none | atMost _ => simp [hcres] at hret_c
       | below r' =>
         simp only [hcres, Bool.and_eq_true, beq_iff_eq] at hret_c
         obtain ⟨_, hr', hreg⟩ := hret_c
         subst hr'
-        have hct := clean.2.2.2.2
-        rw [hcres, entry] at hct
-        simp only [RetBound.accepts, decide_eq_true_eq] at hct ⊢
+        have hct := clean.2.2.2.2.1
+        simp only [RetBound.accepts, hcres, entry, decide_eq_true_eq] at hct ⊢
         have hwf : a.wf = true := by
           cases h1 : a.wf
           · simp [checkInsn, ha, h1] at hchk

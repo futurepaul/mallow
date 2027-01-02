@@ -20,7 +20,7 @@ priv enum RegRef {
 
 // Operands and operations are pooled. A range ends where the next one starts.
 @derive(Copy)
-priv struct RegOp { start: u64, call: bool }
+priv struct RegOp { start: u64, call: bool, keep: u64 }
 
 @derive(Copy)
 priv struct RegBlock { ops: u64, params: u64 }
@@ -54,10 +54,9 @@ pub fn RegFlow.block(mut f: RegFlow, params: Vec<u32>) {
     for p in params { f.params.push(p) }
 }
 
-/// Start the next operation of the current block. A call destroys every
-/// caller-saved register.
-pub fn RegFlow.op(mut f: RegFlow, call: bool = false) {
-    f.ops.push(RegOp { start: f.refs.len(), call })
+/// A call destroys all volatile registers except those in its keep mask.
+pub fn RegFlow.op(mut f: RegFlow, call: bool = false, keep: u64 = 0) {
+    f.ops.push(RegOp { start: f.refs.len(), call, keep })
 }
 
 pub fn RegFlow.read(mut f: RegFlow, v: u32) { f.refs.push(.Use(v)) }
@@ -267,6 +266,8 @@ pub struct RegLiveness {
     live_out: Vec<u64>
     /// Registers with a live range that spans a call.
     pub across_calls: Set<u32>
+    // Intersection over the calls actually crossed by each value.
+    call_keep: Vec<u64>
 }
 
 priv fn reg_bit(row: u64, v: u32) -> (u64, u64) { (row + (v >> 6).to_u64(), 1u64 << (v & 63).to_u64()) }
@@ -367,7 +368,7 @@ pub fn reg_liveness(f: RegFlow) -> RegLiveness {
             }
         }
     }
-    let l = RegLiveness { words, live_in, live_out, across_calls: Set.new() }
+    let l = RegLiveness { words, live_in, live_out, across_calls: Set.new(), call_keep: Vec.filled(f.vregs.to_u64(), std.u64.MAX) }
     if !has_call { return l }
     let live = RegLiveSet.new(f.vregs)
     for bi in 0..nb {
@@ -379,7 +380,10 @@ pub fn reg_liveness(f: RegFlow) -> RegLiveness {
             if f.ops[oi].call {
                 let (start, end) = f.op_refs(oi)
                 for r in start..end { if f.refs[r] is .Def(d) | .Copy { dst: d, .. } { live.drop_reg(d) } }
-                for v in live.items { let _ = l.across_calls.insert(v) }
+                for v in live.items {
+                    let _ = l.across_calls.insert(v)
+                    l.call_keep[v.to_u64()] &= f.ops[oi].keep
+                }
             }
             live.before(f, oi)
         }
@@ -401,7 +405,7 @@ pub struct RegAllocSpec {
     /// Pairs that should share a home, most important first.
     pub move_hints: Vec<(u32, u32)>
     /// Virtual registers that may not use a caller-saved register.
-    pub call_clobbered_live: Set<u32>
+    pub call_clobbered_live: Set<u32> = Set.new()
     /// Optional per-virtual-register encoding constraints, one bit per register.
     pub reg_masks: Vec<u64> = []
     /// Virtual registers with maximum priority (`pin lease`): never spill while any unpinned node can spill.
@@ -525,7 +529,9 @@ priv fn reg_interference(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> RegG
     for v in 0..f.vregs {
         g.parent.push(v)
         g.pinned[v.to_u64()] = spec.pinned_reg.contains(v)
-        let pool = if spec.call_clobbered_live.contains(v) { preserved } else { volatile | preserved }
+        let pool = if spec.call_clobbered_live.contains(v) { preserved }
+            else if l.across_calls.contains(v) { preserved | (volatile & l.call_keep[v.to_u64()]) }
+            else { volatile | preserved }
         g.masks.push(if spec.reg_masks.is_empty() { pool } else { pool & spec.reg_masks[v.to_u64()] })
         if spec.fixed_regs.get_cloned(v) is .Some(r) { g.color[v.to_u64()] = r }
         else { g.in_memory[v.to_u64()] = spec.pinned_spill.contains(v) || g.allowed(v) == 0 }
@@ -888,8 +894,8 @@ priv fn verify_allocation(f: RegFlow, spec: RegAllocSpec, alloc: RegAllocation) 
         match h {
             .Reg(r) => {
                 if r >= 64 || spec.pinned_spill.contains(v) { return false }
-                if !spec.reg_masks.is_empty() && (spec.reg_masks[v.to_u64()] >> r.to_u64()) & 1 == 0 { return false }
                 if spec.caller_saved.contains(r) && spec.call_clobbered_live.contains(v) { return false }
+                if !spec.reg_masks.is_empty() && (spec.reg_masks[v.to_u64()] >> r.to_u64()) & 1 == 0 { return false }
                 if !spec.fixed_regs.contains(v) && spec.callee_saved.contains(r)
                     && !alloc.used_callee_saved.contains(r) { return false }
                 home.push(1 + r.to_u64())
@@ -932,7 +938,10 @@ priv fn verify_allocation(f: RegFlow, spec: RegAllocSpec, alloc: RegAllocation) 
                     .Dropped => {}
                 }
             }
-            if !state.step(home, writes, if f.ops[oi].call { spec.caller_saved } else { [] }) { return false }
+            let killed = if f.ops[oi].call {
+                spec.caller_saved.filter { r => (f.ops[oi].keep >> r.to_u64()) & 1 == 0 }
+            } else { [] }
+            if !state.step(home, writes, killed) { return false }
         }
         for ei in exits[bi] {
             let to = f.edges[ei].to

@@ -163,11 +163,17 @@ pub fn lower_module(
     // checks every transitive call on the finished object.
     let unsafe_body_procs: Set<str> = Set.new()
     for pr in ir_procs {
+        if pr.cold && pr.has_unsafe_block {
+            diags.push(mallow.diag.Diag.at("E0302", pr.span, "cold procedure cannot contain an unsafe block"))
+        }
         if pr.has_unsafe_block { let _ = unsafe_body_procs.insert(pr.name.clone()) }
     }
     for pr in ir_procs {
         for i in 0..pr.ops.len() {
             if pr.ops[i] is .TailCallTable { default_proc, targets, .. } {
+                if pr.cold || (idx.proc_by_name.get_cloned(default_proc) is .Some(pi) && idx.procs[pi].cold) {
+                    diags.push(mallow.diag.Diag.at("E0302", pr.op_spans[i], "cold procedures cannot make or receive a tailcall"))
+                }
                 if unsafe_body_procs.contains(default_proc) {
                     diags.push(mallow.diag.Diag.at("E0302", pr.op_spans[i],
                         "table tailcall default target '$default_proc' cannot contain an unsafe block"))
@@ -462,6 +468,7 @@ priv fn lower_proc(
         name: sig.name
         target
         kind: sig.kind
+        cold: sig.cold
         is_export: sig.is_export
         workgroup_size: sig.workgroup_size
         ret_ty: sig.ret_ty

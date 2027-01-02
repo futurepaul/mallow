@@ -353,7 +353,8 @@ theorem Low.advance {p : Array Insn} {k i}
     · exposeSteps ss tt
       refine {h with slots := ?_,heap := by intro eq; contradiction}
       intro k hk
-      simp only [h.left,h.right,h.slots k hk]
+      have pub : a.inputs z = .pub := by simpa [stack] using ok
+      simp only [MachineState.vecStoreSlot,h.left,h.right,h.slots k hk,oracle.data pub]
     · exposeSteps ss tt
       exact {h with heap := by intro eq; contradiction}
 

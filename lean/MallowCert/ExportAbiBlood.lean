@@ -1,5 +1,8 @@
 import Lean
 import MallowCert.Core.Abi
+import MallowCert.Module
+import MallowCert.X86.Cold
+import MallowCert.Arm64.Cold
 
 /-! Lowers the executable definitions of Core/Abi.lean to Blood by inspecting elaborated
     terms. Unsupported constructs are build errors. No register count, slot size or
@@ -202,9 +205,17 @@ private def loopDecl (n : Name) : MetaM String := do
       return s!"{header}{out}let at = {start}\n    for {← localName p} in params \{\n{push}" ++
         s!"        at = {← show_ args[1]!}\n    }\n    {returned}\n}"
 
+private def mask (indices : List Nat) : Nat :=
+  indices.foldl (fun bits i => bits ||| (1 <<< i)) 0
+
 private def generate : MetaM String := do
   let mut sections := ["// GENERATED FROM lean/MallowCert/Core/Abi.lean — DO NOT EDIT BY HAND\nnamespace mallow.ir",
-    s!"pub const ABI_SCHEMA_FINGERPRINT: u64 = {abiSchemaFingerprint}"]
+    s!"pub const ABI_SCHEMA_FINGERPRINT: u64 = {abiSchemaFingerprint}",
+    "// Extra volatile homes that survive a private cold call, before argument setup.\n" ++
+    s!"pub const X86_COLD_GP: u64 = {mask (coldSavedGpr.map Reg.toNat)}\n" ++
+    s!"pub const X86_COLD_FP: u64 = {mask (List.range' 1 X86.Cold.count)}\n" ++
+    s!"pub const ARM64_COLD_GP: u64 = {mask (Arm64.coldX.map (·.code.toNat))}\n" ++
+    s!"pub const ARM64_COLD_FP: u64 = {mask Arm64.Cold.lanes}"]
   for n in enums do sections := sections ++ [← enumDecl n]
   for n in structs do sections := sections ++ [← structDecl n]
   sections := sections ++ (← scalarFns.mapM functionDecl) ++ (← loops.mapM loopDecl) ++

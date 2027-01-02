@@ -1028,6 +1028,7 @@ def matchesPart (m : WireMachModule) (elf : ByteArray) (t : Plan) (part : Part) 
   | some e, some pos, some loc =>
     let sym := t.symOffset + loc.index * 24
     let str := t.strOffset + loc.nameOffset
+    (!part.1.result.cold || X86.Cold.valid part.1.insns part.1.cert.arrays) &&
     part.1.insns.all MachInsn.wellFormed &&
     elf.extract sym (sym + 24) == (functionSymbol part.1 pos e).record loc.nameOffset &&
     elf.extract str (str + part.1.name.utf8ByteSize + 1) == part.1.name.toUTF8.push 0 &&
@@ -1100,6 +1101,7 @@ def ProcCorrespondence (m : WireMachModule) (elf : ByteArray) (t : Plan) (b : Wi
   (∀ i ∈ b.insns, i.wellFormed = true) ∧
   ∃ e pos loc, X86.encodeProc b = some e ∧ t.positions[b.name]? = some pos ∧
     t.table.indices[b.name]? = some loc ∧
+    (b.result.cold = true → X86.Cold.valid b.insns b.cert.arrays = true) ∧
     elf.extract (t.symOffset + loc.index * 24) (t.symOffset + loc.index * 24 + 24) =
       (functionSymbol b pos e).record loc.nameOffset ∧
     elf.extract (t.strOffset + loc.nameOffset) (t.strOffset + loc.nameOffset + b.name.utf8ByteSize + 1) =
@@ -1156,8 +1158,8 @@ theorem checkObjectWithPolicy_sound {p : PublicPolicy} {wm : WireMachModule} {el
         cases hl : t.table.indices[b.name]? <;>
         simp only [matchesPart, he, hp, hl, Bool.and_eq_true, beq_iff_eq, Array.all_eq_true,
           Bool.false_eq_true] at h
-      obtain ⟨⟨⟨wf, sym⟩, name⟩, bytes⟩ := h
-      refine ⟨?_, _, _, _, he, hp, hl, sym, name, bytes⟩
+      obtain ⟨⟨⟨⟨cold,wf⟩, sym⟩, name⟩, bytes⟩ := h
+      refine ⟨?_, _, _, _, he, hp, hl, by intro flag; simpa [flag] using cold, sym, name, bytes⟩
       intro i hi
       obtain ⟨j, hj, rfl⟩ := Array.mem_iff_getElem.mp hi
       exact wf j hj

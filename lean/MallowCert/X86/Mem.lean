@@ -361,14 +361,14 @@ theorem callPending_sound {maxRid globals s abs env io args}
   exact ⟨lt, r, eq, flight.imp_right fun h => by simp [MachineState.afterCall, h]⟩
 
 /-- Helper for `callSafe` fold clobbering caller-saved registers. -/
-theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
+theorem callSafe_fold_sound {maxRid globals} (bound : RetBound) {clobber : Reg → BitVec 64} :
     ∀ (rs : List Reg) (s : MachineState) (abs : AbsState) (env : ValId → BitVec 64),
       abs.wf = true →
       Satisfies maxRid globals s abs env →
       ∃ env', (∀ v, v < abs.nextVal → env' v = env v) ∧
         Satisfies maxRid globals
-          { s with regs := ⟨fun r => if r ∈ rs ∧ r.isCallerSaved then clobber r else s.regs.get r⟩ }
-          (rs.foldl (fun st r => if r.isCallerSaved then st.writeFresh r Interval.full Tnum.unknown .scalar false else st) abs)
+          { s with regs := ⟨fun r => if r ∈ rs ∧ bound.clobbers r then clobber r else s.regs.get r⟩ }
+          (rs.foldl (fun st r => if bound.clobbers r then st.writeFresh r Interval.full Tnum.unknown .scalar false else st) abs)
           env' := by
   intro rs
   induction rs with
@@ -378,7 +378,7 @@ theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
   | cons r rest ih =>
       intro s abs env hwf hs
       simp only [List.foldl_cons]
-      by_cases hcs : r.isCallerSaved = true
+      by_cases hcs : bound.clobbers r = true
       · simp only [hcs, ↓reduceIte]
         have hstep := writeFresh_sound (dst := r) (newVal := clobber r)
           (iv := Interval.full) (tn := Tnum.unknown) (cap := .scalar) (keepFlags := false) (newFlags := s.flags)
@@ -391,16 +391,16 @@ theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
         rcases ih s1 _ _ hwf' hs1 with ⟨env', old, hs'⟩
         refine ⟨env', fun v hv => (old v (Nat.lt_succ_of_lt hv)).trans (env_upd_old hv), ?_⟩
         have hregs_eq :
-            (⟨fun r' => if r' ∈ rest ∧ r'.isCallerSaved then clobber r' else s1.regs.get r'⟩ : RegFile)
-            = ⟨fun r' => if r' ∈ r :: rest ∧ r'.isCallerSaved then clobber r' else s.regs.get r'⟩ := by
+            (⟨fun r' => if r' ∈ rest ∧ bound.clobbers r' then clobber r' else s1.regs.get r'⟩ : RegFile)
+            = ⟨fun r' => if r' ∈ r :: rest ∧ bound.clobbers r' then clobber r' else s.regs.get r'⟩ := by
           congr 1; funext r'
           dsimp only [s1, RegFile.set]
-          by_cases h1 : r' ∈ rest ∧ r'.isCallerSaved
-          · have h2 : r' ∈ r :: rest ∧ r'.isCallerSaved := ⟨List.mem_cons_of_mem r h1.1, h1.2⟩
+          by_cases h1 : r' ∈ rest ∧ bound.clobbers r'
+          · have h2 : r' ∈ r :: rest ∧ bound.clobbers r' := ⟨List.mem_cons_of_mem r h1.1, h1.2⟩
             simp [h1, h2]
           · by_cases heq : r' = r
             · subst heq; simp [hcs]
-            · have h2 : ¬(r' ∈ r :: rest ∧ r'.isCallerSaved) := by
+            · have h2 : ¬(r' ∈ r :: rest ∧ bound.clobbers r') := by
                 intro ⟨hm, hc⟩; rcases List.mem_cons.mp hm with rfl | hrest
                 · exact heq rfl
                 · exact h1 ⟨hrest, hc⟩
@@ -410,13 +410,13 @@ theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
         rcases ih s abs env hwf hs with ⟨env', old, hs'⟩
         refine ⟨env', old, ?_⟩
         have hregs_eq :
-            (⟨fun r' => if r' ∈ rest ∧ r'.isCallerSaved then clobber r' else s.regs.get r'⟩ : RegFile)
-            = ⟨fun r' => if r' ∈ r :: rest ∧ r'.isCallerSaved then clobber r' else s.regs.get r'⟩ := by
+            (⟨fun r' => if r' ∈ rest ∧ bound.clobbers r' then clobber r' else s.regs.get r'⟩ : RegFile)
+            = ⟨fun r' => if r' ∈ r :: rest ∧ bound.clobbers r' then clobber r' else s.regs.get r'⟩ := by
           congr 1; funext r'
-          by_cases h1 : r' ∈ rest ∧ r'.isCallerSaved
-          · have h2 : r' ∈ r :: rest ∧ r'.isCallerSaved := ⟨List.mem_cons_of_mem r h1.1, h1.2⟩
+          by_cases h1 : r' ∈ rest ∧ bound.clobbers r'
+          · have h2 : r' ∈ r :: rest ∧ bound.clobbers r' := ⟨List.mem_cons_of_mem r h1.1, h1.2⟩
             simp [h1, h2]
-          · have h2 : ¬(r' ∈ r :: rest ∧ r'.isCallerSaved) := by
+          · have h2 : ¬(r' ∈ r :: rest ∧ bound.clobbers r') := by
               intro ⟨hm, hc⟩; rcases List.mem_cons.mp hm with rfl | hrest
               · exact hcs hc
               · exact h1 ⟨hrest, hc⟩

@@ -10,7 +10,7 @@ def AtNode (im : Image) (e : State) (g : Graph) (s : State) : Prop :=
 def Layout (im : Image) : Prop := im.base % 4 = 0 ∧ im.base + 4 * im.code.size < 2^64
 
 theorem inspect_closed {g} (ok : closed p im.code g = true) {pc f} (hn : f ∈ states g pc) :
-    Backed f.1 ∧ ∃ i next, im.code[pc]? = some i ∧ i.valid = true ∧ edges p im.code pc f.1 i = some next ∧
+    Backed f.1 p.cold ∧ ∃ i next, im.code[pc]? = some i ∧ i.valid = true ∧ edges p im.code pc f.1 i = some next ∧
       ∀ n ∈ next, covers g n = true := by
   simp only [closed,Bool.and_eq_true,List.all_eq_true,decide_eq_true_eq] at ok
   have lt : pc ∈ g.pcs := by
@@ -57,11 +57,11 @@ theorem jump_sound {pc g} (ok : closed p im.code g = true)
 
 def Progress (p : Arm64Policy) (im : Image) (e : State) (g : Graph) (s : State) (i : Arm64Insn) : Prop :=
   (∃ name t q, i = .bl name ∧ step im s i = some t ∧ q ∈ p.targets ∧
-    Entry (p.forProc q) im t ∧ ∀ u, Returned im t u im.shared → AtNode im e g (resume u)) ∨
+    Entry (p.forProc q) im t ∧ ∀ u, Returned im t u im.shared q.cold → AtNode im e g (resume u)) ∨
   (∃ k t q, i = .b k ∧ step im s i = some t ∧ q ∈ p.targets ∧
-    Entry (p.forProc q) im t ∧ Returned im e t im.shared ∧
+    Entry (p.forProc q) im t ∧ Returned im e t im.shared p.cold ∧ q.cold = p.cold ∧
     ((p.stop ≠ 0 ∧ (q.start < p.start ∨ p.stop ≤ q.start)) ∨ q.start = p.start)) ∨
-  (∀ name, i ≠ .bl name) ∧ DivSafe s i ∧ ((i = .ret ∧ Preserved e s) ∨ (∃ k, i = .brk k) ∨
+  (∀ name, i ≠ .bl name) ∧ DivSafe s i ∧ ((i = .ret ∧ Preserved e s p.cold) ∨ (∃ k, i = .brk k) ∨
     i ≠ .ret ∧ ∃ t, step im s i = some t ∧ AtNode im e g t ∧
       (∀ n, i = .br n → (t.pc - im.base) / 4 ∈ exits im.code ((s.pc - im.base) / 4) i))
 
@@ -118,13 +118,14 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
   · exact .inr (.inr ⟨by simp,trivial,.inr (.inl ⟨_,rfl⟩)⟩)
   · left
     simp [guard,Option.bind_eq_some_iff] at trans
-    obtain ⟨⟨q,hq,rfl,borrow⟩,rfl⟩ := trans
+    obtain ⟨⟨q,hq,rfl,cold,borrow⟩,rfl⟩ := trans
     obtain ⟨addr,resolve,dest⟩ := he.linked q hq
     refine ⟨q.name,callState s addr,q,rfl,?_,hq,borrow_sound he h borrow dest,?_⟩
     · simp [step,valid,guard,resolve,callState,State.put]
     · intro u post
-      apply at_node (n := (pc+1,afterCall a)) (sub _ (by simp)) _ (return_sound he h post)
-      have hi := node_bound ok (n := (pc+1,afterCall a)) (sub _ (by simp))
+      rw [cold] at post
+      apply at_node (n := (pc+1,afterCall a (coldTarget p.targets q.name))) (sub _ (by simp)) _ (return_sound he h post)
+      have hi := node_bound ok (n := (pc+1,afterCall a (coldTarget p.targets q.name))) (sub _ (by simp))
       have := layout.2
       simp [resume,State.read,post.1.2.1,callState,State.put,Nat.mod_eq_of_lt (show s.pc+4 < 2^64 by omega)]
       omega
@@ -134,7 +135,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     split at htrans
     · rename_i hcond
       simp [Option.bind_eq_some_iff] at htrans
-      obtain ⟨⟨bal, q, hq, hstart, borrow⟩, _⟩ := htrans
+      obtain ⟨⟨bal, q, hq, hstart, cold, borrow⟩, _⟩ := htrans
       right; left
       obtain ⟨addr, _, haddr⟩ := he.linked q hq
       have hlt : im.base + 4 * q.start < 2^64 := haddr ▸ addr.isLt
@@ -150,7 +151,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
         · exact Or.inl ⟨h1, h2⟩
         · exact Or.inr h1
       exact ⟨k, t, q, rfl, hstep, hq, tailBorrow_sound he h borrow rfl,
-        ⟨restored (h.atPc _) bal, h.ro, h.caller, h.platform⟩, hrange⟩
+        ⟨restored (h.atPc _) bal, h.ro, h.caller, h.platform⟩, cold, hrange⟩
     · right; right
       cases htrans
       refine ⟨by simp, trivial, .inr (.inr ⟨by simp, ?_⟩)⟩
@@ -369,22 +370,22 @@ theorem Safe.trap {im : Image} {root e s : State} {fs : List State} {k : UInt16}
 -- The return continuation is universal over all states satisfying the
 -- callee's postcondition. No execution fuel or termination assumption.
 inductive Active (im : Image) (root : State) (cert : Arm64Cert) : List State → State → Prop where
-  | frame {e0 e s fs g p} :
-      Returned im e0 e im.shared →
+  | frame {e0 e s fs g} {p : Arm64Policy} :
+      Returned im e0 e im.shared p.cold →
       Entry p im e → ReadOnly im root e0.bytes im.shared → e0.x .x18 = root.x .x18 →
       closed p im.code g = true →
       (∀ q ∈ p.targets, checkProc (p.forProc q) cert im.code = true) →
       AtNode im e g s →
-      (fs ≠ [] → ∀ u, Returned im e0 u im.shared → Active im root cert fs (resume u)) →
+      (fs ≠ [] → ∀ u, Returned im e0 u im.shared p.cold → Active im root cert fs (resume u)) →
       Active im root cert (e0::fs) s
 
 theorem activate {root fs cert} (he : Entry p im e) (ro : ReadOnly im root e.bytes im.shared)
     (platform : e.x .x18 = root.x .x18) (ok : checkProc p cert im.code = true)
     (targets : ∀ q ∈ p.targets, checkProc (p.forProc q) cert im.code = true)
-    (k : fs ≠ [] → ∀ u, Returned im e u im.shared → Active im root cert fs (resume u)) :
+    (k : fs ≠ [] → ∀ u, Returned im e u im.shared p.cold → Active im root cert fs (resume u)) :
     Active im root cert (e::fs) e := by
   have ok := (Bool.and_eq_true_iff.mp ok).2
-  refine .frame (Returned.refl im e im.shared) he ro platform ok targets ?_ k
+  refine .frame (Returned.refl im e im.shared p.cold) he ro platform ok targets ?_ k
   simp only [closed,Bool.and_eq_true] at ok
   exact at_node ok.1 he.pc (initial (ν := fun _ => 0) he)
 
@@ -406,11 +407,13 @@ private theorem certify_shared {cert} (ok : arm64_certify p cert im.code = true)
         obtain ⟨_,_,_,_,fi,post⟩ := node_progress wf entry layout cl node
         rw [hf] at fi
         cases fi
-        rcases post with ⟨name,_,_,eq,_⟩ | ⟨_,t,q,_,ht,hq,child,htail,_⟩ | ⟨_,_,⟨eq,_⟩ | ⟨_,rfl⟩ | ⟨_,_,ht,hn,_⟩⟩
+        rcases post with ⟨name,_,_,eq,_⟩ | ⟨_,t,q,_,ht,hq,child,htail,cold,_⟩ | ⟨_,_,⟨eq,_⟩ | ⟨_,rfl⟩ | ⟨_,_,ht,hn,_⟩⟩
         · exact False.elim (nc name eq)
         · rw [st] at ht; cases ht
           have cl' := (Bool.and_eq_true_iff.mp (targets q hq)).2
-          refine .frame (hret.trans htail) child ro hx cl' targets ?_ k
+          refine .frame ?_ child ro hx cl' targets ?_ ?_
+          · simp only [Arm64Policy.forProc,cold]; exact hret.trans htail
+          case refine_3 => simp only [Arm64Policy.forProc,cold]; exact k
           simp only [closed, Bool.and_eq_true] at cl'
           exact at_node cl'.1 child.pc (initial (ν := fun _ => 0) child)
         · contradiction
@@ -459,7 +462,9 @@ private theorem certify_shared {cert} (ok : arm64_certify p cert im.code = true)
     rcases post with ⟨_,t,_,rfl,st,_⟩ | ⟨_,t,_,rfl,st,_⟩ | ⟨_,div,⟨rfl,pres⟩ | ⟨k,rfl⟩ | ⟨ne,t,st,_,hbr⟩⟩
     · exact ⟨trivial,by simp,.inl ⟨t,st,by simp⟩⟩
     · exact ⟨trivial,by simp,.inl ⟨t,st,by simp⟩⟩
-    · exact ⟨div,fun _ => hret.trans ⟨pres,hr,h.caller,hx'⟩,.inl ⟨_,rfl,by simp⟩⟩
+    · exact ⟨div,fun _ => by
+        have ret := hret.trans ⟨pres,hr,h.caller,hx'⟩
+        exact ⟨⟨ret.1.1,ret.1.2.1,fun r h => ret.1.2.2.1 r (saved_abiX _ h),ret.1.2.2.2⟩,ret.2⟩,.inl ⟨_,rfl,by simp⟩⟩
     · exact ⟨trivial,by simp,.inr ⟨k,rfl⟩⟩
     · exact ⟨div,fun eq => False.elim (ne eq),.inl ⟨t,st,hbr⟩⟩
 
@@ -628,7 +633,7 @@ private theorem lockstep (ok : Ct.closed p im.code g = true) (wf : MemWF im) (la
   obtain ⟨_,_,_,_,_,fj,_,_,stepT⟩ := sf _ _ _ pair.right
   rw [fs] at fi; cases fi
   rw [ft] at fj; cases fj
-  rcases post with ⟨name,_,_,eq,_⟩ | ⟨k',t',q,rfl,ht',hq,child,_,hrange⟩ | ⟨_,_,⟨ret,_⟩ | bad | ⟨_,u,hs,hu,hbr⟩⟩
+  rcases post with ⟨name,_,_,eq,_⟩ | ⟨k',t',q,rfl,ht',hq,child,_,_,hrange⟩ | ⟨_,_,⟨ret,_⟩ | bad | ⟨_,u,hs,hu,hbr⟩⟩
   · exact (nc name eq).elim
   · simp [successors, guard, Option.bind_eq_some_iff] at edges
     obtain ⟨dst, l', ⟨hlo, hdstEq, rfl⟩, hnt, rfl⟩ := edges

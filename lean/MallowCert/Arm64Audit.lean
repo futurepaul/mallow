@@ -260,9 +260,9 @@ private def armTailTable (swap : Bool) : Bool :=
     .ret, .ret, .ret, .ret, .ret,
     .ret]
   let targets : List ProcGrant := [
-    ⟨"op_add", false, 0, [], 0, false, none, [], [], [], [], 10, 15⟩,
-    ⟨"op_sub", false, 0, [], 0, false, none, [], [], [], [], 15, 20⟩,
-    ⟨"op_halt", false, 0, [], 0, false, none, [], [], [], [], 20, 21⟩]
+    ⟨false,"op_add", false, 0, [], 0, false, none, [], [], [], [], 10, 15⟩,
+    ⟨false,"op_sub", false, 0, [], 0, false, none, [], [], [], [], 15, 20⟩,
+    ⟨false,"op_halt", false, 0, [], 0, false, none, [], [], [], [], 20, 21⟩]
   checkArm64CfgTv ir code
     ⟨⟨0, 9, #[⟨0, [(0, .reg .x0), (1, .reg .x1)]⟩], #[]⟩, [], targets⟩
 

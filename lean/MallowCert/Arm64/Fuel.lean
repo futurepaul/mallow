@@ -52,6 +52,7 @@ def restore (code : Array Arm64Insn) (pc : Nat) : Nat → Bool
     | some .ret => true
     | some (.addImm false .w64 .sp .sp _) | some (.adjustSP false .x16)
     | some (.movz .w64 .x16 ..) | some (.movk .w64 .x16 ..) => restore code (pc+1) k
+    | some (.memF .w64 false _ .sp (.scaled _)) => restore code (pc+1) k
     | some (.ldp a b) => a != .x0 && b != .x0 && restore code (pc+1) k
     | _ => false
 
@@ -59,7 +60,7 @@ def guarded (code : Array Arm64Insn) (pc : Nat) : Arm64Insn → Bool
   | .cbz .w64 .x15 k =>
     let dst := pc + k.toInt.toNat
     decide (1 < k.toInt) && (match code[dst]? with
-      | some (.movz .w64 .x0 0 0) => restore code (dst+1) 12
+      | some (.movz .w64 .x0 0 0) => restore code (dst+1) 40
       | _ => false)
   | _ => false
 

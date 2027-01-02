@@ -3,11 +3,11 @@ namespace mallow.emit
 // Twelve registers as on x86-64 (rsp, rbp and two scratch registers are
 // reserved) and twenty-four as on AArch64. Registers 0 and 1 carry arguments
 // and register 0 the result.
-priv fn reg_spec(wide: bool, f: RegFlow, l: RegLiveness) -> RegAllocSpec {
+priv fn reg_spec(wide: bool, f: RegFlow, _l: RegLiveness) -> RegAllocSpec {
     let caller: Vec<u8> = if wide { [8, 11, 12, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1, 0] } else { [7, 6, 5, 4, 3, 2, 1, 0] }
     let callee: Vec<u8> = if wide { [19, 20, 21, 22, 23, 24, 25, 26, 27, 28] } else { [8, 9, 10, 11] }
     RegAllocSpec { caller_saved: caller, callee_saved: callee, fixed_regs: Map.new(), pinned_spill: Set.new(),
-        move_hints: f.move_hints(), call_clobbered_live: l.across_calls.clone() }
+        move_hints: f.move_hints() }
 }
 
 priv fn reg_allocate(wide: bool, f: RegFlow) -> RegAllocation {
@@ -850,4 +850,24 @@ test "x86 cleanup preserves the loop entry anchor and real backedge" {
         assert body[0] is .Nop
         assert body.any { i => i is .Jmp { target_pc: 1 } }
     }
+}
+
+test "cold calls intersect keep masks and an ordinary call kills the remaining volatile homes" {
+    let f = RegFlow.new(2)
+    f.block([])
+    f.op(); f.write(0); f.write(1)
+    f.op(true, 3)
+    f.op(true, 2)
+    f.op(); f.read(0)
+    f.op(true)
+    f.op(); f.read(1)
+    let live = reg_liveness(f)
+    assert live.call_keep == [2, 0]
+    assert reg_check(f, [.Reg(1), .Reg(2)])
+    assert !reg_check(f, [.Reg(0), .Reg(2)])
+    assert !reg_check(f, [.Reg(2), .Reg(1)])
+    let spec = reg_spec(false, f, live)
+    let a = allocate_registers(f, live, spec)
+    assert a.homes[0] == .Reg(1)
+    assert a.homes[1] is .Reg(r) && spec.callee_saved.contains(r)
 }

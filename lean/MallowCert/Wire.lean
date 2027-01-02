@@ -2,6 +2,7 @@ import MallowCert.PolicyWire
 import MallowCert.Mach
 import MallowCert.Policy
 import MallowCert.X86.Infer
+import MallowCert.X86.Cold
 
 namespace MallowCert
 
@@ -412,6 +413,8 @@ private def SparseProc.expand (names : Array String) (procs : List WireMachProc)
     Option WireMachProc := do
   let p := s.proc
   let c := p.cert
+  if p.result.cold && !X86.Cold.valid p.insns c.arrays then
+    return { p with inferenceFailure := some (0,"invalid cold save/restore frame") }
   let prog := (bundleOf names procs p).prog
   let some entry ← s.invs[0]? | none
   if (s.invs.all Option.isNone (start := 1)) && c.fallRens.all List.isEmpty &&
@@ -464,13 +467,24 @@ private def bundle (names : Array String) : WireDecode SparseProc := do
     fallRens := fallRens.push (← ren 2)
     branchRens := branchRens.push (← ren 4)
   let cert := { maxRid, globals, invs := #[], fallRens, branchRens, callerArgs, arrays : Certificate }
-  let result ← match ← byte with
+  let tag ← byte
+  let cold := tag &&& 4 != 0
+  let bound ← match tag &&& 251 with
     | 0 => pure RetBound.none
     | 1 => pure (RetBound.atMost (← word))
     | 2 => do
       let some r := Reg.ofNat? (← byte).toNat | failure
       pure (.below r)
     | _ => failure
+  let result := {bound with cold}
+  if cold then
+    guard (!exported && !io)
+  else
+    guard (insns.all fun i => match i with
+      | .vecStore .. | .vecLoad .. => match i.toInsn with
+        | .vecStore _ m | .vecLoad _ m => !m.stack
+        | _ => false
+      | _ => true)
   return ⟨{ name, io, exported, transfers, retained, insns, cert, localStackBound, totalStackBound, rank, result }, invs⟩
 
 def read : WireDecode WireMachModule := do

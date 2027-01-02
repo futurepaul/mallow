@@ -559,15 +559,20 @@ priv fn arm64_asm_registers(pr: mallow.ir.IrProc) -> Option<(Set<u8>, Set<u8>)> 
 }
 
 priv fn arm64_allocate(mut f: RegFlow, caller: Vec<u8>, callee: Vec<u8>, move fixed: Map<u32, u8>,
-    move depths: Vec<u32>, move pinned_reg: Set<u32> = Set.new()) -> (RegAllocation, RegLiveness) {
+    move depths: Vec<u32>, move pinned_reg: Set<u32>, wide: Vec<u32> = []) -> (RegAllocation, RegLiveness) {
     for i in 0..8u8 { fixed.insert(i.to_u32(), i) }
     // Keep the layout-based coalescing order for ABI and edge copies.
     // Use natural loop membership for spill costs only.
     let hints = f.move_hints()
     f.loop_depths = move depths
     let live = reg_liveness(f)
+    // A D save cannot protect the high half of a Q home.
+    let call_clobbered_live: Set<u32> = Set.new()
+    for v in wide {
+        if live.across_calls.contains(v) { let _ = call_clobbered_live.insert(v) }
+    }
     let alloc = allocate_registers(f, live, RegAllocSpec { caller_saved: caller.clone(), callee_saved: callee.clone(), fixed_regs: fixed,
-        pinned_spill: Set.new(), move_hints: move hints, call_clobbered_live: live.across_calls.clone(), pinned_reg })
+        pinned_spill: Set.new(), move_hints: move hints, call_clobbered_live, pinned_reg })
     (alloc, live)
 }
 
@@ -704,6 +709,7 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     // the physical pass redirects empty blocks or reorders loop latches.
     let pinned_reg: Set<u32> = Set.new()
     let pinned_reg_fp: Set<u32> = Set.new()
+    let wide: Vec<u32> = []
     let int_vregs: Vec<(u32, u32, bool)> = []
     let fp_vregs: Vec<(u32, u32, bool)> = []
     for vi in 0..n_vals {
@@ -711,6 +717,7 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
         let is_fp = arm64_is_fp_ty(pr.vals[vi].ty)
         let is_known = b.known.contains(vi.to_u32())
         if b.homes[vi].primary is .Virtual(n) {
+            if pr.vals[vi].ty is .Prim(.V128) { wide.push(n) }
             if !is_known {
                 if is_fp { fp_vregs.push((vi.to_u32(), n, false)) } else { int_vregs.push((vi.to_u32(), n, false)) }
             }
@@ -728,7 +735,7 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     let int_callee_cap = callee.len().to_u32()
     let fp_caller_cap = caller_fp.len().to_u32()
     let (ints, ints_live) = arm64_allocate(mut b.ints, caller, callee, move pinned, depths.clone(), pinned_reg)
-    let (fps, fps_live) = arm64_allocate(mut b.fps, caller_fp, [], move pinned_fp, depths.clone(), pinned_reg_fp)
+    let (fps, fps_live) = arm64_allocate(mut b.fps, caller_fp, [], move pinned_fp, depths.clone(), pinned_reg_fp, wide)
     let raw_spills: Vec<SpilledVarInfo> = []
     collect_bank_spills(pr, b.ints, ints_live, ints, loop_headers, int_vregs, false, int_caller_cap, int_callee_cap, mut raw_spills)
     collect_bank_spills(pr, b.fps, fps_live, fps, loop_headers, fp_vregs, true, fp_caller_cap, 0u32, mut raw_spills)
@@ -758,6 +765,10 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
         used = arm64_callee_saved(named, used)
         // Lean refuses these in a safe procedure.
         if pr.has_unsafe_block { b.saved_fps = arm64_caller_vectors(named_fp) }
+    }
+    if pr.cold {
+        for r in 1u8..15 { used.push(r) }
+        frame.next += 184
     }
     arm64_save(mut b, used)
     b.frame_bytes = mallow.ir.align_up_u32(frame.next, 16)
@@ -943,6 +954,7 @@ priv fn arm64_prologue(mut b: Arm64Builder, record: bool) {
     if record { b.code.push(.Mov { w: .W64, d: .X29, n: .Sp }) }
     if b.frame_bytes > 0 {
         emit_arm64_sp_adj(mut b, b.frame_bytes, true)
+        if b.pr.cold { arm64_cold_frame(mut b, true) }
         // Array allocations are rounded up to whole, aligned qwords.
         for si in 0..b.pr.slots.len() {
             let sl = b.pr.slots[si]
@@ -1542,8 +1554,19 @@ priv fn arm64_move(mut b: Arm64Builder, m: Arm64Move) {
     }
 }
 
+// D8..D15 are already protected by the ordinary ABI. D0 is the result.
+priv fn arm64_cold_frame(mut b: Arm64Builder, save: bool) {
+    let off = b.frame_bytes
+    for r in 1u8..32 {
+        if r >= 8 && r < 16 { continue }
+        off -= 8
+        emit_arm64_sp_fp(mut b, .W64, save, mallow.isa.arm64_vreg(r) ?? .V0, off)
+    }
+}
+
 priv fn emit_arm64_epilogue(mut b: Arm64Builder) {
     if b.frame_bytes > 0 {
+        if b.pr.cold { arm64_cold_frame(mut b, false) }
         emit_arm64_sp_adj(mut b, b.frame_bytes, false)
     }
     let i = b.saved_pairs.len()
@@ -2256,8 +2279,19 @@ priv fn arm64_call(mut b: Arm64Builder, callee: str, args: Vec<mallow.ir.ValId>,
         }
     }
     arm64_moves(mut b, moves)
-    arm64_step(mut b, true)
     if b.recording {
+        let gp_keep = 0u64
+        let fp_keep = 0u64
+        if b.index.proc_by_name.get_cloned(callee) is .Some(pi) && b.index.procs[pi].cold {
+            gp_keep = mallow.ir.ARM64_COLD_GP
+            fp_keep = mallow.ir.ARM64_COLD_FP
+            for m in moves {
+                if m.dst is .Reg(r) { gp_keep &= ~(1u64 << r.code().to_u64()) }
+                if m.dst is .FpReg(r) { fp_keep &= ~(1u64 << r.code().to_u64()) }
+            }
+        }
+        b.ints.op(true, gp_keep)
+        b.fps.op(true, fp_keep)
         for m in moves {
             if m.dst is .Reg(r) { b.ints.read(r.code()) }
             if m.dst is .FpReg(r) { b.fps.read(r.code()) }

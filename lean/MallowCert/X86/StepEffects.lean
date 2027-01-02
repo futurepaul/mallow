@@ -65,11 +65,11 @@ theorem stepEffects_sound (ins : Insn) (family : ins.stepFamily = .effects) : St
         refine finishNext (env' := env)
           (post := { abs with slots := abs.slots.filter (fun q => m.disjoint abs.spDelta q.off) })
           (s' := { s with pc := s.pc+1, vecCount := s.vecCount+1,
-                          slots := fun k => if m.disjoint s.mem.spDelta k then s.slots k else none })
+                          slots := s.vecStoreSlot m })
           hn { hs with slots := fun q hq => ?_ }
         have hq := List.mem_filter.mp hq
         have sv := hs.slots q hq.1
-        simp only [hs.spDelta, hq.2, ↓reduceIte]
+        simp only [MachineState.vecStoreSlot, hs.spDelta, hq.2, ↓reduceIte]
         exact sv
   | bzhi w d r c =>
       rw [h_ins] at hchk
@@ -119,17 +119,17 @@ theorem stepEffects_sound (ins : Insn) (family : ins.stepFamily = .effects) : St
           have hs0 : Satisfies cert.maxRid cert.globals
               { s with pc := s.pc + 1, flags := {}, callCount := s.callCount + 1,
                        kregs := s.maskOracle s.callCount, ioCompleted := s.afterCall io argChecks,
-                       vregs := (s.vecOracle s.vecCount).bank, vecCount := s.vecCount+1 }
+                       vregs := s.callVectors bound, vecCount := s.vecCount+1 }
               { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io argChecks, pending := callPending abs io argChecks } env :=
             { hs with
               flags := trivial, rdxSignExt := trivial
               maskPrefixes := by simp
               pending := callPending_sound hs hargs
               liveRegs := hs.liveRegs }
-          rcases callSafe_fold_sound (clobber := s.callOracle s.callCount) Reg.all _ _ env hwf0 hs0 with ⟨env', old, hs'⟩
+          rcases callSafe_fold_sound bound (clobber := s.callOracle s.callCount) Reg.all _ _ env hwf0 hs0 with ⟨env', old, hs'⟩
           have hregs_eq :
-              (⟨fun r => if r ∈ Reg.all ∧ r.isCallerSaved then s.callOracle s.callCount r else s.regs.get r⟩ : RegFile)
-              = ⟨fun r => if r.isCallerSaved then s.callOracle s.callCount r else s.regs.get r⟩ := by
+              (⟨fun r => if r ∈ Reg.all ∧ bound.clobbers r then s.callOracle s.callCount r else s.regs.get r⟩ : RegFile)
+              = ⟨fun r => if bound.clobbers r then s.callOracle s.callCount r else s.regs.get r⟩ := by
             congr 1; funext r; simp [Reg.mem_all r]
           rw [hregs_eq] at hs'
           exact finishNext hchk (returnPost_sound (bound := bound) hwf hs hs' old ok)

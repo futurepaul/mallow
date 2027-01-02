@@ -1,0 +1,213 @@
+namespace mallow.emit
+
+priv fn cold_source() -> str {
+    """
+    target x86_64, arm64, wasm32;
+    proc ordinary() -> u64 { return 3; }
+    cold proc slow() -> u64 { return ordinary(); }
+    export proc fast(s:slice<u64>, x:u64) -> u64 {
+        lease v:u64 = slow();
+        if s.len > 0 { v += s[0]; }
+        return v + x;
+    }
+    """
+}
+
+test "cold proc is contextual, idempotent and restricted to direct internal safe calls" {
+    let src = cold_source()
+    let .Ok(fmt) = mallow.syntax.format_source(src) else { assert false; return }
+    assert fmt.contains("cold proc slow")
+    assert mallow.syntax.format_source(fmt) is .Ok(again) && again == fmt
+    assert mallow.ir.compile_to_ir("target x86_64; proc cold(cold:u64) -> u64 { return cold; }", .None).diags.is_empty()
+    for bad in ["export cold proc f() {}", "cold export proc f() {}", "extern cold proc f();",
+        "cold extern proc f();", "extern io cold proc f();", "inline cold proc f() {}", "cold gpu proc f() {}",
+        "cold unsafe proc f() {}", "cold io proc f() {}", "cold cold proc f() {}",
+        "cold proc f() {} table ops = [f];",
+        "cold proc f() -> u64 { return 1; } proc g() -> u64 { return 0; } table ops = [g]; export proc h(i:u64) -> u64 { return tailcall ops[i else f](); }"] {
+        let c = mallow.ir.compile_to_ir("target x86_64; $bad", .None)
+        assert c.diags.any({ d => d.message.contains("cold") })
+    }
+}
+
+test "cold proc x86 checks fresh ELF with wrong GPR, missing XMM restore or ordinary target" {
+    provide { mallow.verify.MwCert } {
+        let x = mallow.ir.compile_to_ir(cold_source(), .Some(.X86_64))
+        assert x.diags.is_empty()
+        let policy = mallow.verify.public_policy_wire(x.ir)
+        let original = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+        let good = certify_with_policy(x.ir, original, policy)?
+        assert good.cfg.checked_procs == 3 && good.cfg.skipped_procs == 0
+        for kind in 0..3 {
+            let xm = original.clone()
+            let changed = false
+            if kind == 2 {
+                assert xm.procs[2].callee_symbols == ["slow"]
+                xm.procs[2].callee_symbols[0] = "ordinary"
+                changed = true
+            } else {
+                let .Safe(body) = xm.procs[1].body.clone() else { assert false; return }
+                for i in 0..body.len() {
+                    if kind == 0 && body[i] is .StackLoad { reg: .Rdi, is_pop: true, .. } {
+                        body[i] = .StackLoad { reg: .Rax, disp: 0, is_pop: true }
+                    } else if kind == 1 && body[i] is .VecLoad { op: .Movsd, .. } {
+                        body[i] = .Nop
+                    } else { continue }
+                    changed = true
+                    break
+                }
+                xm.procs[1].body = .Safe(move body)
+            }
+            assert changed
+            let wire = serialize_lean_cert(x.ir, xm)?
+            let file = emit_x86_elf64(xm)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, file) is .Rejected
+        }
+    }
+}
+
+test "cold proc ARM checks fresh ELF and Mach-O with wrong GPR, missing D restore or ordinary target" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir(cold_source(), .Some(.Arm64))
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let original = arm_object(c.ir, fmt)?
+            let policy = emit_arm64_policy_from_ir(c.ir, fmt)?
+            check_arm64_artifact(policy, arm_certificate(original)?, arm_image(original, fmt)?, original.cfg)?
+            assert original.cfg.checked_procs == 3 && original.cfg.skipped_procs == 0
+            for kind in 0..3 {
+                let bad = original.clone()
+                let changed = false
+                if kind == 2 {
+                    for j in 0..bad.fixes.len() {
+                        if bad.fixes[j].name == "slow" { bad.fixes[j].name = "ordinary"; changed = true }
+                    }
+                } else {
+                    bad.text = std.bytes.Bytes.new()
+                    for pc in 0..original.text.len()/4 {
+                        let word = arm_text_word(original.text.view_of(), pc)
+                        if !changed && kind == 0 && word & 0xffff83ff == 0xa8c103e1 {
+                            // LDP xzr,x2 discards x1 but leaves SP and x2 alone.
+                            word |= 31
+                            changed = true
+                        } else if !changed && kind == 1 && word & 0xffc003ff == 0xfd4003e1 {
+                            word = 0xaa0903e9
+                            changed = true
+                        }
+                        bad.text.push_u32_le(word)
+                    }
+                }
+                assert changed
+                assert mallow.verify.check_arm64_object_inproc(policy, arm_certificate(bad)?, arm_image(bad, fmt)?) is .Rejected
+            }
+        }
+    }
+}
+
+test "cold proc Wasm uses the normal virtual local ABI" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir(cold_source(), .Some(.Wasm32))
+        let d = mallow.ir.compile_to_ir(cold_source().replace("cold proc", "proc"), .Some(.Wasm32))
+        assert c.diags.is_empty() && d.diags.is_empty()
+        let .Ok(a) = emit_wasm_artifact(c.ir) else { assert false; return }
+        let .Ok(b) = emit_wasm_artifact(d.ir) else { assert false; return }
+        assert a.wasm == b.wasm && a.cert == b.cert
+        assert a.cfg.checked_procs == 3 && a.cfg.skipped_procs == 0
+        assert mallow.verify.check_wasm_cfg_tv_inproc(a.cfg.wire(), a.policy, a.cert, a.wasm) is .Ok
+    }
+}
+
+test "cold call keeps ten integer words, a slice and twelve scalar doubles live without spilling" {
+    let decls = ""
+    let body = ""
+    let sum = "g0"
+    let fp = "f0"
+    // The countdown is the tenth integer. Both slice words are needed after the loop.
+    for i in 0..9u64 {
+        decls.push("lease g$i:u64 = ${i + 1}; ")
+        body.push("g$i += g${(i + 1) % 9}; ")
+        if i > 0 { sum.push(" + g$i") }
+    }
+    for i in 0..12u64 {
+        decls.push("lease f$i:f64 = ${i + 1}.0; ")
+        if i < 11 { body.push("f$i += f11; ") }
+        if i > 0 { fp.push(" + f$i") }
+    }
+    let src = """
+        target x86_64, arm64;
+        proc ordinary(x:u64, y:f64) -> u64 { return x + u64(y); }
+        cold proc fallback() { ordinary(7, 8.0); }
+        export proc hot(n:u64, s:slice<u64>) -> u64 no_spill {
+            $decls
+            while n > 0 {
+                $body
+                if n == 1024 { fallback(); }
+                n -= 1;
+            }
+            if s.len > 0 { g0 += s[0]; }
+            return $sum + u64($fp);
+        }
+        """
+    for target in [mallow.syntax.TargetArch.X86_64, .Arm64] {
+        let good = lc_check_src(src, target)
+        assert good.errors.is_empty() && good.procs[2].spilled.is_empty()
+        let bad = lc_check_src(src.replace("cold proc", "proc"), target)
+        assert mallow.diag.has_code(bad.errors, "E0802")
+    }
+}
+
+test "cold calls exclude every argument destination and both result registers" {
+    let src = """
+        target x86_64, arm64;
+        cold proc slow(x:u64, y:u64, a:f64, b:f64) -> f64 {
+            return a + b + f64(x + y);
+        }
+        export proc call(x:u64, y:u64, a:f64, b:f64) -> f64 {
+            lease sum:f64 = slow(y, x, b, a);
+            return sum + a + b + f64(x + y);
+        }
+        """
+    let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert c.diags.is_empty()
+    let dry = x86_flow_fixture(c.ir.index, c.ir.procs[1])?
+    let gp = dry.gp.flow.ops.filter { op => op.call }
+    let fp = dry.fp.flow.ops.filter { op => op.call }
+    assert gp.len() == 1 && fp.len() == 1
+    // RDI and RSI, and XMM0 and XMM1, are overwritten before the call.
+    assert gp[0].keep == mallow.ir.X86_COLD_GP & ~0x30u64
+    assert fp[0].keep == mallow.ir.X86_COLD_FP & ~3u64
+    let arm = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+    assert arm.diags.is_empty()
+    for darwin in [false, true] {
+        let pr = arm.ir.procs[1]
+        let code = arm64_code(arm.ir.index, pr, Set.new(), Set.new(), darwin)
+        for p in pr.abi_params {
+            let home = code.homes[p.val.idx.to_u64()].primary
+            if p.ty.is_float() { assert home is .FpReg(r) && r.code() > 1 }
+            else { assert home is .Reg(r) && r.code() > 1 }
+        }
+    }
+}
+
+test "cold bounded fuel exits restore both register banks" {
+    provide { mallow.verify.MwCert } {
+        let src = """
+            target x86_64, arm64;
+            cold bounded(fuel) proc spin(fuel:u64, n:u64) -> u64 {
+                while n > 0 { n -= 1; }
+                return n;
+            }
+            export proc fast(f:u64, n:u64) -> u64 { return spin(f,n); }
+            """
+        let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert x.diags.is_empty()
+        let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+        let _ = certify_with_policy(x.ir, xm, mallow.verify.public_policy_wire(x.ir))?
+        let a = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert a.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let obj = arm_object(a.ir, fmt)?
+            let policy = emit_arm64_policy_from_ir(a.ir, fmt)?
+            check_arm64_artifact(policy, arm_certificate(obj)?, arm_image(obj, fmt)?, obj.cfg)?
+        }
+    }
+}

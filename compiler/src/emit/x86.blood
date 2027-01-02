@@ -66,6 +66,7 @@ pub struct X86Global {
 /// One lowered x86-64 procedure ready for GAS printing and Lean 4 `.cert` emission.
 pub struct X86Proc {
     pub name: str
+    pub cold: bool = false
     pub is_export: bool
     pub is_io: bool
     pub has_stack_args: bool
@@ -733,8 +734,7 @@ priv fn x86_allocate_bank(mut b: X86Bank, pr: mallow.ir.IrProc, fp: bool,
     let caller_cap = caller.len().to_u32()
     let callee_cap = callee.len().to_u32()
     let alloc = allocate_registers(b.flow, live, RegAllocSpec { caller_saved: move caller, callee_saved: callee.clone(),
-        fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: b.flow.move_hints(),
-        call_clobbered_live: live.across_calls.clone(), pinned_reg })
+        fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: b.flow.move_hints(), pinned_reg })
     if !(pr.kind is .Unsafe) {
         let vregs: Vec<(u32, u32, bool)> = []
         for i in 0..pr.vals.len() {
@@ -1246,6 +1246,13 @@ priv fn lower_proc_x86(
     if fuel.is_some() { saved_regs.push(.Rbp) }
     for r in callee { if used.contains(r.to_u8()) { saved_regs.push(r) } }
 
+    if pr.cold {
+        for r in caller { saved_regs.push(r) }
+        saved_regs.push(.R10)
+        saved_regs.push(.R11)
+        cur_frame += 120
+    }
+
     // Align frame bytes so SysV64 call alignment `(saved * 8 + frame) % 16 == 8` holds for calls,
     // and leaf frame stays 16B-aligned (0 when empty).
     let saved_bytes = saved_regs.len().to_u32() * 8
@@ -1314,6 +1321,7 @@ priv fn lower_proc_x86(
     }
     if frame_bytes > 0 {
         b.insns.push(.AdjRsp { delta: 0 - frame_bytes.to_i64() })
+        if pr.cold { cold_xmm_frame(mut b, true) }
         // Cover the padded slot area before argument relocation. R11 is
         // caller-saved and never carries an incoming SysV argument.
         if pr.slots.any({ sl => sl.ty is .Array { .. } || !(narrow_norm_for_ty(sl.ty) is .None) }) {
@@ -1567,6 +1575,7 @@ priv fn lower_proc_x86(
     let lowering = build_x86_telemetry(pr, real_local, insn_count, loop_depths, !has_calls, raw_spills)
     X86Proc {
         name: pr.name.clone()
+        cold: pr.cold
         is_export: pr.is_export
         is_io: pr.kind is .Io
         has_stack_args: b.has_stack_args
@@ -1951,6 +1960,22 @@ priv fn store_reg_to_home(mut b: X86ProcBuilder, src: mallow.isa.MachReg, home: 
     }
 }
 
+// Scalar homes occupy only the low qword. Keep these words above all
+// locals, spills and outgoing arguments, including alignment padding.
+priv fn cold_xmm_frame(mut b: X86ProcBuilder, save: bool) {
+    for i in 1u8..16 {
+        let .Some(reg) = mallow.isa.vec_reg(i) else { continue }
+        let v = mallow.isa.MachVecOperand { reg, w: .W128 }
+        let off = b.frame_bytes.to_i64() - i.to_i64() * 8
+        let mem = mallow.isa.MachVecMem {
+            addr: mallow.isa.MachAddress { base: .Some(.Rsp), index: .None, scale: 1, disp: off, global_rid: .None }
+            bytes: 8
+        }
+        if save { b.insns.push(.VecStore { op: .Movsd, aligned: false, src: v, mem }) }
+        else { b.insns.push(.VecLoad { op: .Movsd, aligned: false, dst: v, mem }) }
+    }
+}
+
 priv fn emit_epilogue(mut b: X86ProcBuilder) {
     // Private allocator slots can hold confidential words. Declared slots
     // and outgoing arguments remain subject to their own CT checks.
@@ -1963,6 +1988,7 @@ priv fn emit_epilogue(mut b: X86ProcBuilder) {
         }
     }
     if b.frame_bytes > 0 {
+        if b.pr.cold { cold_xmm_frame(mut b, false) }
         b.insns.push(.AdjRsp { delta: b.frame_bytes.to_i64() })
     }
     let k = b.saved_regs.len()
@@ -2396,10 +2422,10 @@ priv fn intern_callee(mut b: X86ProcBuilder, name: str) -> u32 {
     id
 }
 
-priv fn emit_call(mut b: X86ProcBuilder, name: str, io: bool, move args: Vec<mallow.isa.MachCallArg>, stack: bool) {
+priv fn emit_call(mut b: X86ProcBuilder, name: str, io: bool, move args: Vec<mallow.isa.MachCallArg>, stack: bool, gp_keep: u64 = 0, fp_keep: u64 = 0) {
     if b.recording {
-        b.gp.flow.op(true)
-        b.fp.flow.op(true)
+        b.gp.flow.op(true, gp_keep)
+        b.fp.flow.op(true, fp_keep)
         b.vectors.flow.op(true)
         return
     }
@@ -3460,8 +3486,19 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 let sr = load_home_to_reg(mut b, ss.0, .Rax)
                 b.insns.push(.StackStore { reg: sr, disp: ss.1, is_push: false })
             }
+            let gp_keep = 0u64
+            let fp_keep = 0u64
+            if b.recording && callee_sig_idx is .Some(pi) && b.index.procs[pi].cold {
+                // Parallel argument moves run before the callee saves its inputs.
+                gp_keep = mallow.ir.X86_COLD_GP
+                fp_keep = mallow.ir.X86_COLD_FP
+                for (_, dest) in arg_moves {
+                    if dest is .Reg(r) { gp_keep &= ~(1u64 << r.to_u8().to_u64()) }
+                    if dest is .Xmm(x) { fp_keep &= ~(1u64 << x.reg.number().to_u64()) }
+                }
+            }
             emit_parallel_moves(mut b, move arg_moves)
-            emit_call(mut b, callee, callee_is_io, move call_args, !stack_stores.is_empty())
+            emit_call(mut b, callee, callee_is_io, move call_args, !stack_stores.is_empty(), gp_keep, fp_keep)
             if dst is .Some(dv) {
                 let ret_ty = b.pr.vals[dv.idx.to_u64()].ty
                 if ret_ty is .Prim(.F32 | .F64) {
@@ -4170,8 +4207,7 @@ priv fn x86_vec_bank(move bank: X86Vectors) -> X86VecBank fails { X86LowerError 
         }
     }
     let spec = RegAllocSpec { caller_saved: move caller, callee_saved: [],
-        fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: move hints, reg_masks: move masks,
-        call_clobbered_live: live.across_calls.clone() }
+        fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: move hints, reg_masks: move masks }
     X86VecBank { args: move bank.args, flow, live, spec }
 }
 

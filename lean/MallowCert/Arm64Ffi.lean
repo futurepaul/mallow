@@ -66,7 +66,10 @@ private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm6
     let name ← nameField
     guard (!names.contains name)
     names := name :: names
-    let exported : Bool ← WireField.read
+    let visibility ← byte
+    guard (visibility ≤ 2)
+    let exported := visibility == 1
+    let cold := visibility == 2
     let stackBytes := (← u32).toNat
     let mut slices : List Slice := []
     let mut ptrs : List PtrGrant := []
@@ -116,7 +119,7 @@ private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm6
       let size := (← u32).toNat
       guard (off % armWidth64.toNat == 0 && size > 0 && off + size ≤ stackBytes)
       arrays := (off,size) :: arrays
-    targets := {name,exported,stackBytes,slices,ptrs,args,arrays := arrays.reverse} :: targets
+    targets := {name,exported,cold,stackBytes,slices,ptrs,args,arrays := arrays.reverse} :: targets
   let mut globals : List DataGrant := []
   for _ in [:(← countField wide)] do
     let name ← nameField
@@ -385,7 +388,7 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
     for n in g.pcs.flatMap (fun pc => (states g pc).map fun f => (pc,f.1)) do
       let loc := s!"arm64 proc '{p.name}', PC {n.1}"
       let some i := o.code[n.1]? | return loc ++ ": control flow outside code"
-      if ¬ Backed n.2 then return loc ++ ": callee-saved register not backed up"
+      if ¬ Backed n.2 p.cold then return loc ++ ": callee-saved register not backed up"
       let some next := inspect p o.code n | do
         let op := (((reprStr i).replace "MallowCert.Arm64.Arm64Insn." "").takeWhile (fun c : Char => !c.isWhitespace)).toString
         let reason := match i with

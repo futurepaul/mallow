@@ -490,8 +490,8 @@ def fork (a : Sym) (pc : Nat) (c : Arm64Cond) (k : Int) (f : Arm64Cond → E) : 
 def spill (cert : Cert) (j : Nat) : Bool :=
   cert.homes.contains (some (.frameSlot j))
 
-def afterCall (cert : Cert) (a : Sym) (k : Nat) : Sym :=
-  {reg := fun d => if d == .x0 then some (.reply k) else if d ∈ savedX then a.reg d else none,
+def afterCall (cert : Cert) (a : Sym) (k : Nat) (name : String) : Sym :=
+  {reg := fun d => if d == .x0 then some (.reply k) else if d ∈ abiX (coldTarget cert.targets name) then a.reg d else none,
    slot := fun j => if spill cert j then a.slot j else none}
 
 def memArgs (a : Sym) (off : Offset) (bytes : Nat) : Option (E × Nat × Nat) := do
@@ -692,7 +692,7 @@ def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) :
     let slots := outgoing cert.targets name
     let hs := passed slots req.2
     guard (hs.length == req.2 && callApart cert slots)
-    return .effect (.call name) (← hs.mapM a.read) (pc+1) (afterCall cert a req.1)
+    return .effect (.call name) (← hs.mapM a.read) (pc+1) (afterCall cert a req.1 name)
   | .mem op d n off => memStep cert a pc req.1 op d n off
   | .stp .. => return .next (pc+1) (a.push 16)
   | .ldp d n =>
@@ -773,8 +773,8 @@ def transitions (im : Image) (cert : Cert) (s : State) (i : Arm64Insn) (t : Stat
       (n ≠ .sp → ∀ p, address im s n off 16 true = some p → Apart cert s p 16)
   | .addImm sub w d n k => step im s i = some t ∧
       (sub = true → w = .w64 → d = .sp → n = .sp → k.toNat ≤ s.sp.toNat)
-  | .bl _ => (∃ u, step im s i = some u) ∧ t.pc = s.pc+4 ∧ t.sp = s.sp ∧
-      (∀ d ∈ savedX, t.read d = s.read d) ∧
+  | .bl name => (∃ u, step im s i = some u) ∧ t.pc = s.pc+4 ∧ t.sp = s.sp ∧
+      (∀ d ∈ abiX (coldTarget cert.targets name), t.read d = s.read d) ∧
       ∀ j, spill cert j = true → stackValue t j = stackValue s j
   | .br _ => step im s i = some t ∧ im.base + 4 * cert.stop < 2^64
   | _ => step im s i = some t
@@ -1008,7 +1008,7 @@ theorem Agrees.args (h : Agrees base v r a s) {ns xs} (ok : List.mapM a.read ns 
 
 theorem Agrees.after (h : Agrees im.base v r a s) {name k}
     (run : transitions im cert s (.bl name) t) (reply : t.read .x0 = r k) :
-    Agrees im.base v r (afterCall cert a k) t := by
+    Agrees im.base v r (afterCall cert a k name) t := by
   obtain ⟨_,_,_,keep,frame⟩ := run
   constructor
   · intro n x hx
@@ -1016,7 +1016,7 @@ theorem Agrees.after (h : Agrees im.base v r a s) {name k}
     · simp [Sym.get,z] at hx; subst x; subst n; rfl
     by_cases d : n = .x0
     · simp [Sym.get,d,afterCall] at hx; subst x; exact d ▸ reply
-    by_cases ns : n ∈ savedX
+    by_cases ns : n ∈ abiX (coldTarget cert.targets name)
     · rw [keep n ns]
       apply h.get
       simpa [Sym.get,afterCall,z,d,ns] using hx
@@ -1032,6 +1032,29 @@ theorem Agrees.after (h : Agrees im.base v r a s) {name k}
   · simp [afterCall]
   · simp [afterCall]
   · simp [afterCall]
+
+def coldBank (s : State) : Core.ColdFrame.Bank :=
+  fun j => (s.v (Cold.registers.getD j .v0)).truncate 64
+
+/-- A BL to a checked private procedure preserves both the symbolic
+    word homes and the extra scalar homes indexed by Cold.lanes. -/
+theorem Agrees.afterCold (h : Agrees im.base v r a s) {name k}
+    (run : transitions im cert s (.bl name) t) (reply : t.read .x0 = r k)
+    {p : Arm64Policy} {q : ProcGrant} {cuts pc size exit slots}
+    (linked : q ∈ cert.targets) (target : q.name = name) (privateProc : q.exported = false)
+    (cold : q.cold = true)
+    (checked : checkProc (p.forProc q) cuts im.code = true)
+    (shape : Cold.layout (p.forProc q) im.code = some (pc,size))
+    (trace : Core.ColdFrame.Reach (Cold.row (p.forProc q) im.code
+      (fun j => (states (inferGraph (p.forProc q) cuts im.code) j).map Prod.fst) size pc)
+      (p.forProc q).start (coldBank s) exit ⟨coldBank t,slots⟩)
+    (ret : im.code[exit]? = some .ret) :
+    Agrees im.base v r (afterCall cert a k name) t ∧
+    coldTarget cert.targets name = true ∧ ∀ j < Cold.count, coldBank t j = coldBank s j := by
+  have flag : (p.forProc q).cold = true := cold
+  simp only [checkProc,flag,Bool.not_true,Bool.false_or,Bool.and_eq_true] at checked
+  exact ⟨h.after run reply,List.any_eq_true.mpr ⟨q,linked,by simp [target,cold,privateProc]⟩,
+    Cold.restores_d checked.1.1.2.2 shape trace (by simp [Cold.row,ret,Cold.action])⟩
 
 theorem jump_ok {k j} (base : s.pc = im.base + 4*pc) (ok : jump pc k = some j)
     {take} (go : branch s take k = some t) :

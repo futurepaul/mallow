@@ -1,3 +1,4 @@
+import MallowCert.Arm64.Cold
 import MallowCert.Arm64.Fuel
 import MallowCert.Arm64.CtCheck
 import MallowCert.Arm64.Step
@@ -15,19 +16,19 @@ structure Cut where
 
 abbrev Arm64Cert := List Cut
 
-def balanced (a : Abs) : Prop :=
-  a.locals = 0 ∧ a.pairs = [] ∧ ∀ r ∈ Arm64Reg.x30 :: savedX, a.reg r = .ref r.entryId
+def balanced (a : Abs) (cold : Bool) : Prop :=
+  a.locals = 0 ∧ a.pairs = [] ∧ ∀ r ∈ Arm64Reg.x30 :: abiX cold, a.reg r = .ref r.entryId
 
-instance (a : Abs) : Decidable (balanced a) := by unfold balanced; infer_instance
+instance (a : Abs) (cold : Bool) : Decidable (balanced a cold) := by unfold balanced; infer_instance
 
-theorem restored (h : Holds im e ν a s) (ok : balanced a) : Preserved e s := by
+theorem restored {cold : Bool} (h : Holds im e ν a s) (ok : balanced a cold) : Preserved e s cold := by
   obtain ⟨locals,pairs,regs'⟩ := ok
   have dep := h.depth
   simp [locals,pairs] at dep
   refine ⟨BitVec.eq_of_toNat_eq dep,h.pristine (r := .x30) (by decide) (regs' _ (by simp)),?_,h.vec⟩
   intro r hr
-  have sp : r ≠ .sp := by rintro rfl; simp [savedX] at hr
-  have zr : r ≠ .xzr := by rintro rfl; simp [savedX] at hr
+  have sp : r ≠ .sp := by rintro rfl; cases cold <;> simp [abiX,savedX,coldX] at hr
+  have zr : r ≠ .xzr := by rintro rfl; cases cold <;> simp [abiX,savedX,coldX] at hr
   simpa [State.read,sp,zr] using h.pristine sp (regs' r (by simp [hr]))
 
 /-- The word a callee will read as this argument. A stack argument is a
@@ -188,27 +189,30 @@ theorem tailBorrow_sound (he : Entry p im e) (h : Holds im e ν a s)
 
 /-- The callee may overwrite caller-saved registers, but no byte at or above
     the SP at the call. Initialized bytes, spilled slots and bounds remain. -/
-def afterCall (a : Abs) : Abs :=
-  {a with cmp := none, reg := fun r => if r ∈ savedX then a.reg r else if r = .xzr then .ref Sym.zero else .top, init := a.init % 2^a.locals}
+def coldTarget (targets : List ProcGrant) (name : String) :=
+  targets.any fun q => q.name == name && q.cold && !q.exported
 
-def Returned (im : Image) (entry u : State) (shared : Nat → Bool := fun _ => false) : Prop :=
-  Preserved entry u ∧ ReadOnly im entry u.bytes shared ∧ Caller im entry u ∧ u.x .x18 = entry.x .x18
+def afterCall (a : Abs) (cold : Bool) : Abs :=
+  {a with cmp := none, reg := fun r => if r ∈ abiX cold then a.reg r else if r = .xzr then .ref Sym.zero else .top, init := a.init % 2^a.locals}
 
-theorem Preserved.refl (s : State) : Preserved s s :=
+def Returned (im : Image) (entry u : State) (shared : Nat → Bool := fun _ => false) (cold := false) : Prop :=
+  Preserved entry u cold ∧ ReadOnly im entry u.bytes shared ∧ Caller im entry u ∧ u.x .x18 = entry.x .x18
+
+theorem Preserved.refl (s : State) (cold := false) : Preserved s s cold :=
   ⟨rfl, rfl, fun _ _ => rfl, fun _ _ => rfl⟩
 
-theorem Preserved.trans {a b c : State} (h1 : Preserved a b) (h2 : Preserved b c) : Preserved a c :=
+theorem Preserved.trans {cold} {a b c : State} (h1 : Preserved a b cold) (h2 : Preserved b c cold) : Preserved a c cold :=
   ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1,
    fun r hr => (h2.2.2.1 r hr).trans (h1.2.2.1 r hr),
    fun r hr => (h2.2.2.2 r hr).trans (h1.2.2.2 r hr)⟩
 
-theorem Returned.refl (im : Image) (s : State) (shared : Nat → Bool := fun _ => false) :
-    Returned im s s shared :=
-  ⟨Preserved.refl s, fun _ _ _ _ _ _ _ => rfl, fun _ _ _ => ⟨rfl, id⟩, rfl⟩
+theorem Returned.refl (im : Image) (s : State) (shared : Nat → Bool := fun _ => false) (cold := false) :
+    Returned im s s shared cold :=
+  ⟨Preserved.refl s cold, fun _ _ _ _ _ _ _ => rfl, fun _ _ _ => ⟨rfl, id⟩, rfl⟩
 
-theorem Returned.trans {im : Image} {a b c : State} {shared}
-    (h1 : Returned im a b shared) (h2 : Returned im b c shared) :
-    Returned im a c shared := by
+theorem Returned.trans {im : Image} {a b c : State} {shared cold}
+    (h1 : Returned im a b shared cold) (h2 : Returned im b c shared cold) :
+    Returned im a c shared cold := by
   refine ⟨h1.1.trans h2.1, fun r hr wr i lo hi f => (h2.2.1 r hr wr i lo hi f).trans (h1.2.1 r hr wr i lo hi f), ?_, h2.2.2.2.trans h1.2.2.2⟩
   intro i lo hi
   have h1' := h1.2.2.1 i lo hi
@@ -235,8 +239,8 @@ theorem ReadOnly.trans {u : State} {shared} (a : ReadOnly im e s.bytes shared)
     (b : ReadOnly im s u.bytes shared) : ReadOnly im e u.bytes shared :=
   fun r hr wr i lo hi h => (b r hr wr i lo hi h).trans (a r hr wr i lo hi h)
 
-theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
-    (post : Returned im (callState s addr) u im.shared) : Holds im e ν (afterCall a) (resume u) := by
+theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u cold}
+    (post : Returned im (callState s addr) u im.shared cold) : Holds im e ν (afterCall a cold) (resume u) := by
   obtain ⟨⟨sp,_,xs,vs⟩,ro,caller,platform⟩ := post
   change u.sp = s.sp at sp
   have dep := h.depth
@@ -248,7 +252,7 @@ theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
     simp only [afterCall]
     split
     · rename_i mem
-      have ne : r ≠ .x30 := by rintro rfl; simp [savedX] at mem
+      have ne : r ≠ .x30 := by rintro rfl; cases cold <;> simp [abiX,savedX,coldX] at mem
       have eq : (resume u).read r = s.read r := by simp [resume,State.read,hr,xs r mem,callState,State.put,ne]
       rw [eq]
       exact h.reg r hr
@@ -416,18 +420,18 @@ def edgesCore (p : Arm64Policy) (code : Array Arm64Insn) (pc : Nat) (a₀ : Abs)
     guard (0 ≤ (pc : Int) + d)
     return (((pc : Int)+d).toNat, b)
   match i with
-  | .ret => guard (balanced a); return []
+  | .ret => guard (balanced a p.cold); return []
   | .brk k => guard (k ≠ proofTrap); return [] -- terminal: no fall-through edge
   | .bl name =>
-    guard (∃ q ∈ p.targets, q.name = name ∧ Borrow p a q)
-    return [(pc+1,afterCall a)]
+    guard (∃ q ∈ p.targets, q.name = name ∧ q.cold = coldTarget p.targets name ∧ Borrow p a q)
+    return [(pc+1,afterCall a (coldTarget p.targets name))]
   | .b k =>
     let dst := (pc : Int) + k.toInt
     guard (0 ≤ dst)
     let target := dst.toNat
     if (p.stop != 0 && (target < p.start || p.stop ≤ target)) ||
-        (target == p.start && decide (balanced a) && decide (∃ q ∈ p.targets, q.start = target ∧ Borrow p a q)) then
-      guard (balanced a ∧ ∃ q ∈ p.targets, q.start = target ∧ Borrow p a q)
+        (target == p.start && decide (balanced a p.cold) && decide (∃ q ∈ p.targets, q.start = target ∧ Borrow p a q)) then
+      guard (balanced a p.cold ∧ ∃ q ∈ p.targets, q.start = target ∧ q.cold = p.cold ∧ Borrow p a q)
       return []
     return [(target, a)]
   | .bCond c k =>
@@ -464,12 +468,12 @@ def inspect (p : Arm64Policy) (code : Array Arm64Insn) (n : Node) : Option (List
   guard (i.valid && (p.stop == 0 || (p.start ≤ n.1 && n.1 < p.stop)))
   edges p code n.1 n.2 i
 
-def Backed (a : Abs) : Prop :=
-  (∀ r ∈ Arm64Reg.x30 :: savedX, a.reg r = .ref r.entryId ∨
+def Backed (a : Abs) (cold := false) : Prop :=
+  (∀ r ∈ Arm64Reg.x30 :: abiX cold, a.reg r = .ref r.entryId ∨
     ∃ uv ∈ a.pairs, r = uv.1 ∨ r = uv.2) ∧
-  (∀ uv ∈ a.pairs, uv.1 ∈ Arm64Reg.xzr :: .x30 :: savedX ∧ uv.2 ∈ Arm64Reg.xzr :: .x30 :: savedX)
+  (∀ uv ∈ a.pairs, uv.1 ∈ Arm64Reg.xzr :: .x30 :: abiX cold ∧ uv.2 ∈ Arm64Reg.xzr :: .x30 :: abiX cold)
 
-instance (a : Abs) : Decidable (Backed a) := by unfold Backed; infer_instance
+instance (a : Abs) (cold : Bool) : Decidable (Backed a cold) := by unfold Backed; infer_instance
 
 /-- Even between the prologue and epilogue, every protected GPR is
     pristine or has its entry value saved in the active physical frame. -/
@@ -480,19 +484,19 @@ def FrameSafe (e s : State) : Prop :=
     ∀ r ∈ Arm64Reg.x30 :: savedX, s.read r = e.read r ∨
       ∃ uv ∈ pairs, r = uv.1 ∨ r = uv.2
 
-theorem Preserved.read_saved {e0 e : State} (hp : Preserved e0 e) {r : R}
-    (hr : r ∈ Arm64Reg.xzr :: .x30 :: savedX) : e.read r = e0.read r := by
+theorem Preserved.read_saved {e0 e : State} {cold : Bool} (hp : Preserved e0 e cold) {r : R}
+    (hr : r ∈ Arm64Reg.xzr :: .x30 :: abiX cold) : e.read r = e0.read r := by
   simp only [List.mem_cons] at hr
   rcases hr with rfl | rfl | hs
   · rfl
   · simpa [State.read] using hp.2.1
-  · have hsp : r ≠ .sp := by rintro rfl; simp [savedX] at hs
-    have hzr : r ≠ .xzr := by rintro rfl; simp [savedX] at hs
+  · have hsp : r ≠ .sp := by rintro rfl; cases cold <;> simp [abiX,savedX,coldX] at hs
+    have hzr : r ≠ .xzr := by rintro rfl; cases cold <;> simp [abiX,savedX,coldX] at hs
     simpa [State.read, hsp, hzr] using hp.2.2.1 r hs
 
-theorem Saved.of_preserved {e0 e : State} {f : Nat → UInt8} {pos pairs}
-    (hp : Preserved e0 e)
-    (hdom : ∀ uv ∈ pairs, uv.1 ∈ Arm64Reg.xzr :: .x30 :: savedX ∧ uv.2 ∈ Arm64Reg.xzr :: .x30 :: savedX)
+theorem Saved.of_preserved {e0 e : State} {cold : Bool} {f : Nat → UInt8} {pos pairs}
+    (hp : Preserved e0 e cold)
+    (hdom : ∀ uv ∈ pairs, uv.1 ∈ Arm64Reg.xzr :: .x30 :: abiX cold ∧ uv.2 ∈ Arm64Reg.xzr :: .x30 :: abiX cold)
     (h : Saved e f pos pairs) : Saved e0 f pos pairs := by
   induction pairs generalizing pos with
   | nil => trivial
@@ -503,23 +507,27 @@ theorem Saved.of_preserved {e0 e : State} {f : Nat → UInt8} {pos pairs}
     rw [← hp.read_saved h1.1, ← hp.read_saved h1.2]
     exact h.1
 
-theorem Holds.frameSafe_from {e0 : State} (hp : Preserved e0 e)
-    (h : Holds im e ν a s) (backed : Backed a) : FrameSafe e0 s := by
+theorem Holds.frameSafe_from {e0 : State} {cold : Bool} (hp : Preserved e0 e cold)
+    (h : Holds im e ν a s) (backed : Backed a cold) : FrameSafe e0 s := by
   refine ⟨fun r hr => (h.vec r hr).trans (hp.2.2.2 r hr), a.locals, a.pairs,
     h.depth.trans (congrArg BitVec.toNat hp.1), Saved.of_preserved hp backed.2 h.saved, ?_⟩
   intro r hr
   have sp : r ≠ .sp := by rintro rfl; simp [savedX] at hr
-  exact (backed.1 r hr).imp_left fun eq =>
-    (h.pristine sp eq).trans (hp.read_saved (by simp [hr]))
+  have member : r ∈ Arm64Reg.x30 :: abiX cold := by
+    rcases List.mem_cons.mp hr with rfl | hr
+    · simp
+    · exact List.mem_cons_of_mem _ (saved_abiX cold hr)
+  exact (backed.1 r member).imp_left fun eq =>
+    (h.pristine sp eq).trans (hp.read_saved (List.mem_cons_of_mem _ member))
 
-theorem Holds.frameSafe (h : Holds im e ν a s) (backed : Backed a) : FrameSafe e s :=
-  h.frameSafe_from (Preserved.refl e) backed
+theorem Holds.frameSafe {cold : Bool} (h : Holds im e ν a s) (backed : Backed a cold) : FrameSafe e s :=
+  h.frameSafe_from (Preserved.refl e cold) backed
 
 /-- The table is inductive: it covers the entry and every successor of each of
     its assertions. How inference found it is irrelevant. -/
 def closed (p : Arm64Policy) (code : Array Arm64Insn) (g : Graph) : Bool :=
   covers g (p.start,{}) && g.pcs.all fun pc => (states g pc).all fun f =>
-    decide (Backed f.1) && match inspect p code (pc,f.1) with
+    decide (Backed f.1 p.cold) && match inspect p code (pc,f.1) with
       | none => false
       | some next => next.all (covers g)
 
@@ -880,7 +888,7 @@ def zeroedPrologue (p : Arm64Policy) (code : Array Arm64Insn) : Bool := Id.run d
   if let some (.addImm false .w64 .x29 .sp k) := code[pc]? then
     if k == 0 then pc := pc+1
   let some (.addImm true .w64 .sp .sp frame) := code[pc]? | return false
-  pc := pc+1
+  pc := pc+1 + (if p.cold then Cold.count else 0)
   for (off,size) in p.arrays do
     if off % wordBytes != 0 || size == 0 || off + size > frame.toNat then return false
     for i in [:(size + wordBytes - 1) / wordBytes] do
@@ -904,7 +912,8 @@ def checkArm64ConstTime (p : Arm64Policy) (code : Array Arm64Insn)
 
 def checkProc (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
   let safe := inferGraph p cert code
-  checkArm64Fuel p code && zeroedPrologue p code && (!p.requiresCT || checkArm64ConstTime p code safe) &&
+  checkArm64Fuel p code && (zeroedPrologue p code &&
+    (!p.cold || Cold.valid p code (fun pc => (states safe pc).map Prod.fst))) && (!p.requiresCT || checkArm64ConstTime p code safe) &&
     closed p code safe
 
 def arm64_certify (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=

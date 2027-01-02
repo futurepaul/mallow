@@ -341,7 +341,8 @@ theorem movsxRegIv_sound {maxRid globals s a env} (hs : Satisfies maxRid globals
   · simpa only [beq_iff_eq] using
       (writeBits_contains dw (s.regs.get dst) (signExtendBits sw (s.regs.get src))).1
 
-def returnPost (a post : AbsState) : RetBound → AbsState
+def returnPost (a post : AbsState) (bound : RetBound) : AbsState :=
+  match bound.fact with
   | .none => post
   | .atMost k => { post with intervals := (post.regVals .rax, ⟨0, k⟩) :: post.intervals }
   | .below r => { post with diffs := ⟨post.regVals .rax, a.regVals r, 1⟩ :: post.diffs }
@@ -351,7 +352,8 @@ theorem returnPost_sound {maxRid globals s a env t post env' bound}
     (hp : Satisfies maxRid globals t post env') (old : ∀ v, v < a.nextVal → env' v = env v)
     (ok : RetBound.accepts s.regs (t.regs.get .rax) bound = true) :
     Satisfies maxRid globals t (returnPost a post bound) env' := by
-  cases bound with
+  obtain ⟨fact,cold⟩ := bound
+  cases fact with
   | none => exact hp
   | atMost k =>
     refine { hp with intervals := fun p h => ?_ }

@@ -347,8 +347,8 @@ def passed (n : Nat) (first := incoming) : List H :=
   simp [passed]
   omega
 
-def afterCall (a : Sym) (k : Nat) : Sym :=
-  {reg := fun d => if d = .rax then some (.reply k) else if d ∈ Reg.saved then a.reg d else none,
+def afterCall (a : Sym) (k : Nat) (bound : RetBound) : Sym :=
+  {reg := fun d => if d = .rax then some (.reply k) else if bound.clobbers d = false then a.reg d else none,
    slot := a.slot}
 
 abbrev Out := Transfer Op Sym
@@ -512,9 +512,9 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
       0 < ts.size && ts.size ≤ 4096)
     let x ← a.reg idx
     return .switch x (some d) ts.toList ((a.forget.put scratch none).put base none)
-  | .callSafe name _ _ false _ =>
+  | .callSafe name _ _ false bound =>
     guard (req.2 ≤ 256)
-    return .effect (.call name) (← (passed req.2 0).mapM a.read) (pc+1) (afterCall a req.1)
+    return .effect (.call name) (← (passed req.2 0).mapM a.read) (pc+1) (afterCall a req.1 bound)
   | .tailCallTable idx scratch base d ts _ _ =>
     guard (idx != .rsp && scratch != .rsp && base != .rsp &&
       idx != scratch && idx != base && scratch != base &&
@@ -691,9 +691,9 @@ theorem Agrees.args (h : Agrees v r a s) {ns xs} (ok : List.mapM a.read ns = som
     simp [ih hy,h.read hx]
 
 theorem Agrees.after (h : Agrees v r a s) {k}
-    (keep : ∀ n ∈ Reg.saved, t.regs.get n = s.regs.get n)
+    {bound : RetBound} (keep : ∀ n, bound.clobbers n = false → t.regs.get n = s.regs.get n)
     (frame : ∀ j, slotWord t j = slotWord s j) (reply : t.regs.get .rax = r k) :
-    Agrees v r (afterCall a k) t := by
+    Agrees v r (afterCall a k bound) t := by
   refine ⟨?_,fun {j _} hx => (frame j).trans (h.slot hx),by simp [afterCall]⟩
   intro n x hx
   simp only [afterCall] at hx
@@ -703,6 +703,30 @@ theorem Agrees.after (h : Agrees v r a s) {k}
   · rename_i hn
     exact (keep n hn).trans (h.reg hx)
   · contradiction
+
+def coldBank (s : MachineState) : Core.ColdFrame.Bank :=
+  fun j => (s.vregs (Fin.ofNat 32 (j+1))).truncate 64
+
+/-- Combine the local callee's return proof with the scalar projection of
+    its corresponding ELF instructions. Lane j represents XMM(j+1). -/
+theorem Agrees.afterCold (h : Agrees v r a s) {k m elf plan} {b : WireMachProc}
+    (file : ProcCorrespondence m elf plan b) (cold : b.result.cold = true)
+    (localProc : b.exported = false) (caller : ProcBundle) (mapping : RegionMap)
+    (entry : t.entry = s.regs) (clean : returnsCleanly (b.toBundle m) t)
+    (reply : t.regs.get .rax = r k) {pc size pushes exit slots}
+    (shape : Cold.layout b.insns = some (pc,size,pushes))
+    (run : Core.ColdFrame.Reach (Cold.row b.insns size pc) 0 (coldBank s) exit ⟨coldBank t,slots⟩)
+    (ret : b.insns[exit]? = some .ret) :
+    Agrees v r (afterCall a k b.result) (resume caller s mapping t) ∧
+    ∀ j < Cold.count, coldBank (resume caller s mapping t) j = coldBank s j := by
+  obtain ⟨_,_,_,_,_,_,_,valid,_⟩ := file
+  refine ⟨h.after ?_ (fun _ => rfl) reply,Cold.restores_xmm (valid cold) shape run
+    (by simp [Cold.row,ret,Cold.action])⟩
+  intro n hn
+  change (t.regs.set .rsp (s.regs.get .rsp)).get n = _
+  rw [resume_regs clean entry]
+  change (if (if b.exported then RetBound.none else b.result).clobbers n then _ else _) = _
+  simp [localProc,hn]
 
 theorem choose_ok {f : Cond → E} (h : Agrees v r a s) (hf : a.cc = some f)
     {w c x y u z} (hw : wide w) (hx : a.reg u = some x) (hy : a.reg z = some y) :
@@ -792,13 +816,13 @@ theorem vecArgs_ok {m xs} (h : Agrees v r a s) (args : vecArgs a m = some xs) :
   · simp [vecAddress,evalMemAddr,hg,hb,hi,lit,Term.eval,h.reg hx,h.reg hj]
 
 theorem Agrees.vecSpill (h : Agrees v r a s) {m : VecMem} (frame : m.inFrame s.mem.spDelta) :
-    Agrees v r (vecSpill a m) {s with pc := s.pc+1, vecCount := s.vecCount+1, slots := fun k => if m.disjoint s.mem.spDelta k then s.slots k else none} := by
+    Agrees v r (vecSpill a m) {s with pc := s.pc+1, vecCount := s.vecCount+1, slots := s.vecStoreSlot m} := by
   refine ⟨h.reg,?_,h.flags⟩
   intro j x hx
   simp [X86.Cfg.vecSpill,VecMem.disjoint] at hx
   have old := h.slot hx.2
   simp [VecMem.inFrame] at frame
-  simp only [slotWord,VecMem.disjoint,decide_eq_true_eq] at old ⊢
+  simp only [slotWord,MachineState.vecStoreSlot,VecMem.disjoint,decide_eq_true_eq] at old ⊢
   split <;> rename_i hj <;> simp only [hj,↓reduceIte] at old <;> split <;> first | exact old | omega
 
 /-- Active lanes may update regions, and suppressed lanes may zero vector
@@ -850,8 +874,7 @@ theorem lift_ok {i req tr pc}
     cases run
     refine ⟨by simp [model,observe,h.args hx,hn],rfl,fun reply => h.after ?_ (fun _ => rfl) reply⟩
     intro n hn
-    have saved : n.isCallerSaved = false := by cases n <;> first | rfl | simp [Reg.saved] at hn
-    simp [saved]
+    simp [hn]
   case jcc c j =>
     simp [lift,Option.bind_eq_some_iff] at ok
     obtain ⟨f,hf,rfl⟩ := ok

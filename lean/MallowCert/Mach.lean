@@ -722,6 +722,12 @@ def Address.valid (a : Address) : Bool :=
   (a.index.isSome || a.scale == 1) &&
   if a.globalRid.isSome then a.base.isNone && a.index.isNone else a.base.isSome
 
+/-- Only direct, aligned qwords are admitted for private MOVSD saves.
+    The certificate reader additionally checks the entire save sequence. -/
+def Address.scalarSlot (a : Address) : Bool :=
+  a.base == some .rsp && a.index.isNone && a.scale == 1 && a.globalRid.isNone &&
+    a.disp ≥ 0 && a.disp < 4096 && a.disp % 8 == 0
+
 def VecWidth.bytes : VecWidth → UInt8
   | .w128 => 16 | .w256 => 32 | .w512 => 64
 
@@ -919,8 +925,8 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
     (base == .rax || base == .r10 || base == .r11) &&
     ts.size > 0 && ts.size ≤ 4096 &&
     args.size ≤ 6 && args.all CallArg.valid
-  | .vecLoad op a d m => m.addr.valid && (d.w == .w512 || d.vex || op.evexOK) && op.valid a d.w m.bytes
-  | .vecStore op a s m => m.addr.valid && (s.w == .w512 || s.vex || op == .vmovups || op == .vmovaps) && op.valid a s.w m.bytes
+  | .vecLoad op a d m => (m.addr.valid || (op == .movsd && m.addr.scalarSlot)) && (d.w == .w512 || d.vex || op.evexOK) && op.valid a d.w m.bytes
+  | .vecStore op a s m => (m.addr.valid || (op == .movsd && m.addr.scalarSlot)) && (s.w == .w512 || s.vex || op == .vmovups || op == .vmovaps) && op.valid a s.w m.bytes
   | .gprToVec op d _ w => d.vex && d.w == .w128 && match op with
     | .cvtsi2ss | .cvtsi2sd => w.wide
     | .movd | .vmovd => w == .w32
@@ -1279,9 +1285,12 @@ def MachInsn.scalarResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : O
   | .vecPure (.rrr op d l r) => Mach.sseTransfer bank (← Mach.scalarVex op) d l r true
   | .vecLoad op _ d m =>
     guard (op == .movss || op == .movsd || op == .vmovss || op == .vmovsd)
-    let addr := evalMemAddr s.regs s.mem m.toMem.addr
-    let (_, region) ← findValidRegion s.mem addr m.bytes.toNat false maxRid
-    let bits := loadBytesFromRegion region (addr.toNat - region.base.toNat) m.bytes.toNat
+    let bits ← if m.toMem.stack then
+        s.slots (s.mem.spDelta + m.toMem.addr.disp)
+      else do
+        let addr := evalMemAddr s.regs s.mem m.toMem.addr
+        let (_, region) ← findValidRegion s.mem addr m.bytes.toNat false maxRid
+        pure (loadBytesFromRegion region (addr.toNat - region.base.toNat) m.bytes.toNat)
     let upper := if op == .movss || op == .movsd then bank d.index &&& ~~~(0xffffffffffffffffffffffffffffffff#512) else 0
     return Mach.scalarLane bank d upper (m.bytes == 8) bits.toNat.toUInt64
   | .vecStore op _ r _ =>

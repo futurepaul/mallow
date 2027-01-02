@@ -317,7 +317,7 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
             else
               let clobberPost :=
                 Reg.all.foldl (fun st r =>
-                  if r.isCallerSaved then st.writeFresh r Interval.full Tnum.unknown .scalar false
+                  if bound.clobbers r then st.writeFresh r Interval.full Tnum.unknown .scalar false
                   else st) { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io argChecks, pending := callPending abs io argChecks }
               checkNext (pc + 1) (returnPost abs clobberPost bound) fallRen
         | .tailCallTable idx scratch base _ targets _ argChecks =>
@@ -503,7 +503,7 @@ private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) 
   | .sarx w dst src count => write dst (shift w dst src count (aluRegIv w))
   | .callSafe _ io args _ bound =>
       refresh <| returnPost abs (Reg.all.foldl (fun st r =>
-        if r.isCallerSaved then st.writeFresh r Interval.full Tnum.unknown .scalar false else st)
+        if bound.clobbers r then st.writeFresh r Interval.full Tnum.unknown .scalar false else st)
         { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io args, pending := callPending abs io args }) bound
   | .ioSubmit r => do
       let rid ← owned r
@@ -681,14 +681,15 @@ def fuelRestore (prog : Array Insn) (pc : Nat) : Nat → Bool
   | k+1 => match prog[pc]? with
     | some .ret => true
     | some (.adjRsp _) => fuelRestore prog (pc+1) k
-    | some (.stackLoad r 0 true) => r.isCallerSaved == false && fuelRestore prog (pc+1) k
+    | some (.vecLoad _ m) => m.stack && fuelRestore prog (pc+1) k
+    | some (.stackLoad r 0 true) => r != .rax && r != .rsp && fuelRestore prog (pc+1) k
     | _ => false
 
 def fuelGuard (prog : Array Insn) (pc : Nat) : Bool :=
   match prog[pc-2]?, prog[pc-1]? with
   | some (.cmpImm .w64 .rbp 0), some (.jcc .eq exitPc) =>
     decide (pc < exitPc) && decide (prog[exitPc]? = some (.movImm .w32 .rax 0)) &&
-      fuelRestore prog (exitPc+1) 8
+      fuelRestore prog (exitPc+1) 32
   | _, _ => false
 
 def fuelCall : Insn → Bool

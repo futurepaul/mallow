@@ -240,7 +240,7 @@ priv fn parse_module_items(mut p: Parser) {
             parse_global_decl(mut p, true)
         } else if k is .KwProc | .KwInline | .KwExport | .KwIo | .KwGpu | .KwUnsafe {
             parse_proc_decl(mut p)
-        } else if k is .Ident && (peek_text(p) == "entry" || peek_text(p) == "init" || peek_text(p) == "bounded") {
+        } else if k is .Ident && (peek_text(p) == "entry" || peek_text(p) == "init" || peek_text(p) == "bounded" || peek_text(p) == "cold") {
             parse_proc_decl(mut p)
         } else {
             let sp = peek_span(p)
@@ -539,7 +539,10 @@ priv fn parse_extern_proc_decl(mut p: Parser) {
     let is_unsafe = false
     while !at_eof(p) {
         let k = peek_kind(p)
-        if k is .KwIo {
+        if k is .Ident && peek_text(p) == "cold" {
+            push_diag(mut p, mallow.diag.Diag.at("E0102", peek_span(p), "cold requires an internal safe procedure"))
+            p.pos += 1
+        } else if k is .KwIo {
             is_io = true
             p.pos += 1
         } else if k is .KwUnsafe {
@@ -783,6 +786,7 @@ priv fn parse_proc_decl(mut p: Parser) {
     let start_sp = peek_span(p)
     let is_export = false
     let fuel: Option<str> = .None
+    let cold = false
     let is_inline = false
     let is_io = false
     let is_gpu = false
@@ -792,6 +796,10 @@ priv fn parse_proc_decl(mut p: Parser) {
         let k = peek_kind(p)
         if k is .KwExport {
             is_export = true
+            p.pos += 1
+        } else if k is .Ident && peek_text(p) == "cold" {
+            if cold { push_diag(mut p, mallow.diag.Diag.at("E0102", peek_span(p), "duplicate cold modifier")) }
+            cold = true
             p.pos += 1
         } else if k is .Ident && peek_text(p) == "bounded" {
             if fuel.is_some() { p.diags.push(mallow.diag.Diag.at("E0102", peek_span(p), "duplicate bounded modifier")) }
@@ -818,6 +826,11 @@ priv fn parse_proc_decl(mut p: Parser) {
         }
     }
 
+    if cold && peek_kind(p) is .KwExtern {
+        push_diag(mut p, mallow.diag.Diag.at("E0102", start_sp, "cold requires an internal safe procedure"))
+        parse_extern_proc_decl(mut p)
+        return
+    }
     let _ = expect(mut p, .KwProc, "'proc'")
     let name = expect_ident(mut p, "procedure name")
 
@@ -833,6 +846,9 @@ priv fn parse_proc_decl(mut p: Parser) {
         .Safe
     }
 
+    if cold && (is_export || !(kind is .Safe)) {
+        push_diag(mut p, mallow.diag.Diag.at("E0102", start_sp, "cold requires an internal safe procedure"))
+    }
     if fuel.is_some() && !(kind is .Safe) {
         p.diags.push(mallow.diag.Diag.at("E0102", start_sp, "bounded requires a safe non-inline procedure"))
     }
@@ -848,6 +864,7 @@ priv fn parse_proc_decl(mut p: Parser) {
     let sig = parse_proc_signature(mut p, false, is_unsafe, is_inline && !is_unsafe && !is_gpu, is_entry, allow_guarded)
     let body = parse_block(mut p)
     p.module.procs.push(ProcDecl {
+        cold
         fuel
         no_spill: sig.no_spill
         no_bounds_checks: sig.no_bounds_checks

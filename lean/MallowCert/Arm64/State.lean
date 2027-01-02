@@ -58,16 +58,22 @@ theorem nonzero_divisor {im : Image} {s t : State} {op : Alu} {w d n m}
   rcases div with rfl | rfl <;> simp [step, guard, Option.bind_eq_some_iff] at h <;> exact h.2.1
 
 def savedX : List Arm64Reg := [.x19,.x20,.x21,.x22,.x23,.x24,.x25,.x26,.x27,.x28,.x29]
+def coldX : List Arm64Reg := [.x1,.x2,.x3,.x4,.x5,.x6,.x7,.x8,.x9,.x10,.x11,.x12,.x13,.x14]
+def abiX (cold : Bool) := if cold then savedX ++ coldX else savedX
+
+theorem saved_abiX {r} (cold : Bool) (hr : r ∈ savedX) : r ∈ abiX cold := by
+  cases cold <;> simp [abiX, hr]
+
 def savedV : List Arm64VReg := [.v8,.v9,.v10,.v11,.v12,.v13,.v14,.v15]
 
 /-- AAPCS64 preserves only the low halves of v8..v15. x18 is reserved
     for the platform on Darwin and may not be borrowed even temporarily. -/
-def Preserved (entry s : State) : Prop :=
+def Preserved (entry s : State) (cold := false) : Prop :=
   s.sp = entry.sp ∧ s.x .x30 = entry.x .x30 ∧
-  (∀ r ∈ savedX, s.x r = entry.x r) ∧
+  (∀ r ∈ abiX cold, s.x r = entry.x r) ∧
   (∀ r ∈ savedV, (s.v r).truncate 64 = (entry.v r).truncate 64)
 
-instance (entry s : State) : Decidable (Preserved entry s) := by
+instance (entry s : State) (cold : Bool) : Decidable (Preserved entry s cold) := by
   unfold Preserved
   infer_instance
 
@@ -387,6 +393,7 @@ structure PtrGrant where
     the entry SP and natural widths. ELF pads each to eight bytes, while
     Darwin packs them, so the checker assumes no alignment here. -/
 structure ProcGrant where
+  cold : Bool := false
   name : String
   exported : Bool
   stackBytes : Nat
@@ -403,6 +410,7 @@ structure ProcGrant where
   deriving DecidableEq
 
 structure Arm64Policy where
+  cold : Bool := false
   hermetic : Bool := false
   targets : List ProcGrant := []
   start : Nat := 0
@@ -421,7 +429,7 @@ structure Arm64Policy where
   bounds : Nat → Interval × Tnum := fun _ => (.full, .unknown)
 
 def Arm64Policy.forProc (p : Arm64Policy) (q : ProcGrant) : Arm64Policy :=
-  {hermetic := p.hermetic, name := q.name, predicates := q.predicates, start := q.start, stop := q.stop, stackBytes := q.stackBytes,
+  {cold := q.cold, hermetic := p.hermetic, name := q.name, predicates := q.predicates, start := q.start, stop := q.stop, stackBytes := q.stackBytes,
    privMask := q.privMask, constTime := q.constTime, fuelReg := q.fuelReg,
    slices := q.slices, ptrs := q.ptrs, args := q.args, arrays := q.arrays, globals := p.globals, targets := p.targets}
 

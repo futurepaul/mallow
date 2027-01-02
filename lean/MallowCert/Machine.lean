@@ -484,13 +484,27 @@ inductive AssertFact where
 
 /-- A local call summary refers to the *incoming* register file. The
     module checker discharges it at every return, and forbids summaries on imports. -/
-inductive RetBound where
+inductive RetFact where
   | none
   | atMost (limit : BitVec 64)
   | below (arg : Reg)
   deriving DecidableEq, Repr, BEq, Inhabited
 
-def RetBound.accepts (entry : RegFile) (result : BitVec 64) : RetBound → Bool
+structure RetBound where
+  fact : RetFact
+  cold : Bool := false
+  deriving DecidableEq, Repr, BEq, Inhabited
+
+def RetBound.none : RetBound := { fact := .none }
+def RetBound.atMost (limit : BitVec 64) : RetBound := { fact := .atMost limit }
+def RetBound.below (arg : Reg) : RetBound := { fact := .below arg }
+
+/-- Private cold calls return a word in RAX. Argument setup precedes the call. -/
+def RetBound.clobbers (bound : RetBound) (r : Reg) : Bool :=
+  r.isCallerSaved && (r == .rax || !bound.cold)
+
+def RetBound.accepts (entry : RegFile) (result : BitVec 64) (b : RetBound) : Bool :=
+  match b.fact with
   | .none => true
   | .atMost k => decide (result ≤ k)
   | .below r => decide (result < entry.get r)
@@ -777,6 +791,21 @@ def VecMem.stackAligned (m : VecMem) (block : Nat) (sp : Int) : Bool :=
 
 def VecMem.disjoint (m : VecMem) (sp off : Int) : Bool :=
   decide (off + 8 ≤ sp + m.addr.disp ∨ sp + m.addr.disp + m.size.bytes ≤ off)
+
+/-- Qword vector stores carry the actual low lane. Overlapping typed
+    slots still lose their abstract value and capability in vecStorePost. -/
+def MachineState.vecStoreSlot (s : MachineState) (m : VecMem) (k : Int) : Option (BitVec 64) :=
+  if m.disjoint s.mem.spDelta k then s.slots k
+  else if m.size.bytes == 8 && k == s.mem.spDelta + m.addr.disp then
+    some ((s.vecOracle s.vecCount).data.truncate 64)
+  else none
+
+/-- Calls may replace every upper lane, including on a scalar cold call. -/
+def MachineState.callVectors (s : MachineState) (bound : RetBound) : VecBank := fun i =>
+  let out := (s.vecOracle s.vecCount).bank i
+  if bound.cold && 0 < i.val && i.val ≤ 15 then
+    (out &&& ~~~(0xffffffffffffffff#512)) ||| (s.vregs i &&& 0xffffffffffffffff#512)
+  else out
 
 /-- The vector payload is unconstrained, but the exact access must succeed. -/
 def vecReadable (s : MachineState) (maxRid : Nat) (aligned : Bool) (m : VecMem) : Bool :=
@@ -1136,7 +1165,7 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
           let post := { s with pc := s.pc+1, vecCount := s.vecCount+1 }
           if m.stack then
             if m.inFrame s.mem.spDelta && (!aligned || m.stackAligned s.stackBlock s.mem.spDelta) then
-              .next { post with slots := fun k => if m.disjoint s.mem.spDelta k then s.slots k else none }
+              .next { post with slots := s.vecStoreSlot m }
             else .fault
           else
             let addr := evalMemAddr s.regs s.mem m.addr
@@ -1179,13 +1208,13 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
           if !argsOk then .fault
           else
             let clobber := s.callOracle s.callCount
-            let regs' : RegFile := ⟨fun r => if r.isCallerSaved then clobber r else s.regs.get r⟩
+            let regs' : RegFile := ⟨fun r => if bound.clobbers r then clobber r else s.regs.get r⟩
             -- Only the single-procedure model consults an oracle. A real
             -- internal return is shown to take the next branch in writeBack_preserves.
             if !bound.accepts s.regs (clobber .rax) then .trap else
             .next { s with pc := s.pc + 1, regs := regs', flags := {}, callCount := s.callCount + 1,
                            kregs := s.maskOracle s.callCount, ioCompleted := s.afterCall io argChecks,
-                           vregs := (s.vecOracle s.vecCount).bank, vecCount := s.vecCount+1 }
+                           vregs := s.callVectors bound, vecCount := s.vecCount+1 }
       | .tailCallTable idx scratch base _ targets _ argChecks =>
           if idx == .rsp || scratch == .rsp || base == .rsp ||
              idx == scratch || idx == base || scratch == base ||

@@ -3917,7 +3917,88 @@ test "arm64 CFG-TV checks private spills across calls in a loop and rejects regi
     }
 }
 
-test "arm64 CFG-TV scalar battery reports the enum guard on both ELF64 and Mach-O" {
+test "arm64 CFG-TV compares dense and sparse foreign enum guards on both ABIs" {
+    provide { mallow.verify.MwCert } {
+        for tags in ["A, B, C", "A = 3, B = 5, C = 9"] {
+            let c = mallow.ir.compile_to_ir("""
+                target arm64;
+                enum Kind: u8 { $tags }
+                export proc choose(k: Kind) -> u32 {
+                    match k { Kind.A => return 10; Kind.B => return 11; Kind.C => return 12; }
+                }
+                """, .None)
+            assert c.diags.is_empty()
+            let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new())
+            assert code.insns.any({ insn => insn is .Brk { k: 1 } })
+            for fmt in [Arm64Format.Elf64, .MachO64] {
+                let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+                assert cfg.checked_procs == 1 && cfg.skipped_procs == 0
+                check_arm64_artifact(policy, cert, bytes, cfg)?
+            }
+        }
+    }
+}
+
+test "arm64 CFG-TV preserves guard-only copies and elides proved checks on both ABIs" {
+    provide { mallow.verify.MwCert } {
+        for src in [
+            "export proc require_flag(flag: bool) { lease ok: bool = flag; check ok; }",
+            "export proc repeated(x: u64) { check x > 0; check static x > 0; check x > 0; }"
+        ] {
+            let c = mallow.ir.compile_to_ir("target arm64; $src", .None)
+            assert c.diags.is_empty()
+            if c.ir.procs[0].name == "require_flag" {
+                assert c.ir.procs[0].ops.any({ op => op is .Copy { .. } })
+            } else {
+                let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+                assert report.diags.is_empty() && report.procs[0].proved_assertions.len() == 1
+            }
+            for fmt in [Arm64Format.Elf64, .MachO64] {
+                let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+                assert cfg.checked_procs == 1 && cfg.skipped_procs == 0
+                check_arm64_artifact(policy, cert, bytes, cfg)?
+            }
+        }
+    }
+}
+
+test "arm64 CFG-TV rejects guard branch and trap mutations with fresh safety on both ABIs" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            export proc probe(x: u64) -> u64 { check (x > 0); return x; }
+            """, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 1 && cfg.skipped_procs == 0
+            check_arm64_artifact(policy, cert, bytes, cfg)?
+            for invert in [true, false] {
+                let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), fmt is .MachO64)
+                let changed = false
+                for i in 1..code.insns.len() {
+                    if code.insns[i] is .Brk { k: 1 } && code.insns[i-1] is .BCond { c: .Hi, delta } {
+                        if invert { code.insns[i-1] = .BCond { c: .Ls, delta } }
+                        else { code.insns[i] = .Ret }
+                        changed = true
+                        break
+                    }
+                }
+                assert changed
+                let bad = arm_matrix(code)?
+                let fresh = arm_certificate(bad)?
+                let file = arm_image(bad, fmt)?
+                assert file != bytes
+                assert mallow.verify.check_arm64_object_inproc(policy, fresh, file) is .Ok
+                let verdict = mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, fresh, file)
+                assert verdict is .Rejected
+                assert mallow.verify.mach_check_error(verdict).contains("ARM64 CFG-TV 'probe' block")
+            }
+        }
+    }
+}
+
+test "arm64 CFG-TV scalar battery compares the enum guard on both ELF64 and Mach-O" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let cases = [
             ("../examples/find_byte.mlw", 1u32),
@@ -3930,9 +4011,7 @@ test "arm64 CFG-TV scalar battery reports the enum guard on both ELF64 and Mach-
             assert c.diags.is_empty()
             for fmt in [Arm64Format.Elf64, .MachO64] {
                 let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
-                if item.0.ends_with("find_byte.mlw") {
-                    assert cfg.checked_procs == 0 && cfg.skipped == [("find_byte", "runtime guard")]
-                } else { assert cfg.checked_procs == item.1 && cfg.skipped_procs == 0 }
+                assert cfg.checked_procs == item.1 && cfg.skipped_procs == 0
                 let verdict = mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, bytes)
                 if !(verdict is .Ok) { std.sys.Stdio.eprintln(mallow.verify.mach_check_error(verdict)) }
                 assert verdict is .Ok

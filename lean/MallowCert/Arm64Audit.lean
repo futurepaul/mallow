@@ -106,6 +106,17 @@ theorem rejects_dropped_copy : updateLoop .add .x0 = false := by decide +kernel
 theorem rejects_bad_alu : updateLoop .sub .x8 = false := by decide +kernel
 example : updateLoop .add .x8 = true := by decide +kernel
 
+private def guarded (cc : Arm64Cond) (failure : Arm64Insn) :=
+  let ir : Cfg.Proc := ⟨[0],#[⟨[],[.const 1 0,.binop 2 (.flagsOf .hi) 0 1,.guard 2],.ret (some 0)⟩]⟩
+  checkArm64CfgTv ir #[.cmpImm .w64 .x0 0,.bCond cc 2,failure,.ret]
+    ⟨⟨0,4,#[⟨0,[(0,.reg .x0)]⟩],#[]⟩,[],[]⟩
+
+theorem accepts_guard : guarded .hi (.brk 1) = true := by decide +kernel
+theorem rejects_guard_nop : guarded .hi (.mov .w64 .x0 .x0) = false := by decide +kernel
+theorem rejects_guard_ret : guarded .hi .ret = false := by decide +kernel
+theorem rejects_guard_proof_trap : guarded .hi (.brk proofTrap) = false := by decide +kernel
+theorem rejects_inverted_guard : guarded .ls (.brk 1) = false := by decide +kernel
+
 private def oneSpill : Cfg.Cert :=
   ⟨⟨0,4,#[⟨0,[(0,.reg .x0),(1,.reg .x1)]⟩],#[some (.frameSlot 0)]⟩,[],[]⟩
 

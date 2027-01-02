@@ -152,11 +152,10 @@ priv fn cfg_reason(pr: mallow.ir.IrProc) -> (u8, str) {
             }
             .Call { .. } | .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .ArithFlags { .. } | .PoolTagCast { .. }
             | .Cast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. } | .Return { .. } => {}
-            .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
+            .CheckAssert { .. } | .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
             | .LoadPoolField { .. } | .StorePoolField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
             | .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
             | .LoadGlobalField { .. } | .StoreGlobalField { .. } => {}
-            .CheckAssert { is_static, .. } => if !is_static { return (CFG_TV_SKIP_GUARD, "runtime guard") }
             .SimdLoad { mnemonic: "ldr", bytes: 16, .. } | .SimdStore { mnemonic: "str", bytes: 16, .. }
             | .SimdPure { .. } => {}
             .InlineAsm { .. } => return (CFG_TV_SKIP_ASM, "inline assembly")
@@ -547,6 +546,7 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
         source.known = arm64_known_values(pr)
         needed = arm64_needed_values(source, Set.new())
     }
+    let elided: Option<Set<u64>> = .None
     let exits: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
     for i in 0..pr.edges.len() { exits[pr.edges[i].from.idx.to_u64()].push(i) }
     for bi in 0..pr.blocks.len() {
@@ -558,8 +558,26 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
         let returned: Option<Option<mallow.ir.ValId>> = .None
         let tail_table: Option<(u32, str, Vec<str>, Vec<mallow.ir.ValId>)> = .None
         for oi in b.op_start.to_u64()..end {
-            out.push_u32_le(if oi + 1 < end { code.op_pc[oi+1] } else { code.exit_pc[bi] })
+            let next_pc = if oi + 1 < end { code.op_pc[oi+1] } else { code.exit_pc[bi] }
+            out.push_u32_le(next_pc)
             let op = pr.ops[oi]
+            if op is .CheckAssert { cond, is_static: false } {
+                // An empty PC range alone cannot justify dropping a guard.
+                // Replay source proofs once for a possible assertion elision.
+                if code.op_pc[oi] == next_pc {
+                    if elided.is_none() {
+                        let source = mallow.ir.IrModule { target: pr.target, index: idx.clone(), procs: [pr.clone()] }
+                        elided = .Some(mallow.verify.assertion_elisions(source).get_cloned(pr.name) ?? Set.new())
+                    }
+                    if elided is .Some(dead) && dead.contains(oi) {
+                        out.push(CFG_TV_OP_NOP)
+                        continue
+                    }
+                }
+                out.push(CFG_TV_OP_GUARD)
+                out.push_u32_le(cond.idx * 2)
+                continue
+            }
             if op is .Const { dst, .. } | .Cast { dst, .. } && !needed.is_empty() && !needed[dst.idx.to_u64()]
                 && (cfg_vector(pr, dst) || (op is .Cast { src, .. } && cfg_vector(pr, src))) {
                 out.push(CFG_TV_OP_NOP)

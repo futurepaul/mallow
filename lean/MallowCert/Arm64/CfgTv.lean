@@ -699,6 +699,7 @@ def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) :
   | .ldp d n =>
     guard (d ≠ .sp ∧ n ≠ .sp)
     return .next (pc+1) ((a.reset.put d none).put n none)
+  | .brk k => guard (k = 1); return .trap
   | .ret => return .ret
   | _ => failure
 
@@ -781,7 +782,7 @@ def transitions (im : Image) (cert : Cert) (s : State) (i : Arm64Insn) (t : Stat
   | _ => step im s i = some t
 
 def silent : Arm64Insn → Prop
-  | .bl _ | .ret | .adrp .. | .addLo12 .. => False
+  | .bl _ | .brk _ | .ret | .adrp .. | .addLo12 .. => False
   | .mem _ _ n _ | .ldrQ _ n _ | .strQ _ n _ | .memF _ _ _ n _ => n = .sp
   | .fp _ _ (.unary .mov _) => True
   | .fp .. | .fcvtz .. | .fcmp .. => False
@@ -850,6 +851,8 @@ def model (im : Image) (cert : Cert) : MachineModel Op R State Sym Arm64Insn whe
   holds := Agrees im.base
   silent := silent
   returning := fun i => i matches .ret
+  trapping := fun i => i matches .brk 1
+  decTrapping := fun _ => inferInstance
   observe := observe im cert
   response := response im
 
@@ -1376,6 +1379,10 @@ theorem lift_ok {i req tr}
     simp [lift,guard,Option.bind_eq_some_iff] at ok
     obtain ⟨⟨hn,sep⟩,args,ha,rfl⟩ := ok
     exact ⟨by simp [model,observe,h.args ha,hn,sep],run.2.1.trans inc,fun hx => h.after run hx⟩
+  case brk k =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨rfl,rfl⟩ := ok
+    rfl
   case ret => simp [lift] at ok; subst tr; rfl
   all_goals simp [transitions,step,guard,Option.bind_eq_some_iff] at run
   case bitop =>

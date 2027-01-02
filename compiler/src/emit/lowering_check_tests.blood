@@ -1,0 +1,591 @@
+namespace mallow.emit
+
+priv fn lc_check_src(src: str, target: mallow.syntax.TargetArch) -> LoweringCheckReport {
+    let c = mallow.ir.compile_to_ir(src, .Some(target))
+    assert c.diags.is_empty()
+    let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+    assert v.diags.is_empty()
+    check_module_lowering(c.ir, v)
+}
+
+// Build a high-register-pressure loop with `extra` live loop-carried variables
+// alongside `pc` (which is pinned when `pin_pc` is true) and optional `no_spill`.
+priv fn pressure_loop_src(
+    target_decl: str,
+    extra: u64,
+    pin_pc: bool,
+    pin_all: bool,
+    no_spill: bool
+) -> str {
+    let decls: str = ""
+    let body: str = ""
+    let sum_expr: str = "pc"
+    for k in 0..extra {
+        let kw = if pin_all { "pin lease" } else { "lease" }
+        decls.push("  $kw v$k: u64 = seed + ${k + 1};\n")
+        body.push("    v$k = v$k ^ (b + ${k * 7 + 3});\n")
+        sum_expr.push(" + v$k")
+    }
+    let pc_kw = if pin_pc || pin_all { "pin lease" } else { "lease" }
+    let clause = if no_spill { " no_spill" } else { "" }
+    """
+    target $target_decl;
+    export proc hot_loop(buf: slice<u8>, seed: u64) -> u64$clause {
+      $pc_kw pc: u64 = 0;
+    $decls  while pc < buf.len {
+        lease b: u64 = u64(buf[pc]);
+    $body    pc += 1;
+      }
+      return $sum_expr;
+    }
+    """
+}
+
+test "lowering checker: pin lease keeps loop-carried variable in register under pressure on x86_64 and arm64" {
+    // x86-64: 12 allocatable GPRs -> 14 live GPRs forces spills, but `pin lease pc` stays in a GPR.
+    let src_x86 = pressure_loop_src("x86_64", 13, true, false, false)
+    let rep_x86 = lc_check_src(src_x86, .X86_64)
+    assert rep_x86.errors.is_empty()
+    assert !rep_x86.warnings.is_empty()
+    assert mallow.diag.has_code(rep_x86.warnings, "W0801")
+    // Verify `pc` itself NEVER spilled while unpinned peers took the spills.
+    assert !rep_x86.procs[0].spilled.any({ s => s.name == "pc" })
+    assert rep_x86.procs[0].loop_spill_count > 0
+
+    // ARM64: 24 allocatable GPRs -> 26+ live GPRs forces spills, but `pin lease pc` stays in a GPR.
+    let src_arm = pressure_loop_src("arm64", 26, true, false, false)
+    let rep_arm = lc_check_src(src_arm, .Arm64)
+    assert rep_arm.errors.is_empty()
+    assert mallow.diag.has_code(rep_arm.warnings, "W0801")
+    assert !rep_arm.procs[0].spilled.any({ s => s.name == "pc" })
+    assert rep_arm.procs[0].loop_spill_count > 0
+}
+
+test "lowering checker: E0801 hard error when pinned leases exceed physical registers or call-saved pool" {
+    // x86-64: 14 simultaneously pinned GPRs (> 12 available) -> E0801 with variable name, line, live count.
+    let over_x86 = pressure_loop_src("x86_64", 13, true, true, false)
+    let rx = lc_check_src(over_x86, .X86_64)
+    assert mallow.diag.has_code(rx.errors, "E0801")
+    assert rx.errors[0].message.contains("pinned variable") && rx.errors[0].message.contains("live GPRs")
+    assert rx.errors[0].line > 0
+
+    // ARM64: 27 simultaneously pinned GPRs (> 24 available) -> E0801.
+    let over_arm = pressure_loop_src("arm64", 26, true, true, false)
+    let ra = lc_check_src(over_arm, .Arm64)
+    assert mallow.diag.has_code(ra.errors, "E0801")
+    assert ra.errors[0].message.contains("pinned variable") && ra.errors[0].message.contains("live GPRs")
+
+    // Call clobbering all 6 callee-saved GPRs on x86-64 with 7 pinned values live across a non-inlined call -> E0801.
+    let call_pin_x86 = """
+        target x86_64;
+        proc leaf(x: u64) -> u64 { return x * 3 + 1; }
+        export proc pin_across_call(a: u64) -> u64 {
+          pin lease p0: u64 = a + 1;
+          pin lease p1: u64 = a + 2;
+          pin lease p2: u64 = a + 3;
+          pin lease p3: u64 = a + 4;
+          pin lease p4: u64 = a + 5;
+          pin lease p5: u64 = a + 6;
+          pin lease p6: u64 = a + 7;
+          lease r: u64 = leaf(a);
+          return r + p0 + p1 + p2 + p3 + p4 + p5 + p6;
+        }
+        """
+    let rc = lc_check_src(call_pin_x86, .X86_64)
+    assert mallow.diag.has_code(rc.errors, "E0801")
+    assert rc.errors[0].message.contains("callee-saved")
+
+    // Floating-point `pin lease` live across a call (0 callee-saved XMM regs) -> E0801.
+    let fp_pin_x86 = """
+        target x86_64;
+        proc leaf(x: u64) -> u64 { return x + 1; }
+        export proc pin_fp_call(x: f64, n: u64) -> f64 {
+          pin lease keep: f64 = x + x;
+          lease r: u64 = leaf(n);
+          if r == 0 { return x; }
+          return keep + x;
+        }
+        """
+    let rfp = lc_check_src(fp_pin_x86, .X86_64)
+    assert mallow.diag.has_code(rfp.errors, "E0801")
+    assert rfp.errors[0].message.contains("keep") && rfp.errors[0].message.contains("0 callee-saved FP regs")
+}
+
+test "lowering checker: no_spill (E0802) passes at 0 spills and fails on any spill across x86_64 and arm64" {
+    let clean = """
+        target x86_64, arm64;
+        export proc sum_clean(s: slice<u8>) -> u64 no_spill {
+          slot scratch: [u8; 16];
+          lease acc: u64 = 0;
+          for i in 0..s.len {
+            acc += u64(s[i]);
+          }
+          return acc + u64(scratch[0]);
+        }
+        """
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64] {
+        let ok = lc_check_src(clean, arch)
+        assert ok.errors.is_empty() && ok.warnings.is_empty()
+        assert ok.procs[0].spill_count == 0
+    }
+
+    let bad_x86 = pressure_loop_src("x86_64", 13, false, false, true)
+    let rx = lc_check_src(bad_x86, .X86_64)
+    assert mallow.diag.has_code(rx.errors, "E0802")
+    assert rx.errors[0].message.contains("no_spill proc 'hot_loop'")
+    // Should not also emit W0801 for a spill already rejected by E0802.
+    assert !mallow.diag.has_code(rx.warnings, "W0801")
+
+    let bad_arm = pressure_loop_src("arm64", 26, false, false, true)
+    let ra = lc_check_src(bad_arm, .Arm64)
+    assert mallow.diag.has_code(ra.errors, "E0802")
+    assert ra.errors[0].message.contains("no_spill proc 'hot_loop'")
+}
+
+test "lowering checker: no_bounds_checks (E0803) and loop runtime check warning (W0802)" {
+    let clean = """
+        target x86_64, arm64, wasm32;
+        export proc proved_sum(s: slice<u8>) -> u64 no_bounds_checks {
+          lease acc: u64 = 0;
+          for i in 0..s.len {
+            check i < s.len;
+            acc += u64(s[i]);
+          }
+          return acc;
+        }
+        """
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
+        let r = lc_check_src(clean, arch)
+        assert r.errors.is_empty() && r.warnings.is_empty()
+        assert r.procs[0].bounds_total == 2 && r.procs[0].bounds_elided == 2
+        assert r.procs[0].unelided.is_empty()
+    }
+
+    let bad_contract = """
+        target x86_64, arm64, wasm32;
+        export proc unproved_sum(s: slice<u8>, n: u64) -> u64 no_bounds_checks {
+          lease acc: u64 = 0;
+          for i in 0..n {
+            check i < s.len;
+            acc += u64(s[i]);
+          }
+          return acc;
+        }
+        """
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
+        let r = lc_check_src(bad_contract, arch)
+        assert mallow.diag.has_code(r.errors, "E0803")
+        assert r.errors[0].message.contains("i < s.len") && r.errors[0].message.contains("s[i]")
+        assert r.errors[0].line == 5
+        assert !mallow.diag.has_code(r.warnings, "W0802")
+    }
+
+    // Without `no_bounds_checks`, an unelided `check` inside a loop emits W0802, while outside a loop stays quiet.
+    let loop_warn = """
+        target x86_64, arm64;
+        export proc warn_loop(s: slice<u8>, n: u64) -> u64 {
+          lease acc: u64 = 0;
+          for i in 0..n {
+            check i < s.len;
+            acc += u64(s[i]);
+          }
+          return acc;
+        }
+        export proc quiet_outer(s: slice<u8>, i: u64) -> u8 {
+          check i < s.len;
+          return s[i];
+        }
+        """
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64] {
+        let r = lc_check_src(loop_warn, arch)
+        assert r.errors.is_empty()
+        assert r.warnings.len() == 1
+        assert r.warnings[0].code == "W0802"
+        assert r.warnings[0].message.contains("warn_loop") && r.warnings[0].message.contains("s[i]")
+    }
+}
+
+test "lowering checker: table match (E0804) and silent jump-table fallback (W0803)" {
+    // Valid dense `table match` lowers cleanly across x86_64, arm64, and wasm32.
+    let good = """
+        target x86_64, arm64, wasm32;
+        export proc dispatch(op: u64) -> u64 {
+          lease r: u64 = 0;
+          table match op {
+            0 => { r = 10; }
+            1 => { r = 20; }
+            2 => { r = 30; }
+            3 => { r = 40; }
+            _ => { r = 99; }
+          }
+          return r;
+        }
+        """
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
+        let r = lc_check_src(good, arch)
+        assert r.errors.is_empty() && r.warnings.is_empty()
+        assert r.procs[0].jump_table_spans == [4u64]
+    }
+
+    // E0804: too few cases (< 4).
+    let too_few = """
+        target x86_64;
+        export proc few(op: u64) -> u64 {
+          lease r: u64 = 0;
+          table match op {
+            0 => { r = 1; }
+            1 => { r = 2; }
+            _ => { r = 3; }
+          }
+          return r;
+        }
+        """
+    let rf = lc_check_src(too_few, .X86_64)
+    assert mallow.diag.has_code(rf.errors, "E0804")
+    assert rf.errors[0].message.contains("only 2 case(s)") && rf.errors[0].line == 4
+
+    // E0804: outlier arm pushes span > 4096.
+    let sparse_table = """
+        target x86_64, arm64;
+        export proc sparse_req(op: u64) -> u64 {
+          lease r: u64 = 0;
+          table match op {
+            0 => { r = 1; }
+            1 => { r = 2; }
+            2 => { r = 3; }
+            5000 => { r = 4; }
+            _ => { r = 5; }
+          }
+          return r;
+        }
+        """
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64] {
+        let rs = lc_check_src(sparse_table, arch)
+        assert mallow.diag.has_code(rs.errors, "E0804")
+        assert rs.errors[0].message.contains("5001") && rs.errors[0].message.contains("4096")
+    }
+
+    // E0804: GPU target does not support jump tables.
+    let gpu_table = """
+        target ptx;
+        gpu proc k(a: mut buffer<u32>) workgroup(64) {
+          lease tid: u64 = u64(global_id.x);
+          if tid < a.len {
+            lease v: u32 = a[tid];
+            lease out: u32 = 0;
+            table match v {
+              0 => { out = 1; }
+              1 => { out = 2; }
+              2 => { out = 3; }
+              3 => { out = 4; }
+              _ => { out = 5; }
+            }
+            a[tid] = out;
+          }
+        }
+        """
+    let rg = lc_check_src(gpu_table, .Ptx)
+    assert mallow.diag.has_code(rg.errors, "E0804")
+    assert rg.errors[0].message.contains("GPU target 'ptx'")
+
+    // E0804: enum scrutinee rejects `table match`.
+    let enum_table = """
+        target x86_64;
+        enum Tok: u8 { A = 0, B = 1, C = 2, D = 3 }
+        export proc et(t: Tok) -> u64 {
+          lease r: u64 = 0;
+          table match t {
+            Tok.A => { r = 1; }
+            Tok.B => { r = 2; }
+            Tok.C => { r = 3; }
+            Tok.D => { r = 4; }
+          }
+          return r;
+        }
+        """
+    let re = lc_check_src(enum_table, .X86_64)
+    assert mallow.diag.has_code(re.errors, "E0804")
+    assert re.errors[0].message.contains("enum 'Tok'")
+
+    // W0803: ordinary >= 4-case runtime integer match silently falls back on span > 4096; < 4 cases stays silent.
+    let fallback_warn = """
+        target x86_64, arm64;
+        export proc silent_fb(op: u64) -> u64 {
+          lease r: u64 = 0;
+          match op {
+            0 => { r = 1; }
+            1 => { r = 2; }
+            2 => { r = 3; }
+            9000 => { r = 4; }
+            _ => { r = 5; }
+          }
+          return r;
+        }
+        export proc small_ok(op: u64) -> u64 {
+          lease r: u64 = 0;
+          match op {
+            0 => { r = 1; }
+            9000 => { r = 2; }
+            _ => { r = 3; }
+          }
+          return r;
+        }
+        """
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64] {
+        let rfb = lc_check_src(fallback_warn, arch)
+        assert rfb.errors.is_empty()
+        assert rfb.warnings.len() == 1
+        assert rfb.warnings[0].code == "W0803"
+        assert rfb.warnings[0].message.contains("silent_fb") && rfb.warnings[0].message.contains("9001")
+    }
+}
+
+test "lowering checker: W0804 warns on small non-loop AVX2 leaf vzeroupper and stays silent on looped kernels" {
+    let src = """
+        target x86_64(+avx2);
+        export proc short_cmp(a: slice<u8>, b: slice<u8>) -> u32 {
+          if a.len < 32 || b.len < 32 { return 0; }
+          lease va: v256;
+          lease vb: v256;
+          vmovdqu va, [a.ptr + 0];
+          vmovdqu vb, [b.ptr + 0];
+          vpcmpeqb va, va, vb;
+          lease m: u32 = 0;
+          vpmovmskb m, va;
+          vzeroupper;
+          return m;
+        }
+        export proc looped_cmp(a: slice<u8>, b: slice<u8>) -> u32 {
+          lease m: u32 = 0;
+          if a.len != b.len || a.len < 32 { return 0; }
+          lease lim: u64 = a.len - 32;
+          lease va: v256;
+          lease vb: v256;
+          lease i: u64 = 0;
+          while i <= lim {
+            vmovdqu va, [a.ptr + i];
+            vmovdqu vb, [b.ptr + i];
+            vpcmpeqb va, va, vb;
+            vpmovmskb m, va;
+            i += 32;
+          }
+          vzeroupper;
+          return m;
+        }
+        """
+    let r = lc_check_src(src, .X86_64)
+    assert r.errors.is_empty()
+    assert r.warnings.len() == 1
+    assert r.warnings[0].code == "W0804"
+    assert r.warnings[0].message.contains("short_cmp") && r.warnings[0].message.contains("vzeroupper")
+    assert r.procs[0].vzeroupper_count == 1 && r.procs[1].vzeroupper_count == 1
+}
+
+test "lowering checker: mallow fmt round-trips pin lease, no_spill, no_bounds_checks, table match idempotently" {
+    let src = """
+        target x86_64, arm64;
+
+        export proc vm_fast(ops: slice<u64>) -> u64 no_spill no_bounds_checks {
+          pin lease pc: u64 = 0;
+          pin lease saved acc: u64 = 1;
+          lease table: u64 = 7;
+          lease pin: u64 = 3;
+          while pc < ops.len {
+            lease op: u64 = ops[pc];
+            table match op {
+              0 => {
+                acc += table;
+              }
+              1 => {
+                acc += pin;
+              }
+              2 => {
+                acc += 2;
+              }
+              3 => {
+                acc += 3;
+              }
+              _ => {
+                acc += 9;
+              }
+            }
+            pc += 1;
+          }
+          return acc;
+        }
+        """
+    let .Ok(fmt1) = mallow.syntax.format_source(src) else { assert false; return }
+    let .Ok(fmt2) = mallow.syntax.format_source(fmt1) else { assert false; return }
+    assert fmt1 == fmt2
+    assert fmt1.contains("no_spill no_bounds_checks")
+    assert fmt1.contains("pin lease pc: u64 = 0;")
+    assert fmt1.contains("pin lease saved acc: u64 = 1;")
+    assert fmt1.contains("lease table: u64 = 7;")
+    assert fmt1.contains("lease pin: u64 = 3;")
+    assert fmt1.contains("table match op {")
+
+    // Also verifies `vm_fast` compiles, passes lowering checker with 0 errors/warnings, and formats cleanly!
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64] {
+        let rep = lc_check_src(fmt1, arch)
+        assert rep.errors.is_empty() && rep.warnings.is_empty()
+        let line = format_lowering_proc_line(rep.procs[0])
+        assert line.contains("lowering: vm_fast (${arch.name()}): stack=")
+        assert line.contains("spills=0, loop_spills=0, bounds_elided=1/1, jump_tables=1(span=4), vzeroupper=0")
+    }
+}
+
+priv fn lc_run_cli(bin: str, args: Vec<str>, expected: u8) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("bash")
+    cmd.args = ["-c", "ulimit -v 2097152; exec timeout 30 \"$@\"", "lc-cli", bin.clone()]
+    for a in args { cmd.args.push(a.clone()) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => output
+        e => fail e
+    }
+    if out.status != (.Code { code: expected }) {
+        std.sys.Stdio.eprintln("CLI $args: ${out.status}\n${out.stdout}\n${out.stderr}")
+        assert false
+    }
+    out
+}
+
+@timeout(ms: 120000)
+test "lowering checker CLI: mallow check and mallow build enforce contracts, flags, reports, and live execution" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_lc_cli_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        let build = std.sys.command("env")
+        build.args = ["BLOOD_JOBS=2", "blood", "build", "--dev", "-o", bin.clone()]
+        let _ = std.sys.Process.run(build)?
+
+        // 1. Warning-bearing file (W0801 loop spill + W0803 fallback): exit 0 by default, exit 1 under --strict-lowering, silent under -Wno-lowering.
+        let warn_file = "$dir/warn.mlw"
+        let warn_src = """
+            target x86_64;
+            export proc fb_proc(op: u64) -> u64 {
+              lease r: u64 = 0;
+              match op {
+                0 => { r = 1; }
+                1 => { r = 2; }
+                2 => { r = 3; }
+                8000 => { r = 4; }
+                _ => { r = 5; }
+              }
+              return r;
+            }
+            """
+        std.sys.write_text(warn_file, warn_src)?
+
+        let chk_def = lc_run_cli(bin, ["check", warn_file.clone()], 0)?
+        assert chk_def.stderr.contains("warning[W0803]:") && chk_def.stderr.contains("8001")
+
+        let chk_strict = lc_run_cli(bin, ["check", "--strict-lowering", warn_file.clone()], 1)?
+        assert chk_strict.stderr.contains("error[W0803]:")
+
+        let chk_quiet = lc_run_cli(bin, ["check", "-Wno-lowering", warn_file.clone()], 0)?
+        assert !chk_quiet.stderr.contains("W0803")
+
+        // Contradictory flags fail with exit 2.
+        let _ = lc_run_cli(bin, ["check", "--strict-lowering", "-Wno-lowering", warn_file.clone()], 2)?
+        let _ = lc_run_cli(bin, ["build", "--strict-lowering", "-Wno-lowering", warn_file.clone()], 2)?
+
+        // `mallow build` default emits warning and writes certified ELF; `--strict-lowering` rejects before writing .o!
+        let ok_obj = "$dir/warn_ok.o"
+        let bld_def = lc_run_cli(bin, ["build", "--deny-unsafe", "--emit", "elf", "-o", ok_obj.clone(), warn_file.clone()], 0)?
+        assert bld_def.stderr.contains("warning[W0803]:") && std.sys.Fs.exists(ok_obj)?
+
+        let bad_obj = "$dir/warn_strict.o"
+        let bld_strict = lc_run_cli(bin, ["build", "--strict-lowering", "--deny-unsafe", "--emit", "elf", "-o", bad_obj.clone(), warn_file.clone()], 1)?
+        assert bld_strict.stderr.contains("error[W0803]:") && !std.sys.Fs.exists(bad_obj)?
+
+        // 2. Hard-error contract (`no_bounds_checks` E0803) STILL fails even under `-Wno-lowering`, in BOTH check and build!
+        let err_file = "$dir/err.mlw"
+        std.sys.write_text(err_file, """
+            target x86_64;
+            export proc strict_fn(s: slice<u8>, idx: u64) -> u8 no_bounds_checks {
+              check idx < s.len;
+              return s[idx];
+            }
+            """)?
+        let chk_err = lc_run_cli(bin, ["check", "-Wno-lowering", err_file.clone()], 1)?
+        assert chk_err.stderr.contains("error[E0803]:")
+        let err_obj = "$dir/err.o"
+        let bld_err = lc_run_cli(bin, ["build", "-Wno-lowering", "--emit", "elf", "-o", err_obj.clone(), err_file.clone()], 1)?
+        assert bld_err.stderr.contains("error[E0803]:") && !std.sys.Fs.exists(err_obj)?
+
+        // 3. `--lowering-report` and `--report-proc <name>` + Lean-certified live execution of `pin lease` + `no_spill` + `no_bounds_checks` + `table match`!
+        let fast_file = "$dir/fast.mlw"
+        std.sys.write_text(fast_file, """
+            target x86_64;
+            export proc helper(x: u64) -> u64 { return x + 1; }
+            export proc js_leaf(ops: slice<u64>) -> u64 no_spill no_bounds_checks {
+              pin lease pc: u64 = 0;
+              pin lease acc: u64 = 1;
+              while pc < ops.len {
+                lease op: u64 = ops[pc];
+                table match op {
+                  0 => { acc += 1; }
+                  1 => { acc += 7; }
+                  2 => { acc *= 3; }
+                  3 => { acc ^= 42; }
+                  _ => { acc += 100; }
+                }
+                pc += 1;
+              }
+              return acc;
+            }
+            """)?
+        let rep_all = lc_run_cli(bin, ["check", "--lowering-report", fast_file.clone()], 0)?
+        assert rep_all.stderr.contains("lowering: helper (x86_64):")
+        assert rep_all.stderr.contains("lowering: js_leaf (x86_64): stack=0B, spills=0, loop_spills=0, bounds_elided=1/1, jump_tables=1(span=4), vzeroupper=0")
+
+        let rep_one = lc_run_cli(bin, ["check", "--report-proc", "js_leaf", fast_file.clone()], 0)?
+        assert !rep_one.stderr.contains("lowering: helper")
+        assert rep_one.stderr.contains("lowering: js_leaf (x86_64):")
+
+        // Verify `--report-proc` lists `spilled=[...]` and `unelided=[...]` when non-zero!
+        let detail_file = "$dir/detail.mlw"
+        std.sys.write_text(detail_file, pressure_loop_src("x86_64", 13, false, false, false))?
+        let rep_spill = lc_run_cli(bin, ["check", "--report-proc", "hot_loop", detail_file], 0)?
+        assert rep_spill.stderr.contains("lowering: hot_loop (x86_64):") && rep_spill.stderr.contains("spilled=[")
+        assert rep_spill.stderr.contains("warning[W0801]:")
+
+        let unel_file = "$dir/unel.mlw"
+        std.sys.write_text(unel_file, """
+            target x86_64;
+            export proc unel_loop(h: slice<u8>, n: u64) -> u64 {
+              lease acc: u64 = 0;
+              for i in 0..n {
+                check i < h.len;
+                acc += u64(h[i]);
+              }
+              return acc;
+            }
+            """)?
+        let rep_unel = lc_run_cli(bin, ["check", "--report-proc", "unel_loop", unel_file], 0)?
+        assert rep_unel.stderr.contains("unelided=[h[i]@L5]") && rep_unel.stderr.contains("warning[W0802]:")
+
+        // Verify ARM64 build enforces `no_spill` E0802 and rejects before writing output object.
+        let arm_bad = "$dir/arm_bad.mlw"
+        std.sys.write_text(arm_bad, pressure_loop_src("arm64", 26, false, false, true))?
+        let arm_obj = "$dir/arm_bad.o"
+        let bld_arm = lc_run_cli(bin, ["build", "--target", "arm64", "--emit", "elf", "-o", arm_obj.clone(), arm_bad], 1)?
+        assert bld_arm.stderr.contains("error[E0802]:") && !std.sys.Fs.exists(arm_obj)?
+
+        let fast_obj = "$dir/fast.o"
+        let bld_fast = lc_run_cli(bin, ["build", "--strict-lowering", "--report-proc", "js_leaf", "--deny-unsafe", "--emit", "elf", "-o", fast_obj.clone(), fast_file], 0)?
+        assert bld_fast.stderr.contains("lowering: js_leaf (x86_64): stack=0B, spills=0, loop_spills=0, bounds_elided=1/1, jump_tables=1(span=4), vzeroupper=0")
+        let bytes = std.sys.Fs.read(fast_obj)?
+        run_object(bytes, """
+            extern uint64_t js_leaf(const uint64_t *ops, uint64_t len);
+            int main(void) {
+                uint64_t ops[5] = {0, 1, 2, 3, 9};
+                // 1 -> 2 -> 9 -> 27 -> 27^42=49 -> 149
+                return js_leaf(ops, 5) == 149 ? 0 : 1;
+            }
+            """)?
+    }
+}

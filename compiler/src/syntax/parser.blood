@@ -412,6 +412,8 @@ priv struct ProcSignature {
     ensures_clauses: Vec<ExprId>
     clobbers: Vec<str>
     workgroup_expr: Option<ExprId>
+    no_spill: bool = false
+    no_bounds_checks: bool = false
 }
 
 // `is_entry` marks a safe exported procedure, whose policy row can hold the
@@ -488,6 +490,8 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
     let ensures_clauses: Vec<ExprId> = []
     let clobbers: Vec<str> = []
     let workgroup_expr: Option<ExprId> = .None
+    let no_spill = false
+    let no_bounds_checks = false
     while !at_eof(p) {
         if peek_kind(p) is .KwRequires {
             p.pos += 1
@@ -500,6 +504,14 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
             let _ = expect(mut p, .LParen, "'('")
             workgroup_expr = .Some(parse_expr(mut p))
             let _ = expect(mut p, .RParen, "')'")
+        } else if !is_extern && peek_kind(p) is .Ident && peek_text(p) == "no_spill" {
+            let csp = advance(mut p).span
+            if no_spill { push_diag(mut p, mallow.diag.Diag.at("E0102", csp, "duplicate `no_spill` modifier")) }
+            no_spill = true
+        } else if !is_extern && peek_kind(p) is .Ident && peek_text(p) == "no_bounds_checks" {
+            let csp = advance(mut p).span
+            if no_bounds_checks { push_diag(mut p, mallow.diag.Diag.at("E0102", csp, "duplicate `no_bounds_checks` modifier")) }
+            no_bounds_checks = true
         } else if peek_kind(p) is .Ident && peek_text(p) == "abi" {
             p.pos += 1
             let _ = expect_ident(mut p, "ABI name")
@@ -516,7 +528,7 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
             break
         }
     }
-    ProcSignature { params, ret_ty, requires_clauses, ensures_clauses, clobbers, workgroup_expr }
+    ProcSignature { params, ret_ty, requires_clauses, ensures_clauses, clobbers, workgroup_expr, no_spill, no_bounds_checks }
 }
 
 priv fn parse_extern_proc_decl(mut p: Parser) {
@@ -835,6 +847,8 @@ priv fn parse_proc_decl(mut p: Parser) {
     let body = parse_block(mut p)
     p.module.procs.push(ProcDecl {
         fuel
+        no_spill: sig.no_spill
+        no_bounds_checks: sig.no_bounds_checks
         name
         kind
         is_export
@@ -1018,7 +1032,7 @@ priv fn parse_split(mut p: Parser, mut out: Vec<StmtId>) {
     let a = p.module.add_expr(Expr { kind: .Call { callee: ".slice", args: [base, zero, mid] }, span })
     let b = p.module.add_expr(Expr { kind: .Call { callee: ".slice", args: [base, mid] }, span })
     for (name, expr) in [(tmp, at), (left, a), (right, b)] {
-        out.push(p.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, ty: .None, init: .Some(expr) }, span }))
+        out.push(p.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, pinned: false, ty: .None, init: .Some(expr) }, span }))
     }
 }
 
@@ -1027,7 +1041,11 @@ priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
     let sp = peek_span(p)
 
     if k is .KwLease {
-        return .Some(parse_lease_stmt(mut p))
+        return .Some(parse_lease_stmt(mut p, false, .None))
+    }
+    if k is .Ident && peek_text(p) == "pin" && peek_kind_at(p, 1) is .KwLease {
+        let pin_sp = advance(mut p).span
+        return .Some(parse_lease_stmt(mut p, true, .Some(pin_sp)))
     }
     if k is .KwSlot {
         // Distinguish `slot x: T;` declaration from variable assignment `slot = ...;` / `slot += ...;`
@@ -1084,9 +1102,17 @@ priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
     }
     if k is .KwMatch {
         if !(peek_kind_at(p, 1) is .KwTarget) {
-            return .Some(parse_match_enum_stmt(mut p))
+            return .Some(parse_match_enum_stmt(mut p, false, .None))
         }
         return .Some(parse_match_target_stmt(mut p))
+    }
+    if k is .Ident && peek_text(p) == "table" && peek_kind_at(p, 1) is .KwMatch {
+        let table_sp = advance(mut p).span
+        if peek_kind_at(p, 1) is .KwTarget {
+            push_diag(mut p, mallow.diag.Diag.at("E0102", table_sp, "`table match` applies to runtime integer matches, not `match target`"))
+            return .Some(parse_match_target_stmt(mut p))
+        }
+        return .Some(parse_match_enum_stmt(mut p, true, .Some(table_sp)))
     }
     if k is .KwUnsafe && peek_kind_at(p, 1) is .LBrace {
         p.pos += 1
@@ -1255,8 +1281,9 @@ priv fn block_exit(m: Module, stmts: Vec<StmtId>, in_loop: bool) -> Option<(str,
     .None
 }
 
-priv fn parse_lease_stmt(mut p: Parser) -> StmtId {
-    let sp = advance(mut p).span
+priv fn parse_lease_stmt(mut p: Parser, pinned: bool, start_sp: Option<mallow.diag.Span>) -> StmtId {
+    let lease_sp = advance(mut p).span
+    let sp = start_sp ?? lease_sp
     let saved = false
     if peek_kind(p) is .Ident && peek_text(p) == "saved" {
         saved = true
@@ -1284,7 +1311,7 @@ priv fn parse_lease_stmt(mut p: Parser) -> StmtId {
         }
     }
     let _ = expect(mut p, .Semi, "';'")
-    p.module.add_stmt(Stmt { kind: .Lease { name, saved, ty, init }, span: sp })
+    p.module.add_stmt(Stmt { kind: .Lease { name, saved, pinned, ty, init }, span: sp })
 }
 
 priv fn parse_slot_stmt(mut p: Parser) -> StmtId {
@@ -1418,8 +1445,9 @@ priv fn format_char_pat(c: u8) -> str {
     "'$s'"
 }
 
-priv fn parse_match_enum_stmt(mut p: Parser) -> StmtId {
-    let span = advance(mut p).span
+priv fn parse_match_enum_stmt(mut p: Parser, require_table: bool, start_sp: Option<mallow.diag.Span>) -> StmtId {
+    let match_sp = advance(mut p).span
+    let span = start_sp ?? match_sp
     let subject = parse_expr(mut p)
     let _ = expect(mut p, .LBrace, "'{'")
     let arms: Vec<MatchArm> = []
@@ -1470,7 +1498,9 @@ priv fn parse_match_enum_stmt(mut p: Parser) -> StmtId {
             body = parse_block(mut p)
         } else if (peek_kind(p) is .IntLit | .FloatLit | .StrLit | .CharLit | .KwTrue | .KwFalse
                    | .LParen | .Minus | .Bang | .Tilde | .Amp)
-            || (peek_kind(p) is .Ident && !is_assign_stmt(p) && peek_text(p) != "check" && peek_text(p) != "compile_error") {
+            || (peek_kind(p) is .Ident && !is_assign_stmt(p) && peek_text(p) != "check" && peek_text(p) != "compile_error"
+                && !(peek_text(p) == "pin" && peek_kind_at(p, 1) is .KwLease)
+                && !(peek_text(p) == "table" && peek_kind_at(p, 1) is .KwMatch)) {
             let esp = peek_span(p)
             let expr = parse_expr(mut p)
             let _ = expect(mut p, .Semi, "';'")
@@ -1483,7 +1513,7 @@ priv fn parse_match_enum_stmt(mut p: Parser) -> StmtId {
         if p.pos == before { p.pos += 1 }
     }
     let _ = expect(mut p, .RBrace, "'}'")
-    p.module.add_stmt(Stmt { kind: .MatchEnum { subject, arms }, span })
+    p.module.add_stmt(Stmt { kind: .MatchEnum { subject, arms, require_table }, span })
 }
 
 priv fn parse_match_target_stmt(mut p: Parser) -> StmtId {

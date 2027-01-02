@@ -412,6 +412,8 @@ priv fn fmt_proc(m: Module, pr: ProcDecl, mut out: str) {
         fmt_expr(m, wg, mut out)
         out.push(")")
     }
+    if pr.no_spill { out.push(" no_spill") }
+    if pr.no_bounds_checks { out.push(" no_bounds_checks") }
     if !pr.requires_clauses.is_empty() || !pr.ensures_clauses.is_empty() {
         out.push("\n")
         for req in pr.requires_clauses {
@@ -540,7 +542,10 @@ priv fn fmt_stmt(m: Module, sid: StmtId, depth: u32, mut out: str) {
     }
     if !(st.kind is .Label(_) | .InlineScope { .. }) { push_indent(depth, mut out) }
     match st.kind {
-        .Lease { name, saved, ty, init } => {
+        .Lease { name, saved, pinned, ty, init } => {
+            if pinned {
+                out.push("pin ")
+            }
             out.push("lease ")
             if saved {
                 out.push("saved ")
@@ -683,7 +688,8 @@ priv fn fmt_stmt(m: Module, sid: StmtId, depth: u32, mut out: str) {
             fmt_expr(m, msg, mut out)
             out.push(");\n")
         }
-        .MatchEnum { subject, arms } => {
+        .MatchEnum { subject, arms, require_table } => {
+            if require_table { out.push("table ") }
             out.push("match ")
             fmt_expr(m, subject, mut out)
             out.push(" {\n")

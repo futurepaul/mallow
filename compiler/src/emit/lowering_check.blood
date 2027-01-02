@@ -1,0 +1,572 @@
+namespace mallow.emit
+
+// The Lowering Checker: Mallow's "minimally surprising lowering" enforcement & X-Ray engine.
+//
+// Explicit hard-error contracts (ALWAYS enforced, even with `-Wno-lowering`):
+//   E0801 — `pin lease` variable spilled to stack
+//   E0802 — any variable spilled to stack in a `no_spill` proc
+//   E0803 — unelided runtime bounds check in a `no_bounds_checks` proc
+//   E0804 — `table match` failed to lower to an O(1) jump table
+//
+// Default-ON lowering warnings (stderr, exit 0; promoted to hard error with `--strict-lowering`;
+// silenced with `-Wno-lowering`):
+//   W0801 — loop-carried variable (live across loop header) spilled to stack
+//   W0802 — unelided runtime bounds check inside a loop
+//   W0803 — `>= 4`-case runtime integer `match` silently fell back to a branch ladder
+//   W0804 — `vzeroupper` emitted in a small non-loop x86-64 leaf proc
+
+/// Policy controlling lowering warnings and per-proc reports.
+pub struct LoweringCheckConfig {
+    pub strict: bool = false
+    pub suppress_warnings: bool = false
+    pub report_all: bool = false
+    pub report_procs: Vec<str> = []
+}
+
+/// One variable or expression value that register allocation placed in a stack slot.
+pub struct SpilledVarInfo {
+    pub name: str
+    pub span: mallow.diag.Span
+    pub is_pinned: bool
+    pub is_loop_var: bool
+    pub is_user_var: bool
+    pub is_fp: bool
+    pub across_call: bool
+    pub live_regs: u32
+    pub avail_regs: u32
+    pub callee_saved_cap: u32
+}
+
+/// Backend lowering telemetry recorded directly from actual register allocation and codegen.
+pub struct LoweringProcTelemetry {
+    pub has_backend_data: bool = false
+    pub stack_bytes: u32 = 0
+    pub insn_count: u64 = 0
+    pub has_loop: bool = false
+    pub is_leaf: bool = true
+    pub vzeroupper_count: u32 = 0
+    pub vzeroupper_span: mallow.diag.Span = mallow.diag.Span.zero()
+    pub spilled: Vec<SpilledVarInfo> = []
+}
+
+/// One unelided runtime `check` remaining in the lowered procedure.
+pub struct UnelidedCheckInfo {
+    pub expr: str
+    pub access: str
+    pub span: mallow.diag.Span
+    pub in_loop: bool
+}
+
+/// Per-procedure lowering summary used for diagnostics and `--lowering-report` / `--report-proc`.
+pub struct LoweringProcSummary {
+    pub name: str
+    pub target: mallow.syntax.TargetArch
+    pub stack_bytes: u32
+    pub spill_count: u32
+    pub loop_spill_count: u32
+    pub bounds_elided: u32
+    pub bounds_total: u32
+    pub jump_table_spans: Vec<u64>
+    pub match_fallback_spans: Vec<str>
+    pub vzeroupper_count: u32
+    pub spilled: Vec<SpilledVarInfo>
+    pub unelided: Vec<UnelidedCheckInfo>
+}
+
+/// Full lowering-check verdict for one compiled module.
+pub struct LoweringCheckReport {
+    pub procs: Vec<LoweringProcSummary>
+    pub errors: Vec<mallow.diag.Diag>
+    pub warnings: Vec<mallow.diag.Diag>
+}
+
+pub fn LoweringCheckReport.has_hard_errors(r: LoweringCheckReport, strict: bool) -> bool {
+    !r.errors.is_empty() || (strict && !r.warnings.is_empty())
+}
+
+/// Strip compiler hygiene prefixes (`__inl_<n>_`) for readable diagnostics.
+pub fn lowering_clean_name(name: str) -> str {
+    let rest = name.clone()
+    while rest.starts_with("__inl_") {
+        let tail: view str = rest[6..]
+        let at: Option<u64> = try tail.find("_")
+        let .Some(i) = at else { break }
+        let after: view str = tail[(i + 1)..]
+        rest = after.to_owned()
+    }
+    rest
+}
+
+/// Record spilled virtual registers from one completed bank allocation (x86-64 or ARM64).
+pub fn collect_bank_spills(
+    pr: mallow.ir.IrProc,
+    flow: RegFlow,
+    live: RegLiveness,
+    alloc: RegAllocation,
+    loop_headers: Vec<bool>,
+    vregs: Vec<(u32, u32, bool)>,
+    is_fp: bool,
+    caller_cap: u32,
+    callee_cap: u32,
+    mut out: Vec<SpilledVarInfo>
+) {
+    let nb = flow.blocks.len()
+    for (val_idx, vreg, is_aux) in vregs {
+        if vreg.to_u64() >= alloc.homes.len() { continue }
+        if !(alloc.homes[vreg.to_u64()] is .Slot(_)) { continue }
+        let vm = pr.vals[val_idx.to_u64()]
+        let base = lowering_clean_name(vm.name)
+        let label = if is_aux {
+            "$base.len"
+        } else if vm.ty.is_fat_handle() {
+            "$base.ptr"
+        } else if base.is_empty() {
+            "v$val_idx"
+        } else {
+            base
+        }
+        let is_loop_var = for bi in 0..std.num.min(nb, loop_headers.len()) {
+            if loop_headers[bi] && reg_live_at_block_entry(flow, live, bi, vreg) { break true }
+        } else {
+            false
+        }
+        let across_call = live.across_calls.contains(vreg)
+        let peak = if vreg.to_u64() < alloc.peak_live.len() { alloc.peak_live[vreg.to_u64()] } else { 0u32 }
+        let avail = if across_call { callee_cap } else { caller_cap + callee_cap }
+        let span = if vm.decl_span.line > 0 { vm.decl_span } else { pr.span }
+        out.push(SpilledVarInfo {
+            name: label
+            span
+            is_pinned: vm.is_pinned
+            is_loop_var
+            is_user_var: vm.is_user_var
+            is_fp
+            across_call
+            live_regs: std.num.max(1u32, peak)
+            avail_regs: avail
+            callee_saved_cap: callee_cap
+        })
+    }
+}
+
+/// Deduplicate spilled SSA versions that share the same source variable, declaration line, and bank.
+pub fn dedup_spilled_vars(raw: Vec<SpilledVarInfo>) -> Vec<SpilledVarInfo> {
+    let out: Vec<SpilledVarInfo> = []
+    let index: Map<str, u64> = Map.new()
+    for s in raw {
+        let key = "${s.name}:${s.span.line}:${if s.is_fp { "fp" } else { "gp" }}"
+        if index.get_cloned(key) is .Some(pos) {
+            if s.is_pinned { out[pos].is_pinned = true }
+            if s.is_loop_var { out[pos].is_loop_var = true }
+            if s.is_user_var { out[pos].is_user_var = true }
+            if s.across_call { out[pos].across_call = true }
+            if s.live_regs > out[pos].live_regs { out[pos].live_regs = s.live_regs }
+            if s.avail_regs < out[pos].avail_regs { out[pos].avail_regs = s.avail_regs }
+        } else {
+            index.insert(key, out.len())
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Build x86-64 lowering telemetry right after lowering one procedure.
+pub fn build_x86_telemetry(
+    pr: mallow.ir.IrProc,
+    stack_bytes: u32,
+    insn_count: u64,
+    loop_depths: Vec<u32>,
+    is_leaf: bool,
+    raw_spills: Vec<SpilledVarInfo>
+) -> LoweringProcTelemetry {
+    let vz_count: u32 = 0
+    let vz_span = pr.span
+    for oi in 0..pr.ops.len() {
+        let is_vz = match pr.ops[oi] {
+            .SimdPure { mnemonic: "vzeroupper", .. } => true
+            .InlineAsm { mnemonic: "vzeroupper", .. } => true
+            _ => false
+        }
+        if is_vz {
+            if vz_count == 0 && oi < pr.op_spans.len() { vz_span = pr.op_spans[oi] }
+            vz_count += 1
+        }
+    }
+    LoweringProcTelemetry {
+        has_backend_data: true
+        stack_bytes
+        insn_count
+        has_loop: loop_depths.any({ d => d > 0 })
+        is_leaf
+        vzeroupper_count: vz_count
+        vzeroupper_span: vz_span
+        spilled: dedup_spilled_vars(raw_spills)
+    }
+}
+
+priv fn bank_label(is_fp: bool) -> str {
+    if is_fp { "FP regs" } else { "GPRs" }
+}
+
+priv fn format_span_text(note: mallow.ir.MatchLoweringNote) -> str {
+    if note.span_overflow {
+        "> ${mallow.ir.JUMP_TABLE_MAX_SPAN} (64-bit range)"
+    } else {
+        "${note.table_span}"
+    }
+}
+
+priv fn describe_val_expr(pr: mallow.ir.IrProc, def_op: Map<u32, u64>, vid: u32, depth: u32) -> str {
+    if vid.to_u64() >= pr.vals.len() { return "v$vid" }
+    let vm = pr.vals[vid.to_u64()]
+    if vm.is_user_var && !vm.name.is_empty() {
+        return lowering_clean_name(vm.name)
+    }
+    if depth < 2 && def_op.get_cloned(vid) is .Some(oi) {
+        match pr.ops[oi] {
+            .Const { value, .. } => return "$value"
+            .LoadLayoutField { base, layout_name: "fat_handle", field: "len", .. } => {
+                return "${describe_val_expr(pr, def_op, base.idx, depth + 1)}.len"
+            }
+            .Copy { src, .. } | .Cast { src, .. } => {
+                return describe_val_expr(pr, def_op, src.idx, depth + 1)
+            }
+            .BinOp { op, lhs, rhs, .. } => {
+                let l = describe_val_expr(pr, def_op, lhs.idx, depth + 1)
+                let r = describe_val_expr(pr, def_op, rhs.idx, depth + 1)
+                return "$l ${op.symbol()} $r"
+            }
+            _ => {}
+        }
+    }
+    let clean = lowering_clean_name(vm.name)
+    if clean.is_empty() { "v$vid" } else { clean }
+}
+
+priv fn describe_check_cond(pr: mallow.ir.IrProc, def_op: Map<u32, u64>, cond_vid: u32) -> (str, Option<u32>) {
+    if def_op.get_cloned(cond_vid) is .Some(oi) {
+        match pr.ops[oi] {
+            .BinOp { op, lhs, rhs, .. } => {
+                let l = describe_val_expr(pr, def_op, lhs.idx, 0)
+                let r = describe_val_expr(pr, def_op, rhs.idx, 0)
+                return ("$l ${op.symbol()} $r", .Some(lhs.idx))
+            }
+            .UnOp { op, operand, .. } => {
+                let inner = describe_val_expr(pr, def_op, operand.idx, 0)
+                return ("${op.symbol()}$inner", .Some(operand.idx))
+            }
+            _ => {}
+        }
+    }
+    (describe_val_expr(pr, def_op, cond_vid, 0), .None)
+}
+
+priv fn find_guarded_access(
+    pr: mallow.ir.IrProc,
+    def_op: Map<u32, u64>,
+    start_oi: u64,
+    end_oi: u64,
+    checked_idx: Option<u32>
+) -> str {
+    let idx_name = if checked_idx is .Some(v) { describe_val_expr(pr, def_op, v, 0) } else { "" }
+    let limit = std.num.min(end_oi, start_oi + 12)
+    for oi in (start_oi + 1)..limit {
+        let access: Option<(str, u32)> = match pr.ops[oi] {
+            .LoadSlice { base, index, .. } | .StoreSlice { base, index, .. }
+            | .LoadLe { base, index, .. } | .StoreLe { base, index, .. } => {
+                .Some((describe_val_expr(pr, def_op, base.idx, 0), index.idx))
+            }
+            .LoadPoolField { pool, index, .. } | .StorePoolField { pool, index, .. } => {
+                .Some((describe_val_expr(pr, def_op, pool.idx, 0), index.idx))
+            }
+            .SlotArrLoad { slot, index, .. } | .SlotArrStore { slot, index, .. } => {
+                let sname = if slot.idx.to_u64() < pr.slots.len() { pr.slots[slot.idx.to_u64()].name.clone() } else { "slot" }
+                .Some((sname, index.idx))
+            }
+            .LoadGlobal { name, index, .. } | .StoreGlobal { name, index, .. }
+            | .LoadGlobalField { name, index, .. } | .StoreGlobalField { name, index, .. } => {
+                .Some((name.clone(), index.idx))
+            }
+            _ => .None
+        }
+        if access is .Some((buf, iv)) {
+            let iname = describe_val_expr(pr, def_op, iv, 0)
+            if idx_name.is_empty() || iname == idx_name || checked_idx == .Some(iv) {
+                return "$buf[$iname]"
+            }
+        }
+    }
+    ""
+}
+
+priv fn collect_unelided_checks(
+    pr: mallow.ir.IrProc,
+    proved: Set<u64>,
+    loop_depths: Vec<u32>
+) -> Vec<UnelidedCheckInfo> {
+    let out: Vec<UnelidedCheckInfo> = []
+    let def_op = mallow.verify.build_def_op_map(pr)
+    for bi in 0..pr.blocks.len() {
+        let blk = pr.blocks[bi]
+        let s = blk.op_start.to_u64()
+        let e = s + blk.op_len.to_u64()
+        let in_loop = bi < loop_depths.len() && loop_depths[bi] > 0
+        for oi in s..e {
+            if pr.ops[oi] is .CheckAssert { cond, is_static: false } && !proved.contains(oi) {
+                let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+                let (expr, idx_v) = describe_check_cond(pr, def_op, cond.idx)
+                let access = find_guarded_access(pr, def_op, oi, e, idx_v)
+                out.push(UnelidedCheckInfo { expr, access, span: sp, in_loop })
+            }
+        }
+    }
+    out
+}
+
+priv const SMALL_LEAF_VZEROUPPER_MAX_INSNS: u64 = 128
+
+/// Run the Lowering Checker on one verified `IrModule`.
+/// Reuses `precomputed` backend telemetry when available (zero extra work on `mallow build`),
+/// or computes per-proc backend lowering telemetry directly on `mallow check`.
+pub fn check_module_lowering(
+    ir: mallow.ir.IrModule,
+    vrep: mallow.verify.ModuleVerifyReport,
+    precomputed: Map<str, LoweringProcTelemetry> = Map.new()
+) -> LoweringCheckReport {
+    let procs: Vec<LoweringProcSummary> = []
+    let errors: Vec<mallow.diag.Diag> = []
+    let warnings: Vec<mallow.diag.Diag> = []
+
+    let vrep_by_name: Map<str, u64> = Map.new()
+    for i in 0..vrep.procs.len() {
+        vrep_by_name.insert(vrep.procs[i].name.clone(), i)
+    }
+    let helpers = if ir.target is .Arm64 { mallow.ir.bounded_helpers(ir.procs) } else { Set.new() }
+
+    for pr in ir.procs {
+        let (loop_depths, _) = compute_loop_info(pr)
+        let vp_opt: Option<mallow.verify.ProcVerifyReport> = if vrep_by_name.get_cloned(pr.name) is .Some(vi) {
+            .Some(vrep.procs[vi].clone())
+        } else {
+            .None
+        }
+        let proved = if vp_opt is .Some(vp) { vp.proved_assertions } else { Set.new() }
+        let reversed = if vp_opt is .Some(vp) { vp.reversed_views } else { Set.new() }
+        let total_checks = if vp_opt is .Some(vp) { vp.total_checks } else { 0u32 }
+        let elided_checks = if vp_opt is .Some(vp) { vp.elided_checks } else { 0u32 }
+
+        let tele: LoweringProcTelemetry = if precomputed.get_cloned(pr.name) is .Some(t) {
+            t
+        } else if pr.target is .X86_64 && !(pr.kind is .Gpu | .Unsafe) {
+            x86_proc_lowering_telemetry(ir.index, pr, proved, reversed) ?? LoweringProcTelemetry {}
+        } else if pr.target is .Arm64 && !(pr.kind is .Gpu | .Unsafe) {
+            arm64_proc_lowering_telemetry(ir.index, pr, proved, reversed, helpers.contains(pr.name)) ?? LoweringProcTelemetry {}
+        } else {
+            LoweringProcTelemetry {
+                has_backend_data: false
+                stack_bytes: pr.slot_frame_bytes
+                insn_count: pr.ops.len()
+                has_loop: loop_depths.any({ d => d > 0 })
+                is_leaf: !pr.ops.any({ op => op is .Call { .. } })
+                vzeroupper_count: 0
+                vzeroupper_span: pr.span
+                spilled: []
+            }
+        }
+
+        // 1. Check register spills: E0801 (`pin lease`), E0802 (`no_spill`), W0801 (loop spill)
+        let loop_spills: u32 = 0
+        for sv in tele.spilled {
+            if sv.is_loop_var { loop_spills += 1 }
+            let bank = bank_label(sv.is_fp)
+            if sv.is_pinned {
+                let detail = if sv.across_call {
+                    "${sv.live_regs} live $bank, live across call with ${sv.callee_saved_cap} callee-saved $bank"
+                } else {
+                    "${sv.live_regs} live $bank"
+                }
+                errors.push(mallow.diag.Diag.with_help(
+                    "E0801",
+                    sv.span,
+                    "pinned variable '${sv.name}' spilled to stack in '${pr.name}' (line ${sv.span.line}; $detail)",
+                    "reduce simultaneously live values or pinned leases in '${pr.name}' (limit: ${sv.avail_regs} $bank)"
+                ))
+            }
+            if pr.no_spill {
+                let detail = if sv.across_call {
+                    "${sv.live_regs} live $bank, live across call with ${sv.callee_saved_cap} callee-saved $bank"
+                } else {
+                    "${sv.live_regs} live $bank"
+                }
+                errors.push(mallow.diag.Diag.with_help(
+                    "E0802",
+                    sv.span,
+                    "variable '${sv.name}' spilled to stack in no_spill proc '${pr.name}' (line ${sv.span.line}; $detail)",
+                    "reduce register pressure in '${pr.name}' or remove `no_spill`"
+                ))
+            } else if !sv.is_pinned && sv.is_loop_var {
+                let detail = if sv.across_call {
+                    "${sv.live_regs} live $bank; across call"
+                } else {
+                    "${sv.live_regs} live $bank"
+                }
+                warnings.push(mallow.diag.Diag.at(
+                    "W0801",
+                    sv.span,
+                    "loop variable '${sv.name}' spilled to stack in '${pr.name}' (line ${sv.span.line}; $detail)"
+                ))
+            }
+        }
+
+        // 2. Check unelided runtime bounds checks: E0803 (`no_bounds_checks`), W0802 (loop check)
+        let unelided = collect_unelided_checks(pr, proved, loop_depths)
+        for chk in unelided {
+            let guard_note = if chk.access.is_empty() { "" } else { " (guarding '${chk.access}')" }
+            if pr.no_bounds_checks {
+                errors.push(mallow.diag.Diag.with_help(
+                    "E0803",
+                    chk.span,
+                    "unelided runtime bounds check '${chk.expr}'$guard_note in no_bounds_checks proc '${pr.name}' (line ${chk.span.line})",
+                    "add a dominating guard or `requires` clause so the verifier proves '${chk.expr}' statically"
+                ))
+            } else if chk.in_loop {
+                warnings.push(mallow.diag.Diag.at(
+                    "W0802",
+                    chk.span,
+                    "unelided runtime bounds check '${chk.expr}'$guard_note inside loop in '${pr.name}' (line ${chk.span.line})"
+                ))
+            }
+        }
+
+        // 3. Check `match` / `table match` jump-table lowering: E0804 (`table match`), W0803 (silent fallback)
+        let jt_spans: Vec<u64> = []
+        let fb_spans: Vec<str> = []
+        for note in pr.match_notes {
+            if note.lowered_as_table {
+                jt_spans.push(note.table_span)
+            } else if note.require_table {
+                errors.push(mallow.diag.Diag.with_help(
+                    "E0804",
+                    note.span,
+                    "table match in '${pr.name}' (line ${note.span.line}) cannot lower to an O(1) jump table: ${note.reason}",
+                    "ensure >= ${mallow.ir.JUMP_TABLE_MIN_CASES} integer cases within span <= ${mallow.ir.JUMP_TABLE_MAX_SPAN} on a CPU/Wasm target"
+                ))
+            } else {
+                let sp_txt = format_span_text(note)
+                fb_spans.push(sp_txt.clone())
+                warnings.push(mallow.diag.Diag.at(
+                    "W0803",
+                    note.span,
+                    "match in '${pr.name}' (line ${note.span.line}) fell back to branch ladder (${note.arms} arms, ${note.cases} cases, span=$sp_txt; ${note.reason})"
+                ))
+            }
+        }
+
+        // 4. Check `vzeroupper` in small non-loop x86-64 leaf proc: W0804
+        if pr.target is .X86_64 && tele.vzeroupper_count > 0 && !tele.has_loop && tele.is_leaf
+            && tele.insn_count <= SMALL_LEAF_VZEROUPPER_MAX_INSNS {
+            warnings.push(mallow.diag.Diag.at(
+                "W0804",
+                tele.vzeroupper_span,
+                "vzeroupper emitted in small non-loop leaf proc '${pr.name}' (line ${tele.vzeroupper_span.line}; ${tele.vzeroupper_count} vzeroupper, ${tele.insn_count} insns) — AVX transition cost may dominate short calls"
+            ))
+        }
+
+        procs.push(LoweringProcSummary {
+            name: pr.name.clone()
+            target: pr.target
+            stack_bytes: if tele.has_backend_data { tele.stack_bytes } else { pr.slot_frame_bytes }
+            spill_count: tele.spilled.len().to_u32()
+            loop_spill_count: loop_spills
+            bounds_elided: elided_checks
+            bounds_total: total_checks
+            jump_table_spans: jt_spans
+            match_fallback_spans: fb_spans
+            vzeroupper_count: tele.vzeroupper_count
+            spilled: tele.spilled
+            unelided
+        })
+    }
+
+    LoweringCheckReport { procs, errors, warnings }
+}
+
+/// Extract precomputed x86-64 telemetry map from an already-lowered `X86Module`.
+pub fn x86_module_telemetry(xm: X86Module) -> Map<str, LoweringProcTelemetry> {
+    let out: Map<str, LoweringProcTelemetry> = Map.new()
+    for pr in xm.procs {
+        if pr.lowering.has_backend_data {
+            out.insert(pr.name.clone(), pr.lowering.clone())
+        }
+    }
+    out
+}
+
+/// Format one concise lowering summary line for `--lowering-report` / `--report-proc <name>`.
+pub fn format_lowering_proc_line(p: LoweringProcSummary) -> str {
+    let jt_s = if p.jump_table_spans.is_empty() {
+        "0"
+    } else {
+        let parts: Vec<str> = []
+        for sp in p.jump_table_spans { parts.push("span=$sp") }
+        "${p.jump_table_spans.len()}(${std.text.join(parts, ",")})"
+    }
+    let line = "lowering: ${p.name} (${p.target.name()}): stack=${p.stack_bytes}B, spills=${p.spill_count}, loop_spills=${p.loop_spill_count}, bounds_elided=${p.bounds_elided}/${p.bounds_total}, jump_tables=$jt_s, vzeroupper=${p.vzeroupper_count}"
+    if !p.spilled.is_empty() {
+        let items: Vec<str> = []
+        for sv in p.spilled { items.push("${sv.name}@L${sv.span.line}") }
+        line.push(", spilled=[${std.text.join(items, ", ")}]")
+    }
+    if !p.unelided.is_empty() {
+        let items: Vec<str> = []
+        for u in p.unelided {
+            let lbl = if u.access.is_empty() { u.expr.clone() } else { u.access.clone() }
+            items.push("$lbl@L${u.span.line}")
+        }
+        line.push(", unelided=[${std.text.join(items, ", ")}]")
+    }
+    if !p.match_fallback_spans.is_empty() {
+        line.push(", match_fallbacks=${p.match_fallback_spans.len()}(span=${std.text.join(p.match_fallback_spans, ",")})")
+    }
+    line
+}
+
+/// Format a lowering warning cleanly (non-fatal unless `--strict-lowering`).
+pub fn format_lowering_warning(d: mallow.diag.Diag, filename: str) -> str {
+    let out = "warning[${d.code}]: ${d.message}\n"
+    if !filename.is_empty() && d.line > 0 {
+        out.push("  --> $filename:${d.line}:${d.col}\n")
+    }
+    out
+}
+
+/// Render all diagnostics and requested report lines for one module; returns `true` if hard errors occurred.
+pub fn render_lowering_report(
+    rep: LoweringCheckReport,
+    cfg: LoweringCheckConfig,
+    filename: str,
+    source: str,
+    mut lines_out: Vec<str>,
+    mut matched_procs: Set<str>
+) -> bool {
+    for p in rep.procs {
+        let show = cfg.report_all || cfg.report_procs.contains(p.name)
+        if show {
+            let _ = matched_procs.insert(p.name.clone())
+            lines_out.push(format_lowering_proc_line(p))
+        }
+    }
+    for e in rep.errors {
+        lines_out.push(mallow.diag.format_diag(e, filename, source).trim_end().clone())
+    }
+    if cfg.strict {
+        for w in rep.warnings {
+            lines_out.push(mallow.diag.format_diag(w, filename, source).trim_end().clone())
+        }
+    } else if !cfg.suppress_warnings {
+        for w in rep.warnings {
+            lines_out.push(format_lowering_warning(w, filename).trim_end().clone())
+        }
+    }
+    rep.has_hard_errors(cfg.strict)
+}

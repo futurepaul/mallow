@@ -63,6 +63,7 @@ pub struct Arm64Code {
     block_pc: Vec<u32> = []
     op_pc: Vec<u32> = []
     exit_pc: Vec<u32> = []
+    pub lowering: LoweringProcTelemetry = LoweringProcTelemetry {}
 }
 
 pub fn Arm64Code.new() -> Arm64Code {
@@ -545,15 +546,30 @@ priv fn arm64_asm_registers(pr: mallow.ir.IrProc) -> Option<(Set<u8>, Set<u8>)> 
     if found { .Some((ints, fps)) } else { .None }
 }
 
-priv fn arm64_allocate(mut f: RegFlow, caller: Vec<u8>, callee: Vec<u8>, move fixed: Map<u32, u8>, move depths: Vec<u32>) -> RegAllocation {
+priv fn arm64_allocate(mut f: RegFlow, caller: Vec<u8>, callee: Vec<u8>, move fixed: Map<u32, u8>,
+    move depths: Vec<u32>, move pinned_reg: Set<u32> = Set.new()) -> (RegAllocation, RegLiveness) {
     for i in 0..8u8 { fixed.insert(i.to_u32(), i) }
     // Keep the layout-based coalescing order for ABI and edge copies.
     // Use natural loop membership for spill costs only.
     let hints = f.move_hints()
     f.loop_depths = move depths
     let live = reg_liveness(f)
-    allocate_registers(f, live, RegAllocSpec { caller_saved: caller.clone(), callee_saved: callee.clone(), fixed_regs: fixed,
-        pinned_spill: Set.new(), move_hints: move hints, call_clobbered_live: live.across_calls.clone() })
+    let alloc = allocate_registers(f, live, RegAllocSpec { caller_saved: caller.clone(), callee_saved: callee.clone(), fixed_regs: fixed,
+        pinned_spill: Set.new(), move_hints: move hints, call_clobbered_live: live.across_calls.clone(), pinned_reg })
+    (alloc, live)
+}
+
+/// Best-effort per-proc lowering telemetry for the Lowering Checker (`mallow check` / `mallow build`).
+pub fn arm64_proc_lowering_telemetry(
+    idx: mallow.ir.ModuleIndex,
+    pr: mallow.ir.IrProc,
+    elided: Set<u64>,
+    reversed_views: Set<u64>,
+    helper: bool = false
+) -> Option<LoweringProcTelemetry> {
+    if pr.kind is .Gpu | .Unsafe { return .None }
+    let code = arm64_code(idx, pr, elided, reversed_views, false, helper)
+    if code.lowering.has_backend_data { .Some(code.lowering) } else { .None }
 }
 
 // This restriction applies before selecting either a safe or an unsafe
@@ -672,9 +688,36 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     }
     // Recording visits every IR block in ID order in both banks. Only
     // the physical pass redirects empty blocks or reorders loop latches.
-    let depths = compute_block_loop_depths(pr)
-    let ints = arm64_allocate(mut b.ints, caller, callee, move pinned, depths.clone())
-    let fps = arm64_allocate(mut b.fps, caller_fp, [], move pinned_fp, move depths)
+    let pinned_reg: Set<u32> = Set.new()
+    let pinned_reg_fp: Set<u32> = Set.new()
+    let int_vregs: Vec<(u32, u32, bool)> = []
+    let fp_vregs: Vec<(u32, u32, bool)> = []
+    for vi in 0..n_vals {
+        if pr.views.contains(vi.to_u32()) { continue }
+        let is_fp = arm64_is_fp_ty(pr.vals[vi].ty)
+        let is_known = b.known.contains(vi.to_u32())
+        if b.homes[vi].primary is .Virtual(n) {
+            if !is_known {
+                if is_fp { fp_vregs.push((vi.to_u32(), n, false)) } else { int_vregs.push((vi.to_u32(), n, false)) }
+            }
+            if pr.vals[vi].is_pinned {
+                if is_fp { let _ = pinned_reg_fp.insert(n) } else { let _ = pinned_reg.insert(n) }
+            }
+        }
+        if b.homes[vi].aux is .Some(.Virtual(n)) {
+            int_vregs.push((vi.to_u32(), n, true))
+            if pr.vals[vi].is_pinned { let _ = pinned_reg.insert(n) }
+        }
+    }
+    let (depths, loop_headers) = compute_loop_info(pr)
+    let int_caller_cap = caller.len().to_u32()
+    let int_callee_cap = callee.len().to_u32()
+    let fp_caller_cap = caller_fp.len().to_u32()
+    let (ints, ints_live) = arm64_allocate(mut b.ints, caller, callee, move pinned, depths.clone(), pinned_reg)
+    let (fps, fps_live) = arm64_allocate(mut b.fps, caller_fp, [], move pinned_fp, depths.clone(), pinned_reg_fp)
+    let raw_spills: Vec<SpilledVarInfo> = []
+    collect_bank_spills(pr, b.ints, ints_live, ints, loop_headers, int_vregs, false, int_caller_cap, int_callee_cap, mut raw_spills)
+    collect_bank_spills(pr, b.fps, fps_live, fps, loop_headers, fp_vregs, true, fp_caller_cap, 0u32, mut raw_spills)
 
     let frame = Arm64SpillFrame { next: spill_base, slots: Map.new(), vectors: pr.vals.any({ v => v.ty is .Prim(.V128) }) }
     for p in params {
@@ -712,6 +755,16 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     b.code.op_pc = Vec.filled(pr.ops.len(), 0u32)
     arm64_body(mut b, params, elided)
     b.code.homes = b.homes.clone()
+    b.code.lowering = LoweringProcTelemetry {
+        has_backend_data: true
+        stack_bytes: b.caller_stack_base
+        insn_count: b.code.insns.len()
+        has_loop: depths.any({ d => d > 0 })
+        is_leaf: b.is_leaf
+        vzeroupper_count: 0
+        vzeroupper_span: mallow.diag.Span.zero()
+        spilled: dedup_spilled_vars(raw_spills)
+    }
     b.code
 }
 

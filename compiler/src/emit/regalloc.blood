@@ -138,11 +138,12 @@ pub fn RegFlow.prune(mut f: RegFlow, optional: Vec<bool>) {
     }
 }
 
-/// Count the natural loops containing each IR block, in block ID order.
-priv fn compute_block_loop_depths(pr: mallow.ir.IrProc) -> Vec<u32> {
+/// Count the natural loops containing each IR block, and flag loop headers, in block ID order.
+pub fn compute_loop_info(pr: mallow.ir.IrProc) -> (Vec<u32>, Vec<bool>) {
     let nb = pr.blocks.len()
     let depths: Vec<u32> = Vec.filled(nb, 0u32)
-    if nb == 0 { return depths }
+    let headers: Vec<bool> = Vec.filled(nb, false)
+    if nb == 0 { return (depths, headers) }
     let succs: Vec<Vec<u64>> = Vec.filled(nb, [])
     let preds: Vec<Vec<u64>> = Vec.filled(nb, [])
     for e in pr.edges {
@@ -183,6 +184,7 @@ priv fn compute_block_loop_depths(pr: mallow.ir.IrProc) -> Vec<u32> {
     for be in back_edges {
         let tail = be.0
         let head = be.1
+        headers[head] = true
         let in_loop: Vec<bool> = Vec.filled(nb, false)
         in_loop[head] = true
         let q: Vec<u64> = []
@@ -207,7 +209,22 @@ priv fn compute_block_loop_depths(pr: mallow.ir.IrProc) -> Vec<u32> {
             }
         }
     }
-    depths
+    (depths, headers)
+}
+
+/// Count the natural loops containing each IR block, in block ID order.
+priv fn compute_block_loop_depths(pr: mallow.ir.IrProc) -> Vec<u32> {
+    compute_loop_info(pr).0
+}
+
+/// True if virtual register `v` is live at block `bi` entry or is one of its parameters.
+pub fn reg_live_at_block_entry(f: RegFlow, l: RegLiveness, bi: u64, v: u32) -> bool {
+    if bi >= f.blocks.len() || v >= f.vregs { return false }
+    let (p0, p1) = f.block_params(bi)
+    for p in p0..p1 { if f.params[p] == v { return true } }
+    if l.words == 0 { return false }
+    let (w, m) = reg_bit(bi * l.words, v)
+    w < l.live_in.len() && (l.live_in[w] & m) != 0
 }
 
 /// Estimate ten executions per enclosing loop. Without IR depths, approximate
@@ -387,6 +404,8 @@ pub struct RegAllocSpec {
     pub call_clobbered_live: Set<u32>
     /// Optional per-virtual-register encoding constraints, one bit per register.
     pub reg_masks: Vec<u64> = []
+    /// Virtual registers with maximum priority (`pin lease`): never spill while any unpinned node can spill.
+    pub pinned_reg: Set<u32> = Set.new()
 }
 
 @derive(Copy, Eq, Show)
@@ -402,6 +421,8 @@ pub struct RegAllocation {
     /// Registers that the prologue has to save, in pool order.
     pub used_callee_saved: Vec<u8>
     pub slots: u32
+    /// Peak number of simultaneously live registers in this bank during each virtual register's lifetime.
+    pub peak_live: Vec<u32> = []
 }
 
 // Coalesced registers form a class with one representative. Neighbour lists
@@ -414,6 +435,8 @@ priv struct RegGraph {
     color: Vec<u8>
     masks: Vec<u64>
     in_memory: Vec<bool>
+    pinned: Vec<bool>
+    peak: Vec<u32>
     mark: Vec<u32>
     epoch: u32
 }
@@ -494,13 +517,14 @@ priv fn RegFlow.origins(f: RegFlow, fixed_regs: Map<u32, u8>) -> Vec<(u64, u32)>
 priv fn reg_interference(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> RegGraph {
     let n = f.vregs.to_u64()
     let g = RegGraph { parent: [], near: Vec.filled(n, []), degree: Vec.filled(n, 0), color: Vec.filled(n, 255),
-        masks: [], in_memory: Vec.filled(n, false), mark: Vec.filled(n, 0), epoch: 0 }
+        masks: [], in_memory: Vec.filled(n, false), pinned: Vec.filled(n, false), peak: Vec.filled(n, 0), mark: Vec.filled(n, 0), epoch: 0 }
     let volatile = 0u64
     let preserved = 0u64
     for r in spec.caller_saved { volatile |= 1u64 << r.to_u64() }
     for r in spec.callee_saved { preserved |= 1u64 << r.to_u64() }
     for v in 0..f.vregs {
         g.parent.push(v)
+        g.pinned[v.to_u64()] = spec.pinned_reg.contains(v)
         let pool = if spec.call_clobbered_live.contains(v) { preserved } else { volatile | preserved }
         g.masks.push(if spec.reg_masks.is_empty() { pool } else { pool & spec.reg_masks[v.to_u64()] })
         if spec.fixed_regs.get_cloned(v) is .Some(r) { g.color[v.to_u64()] = r }
@@ -510,16 +534,26 @@ priv fn reg_interference(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> RegG
     let live = RegLiveSet.new(f.vregs)
     for bi in 0..f.blocks.len() {
         live.start_at_exit(l, bi)
+        let exit_active = 0u32
+        for v in live.items { if !g.in_memory[v.to_u64()] { exit_active += 1 } }
+        for v in live.items {
+            if exit_active > g.peak[v.to_u64()] { g.peak[v.to_u64()] = exit_active }
+        }
         let (o0, o1) = f.block_ops(bi)
         let oi = o1
         while oi > o0 {
             oi -= 1
             let (start, end) = f.op_refs(oi)
+            let after_active = 0u32
+            for v in live.items { if !g.in_memory[v.to_u64()] { after_active += 1 } }
             for r in start..end {
                 let (d, same) = match f.refs[r] {
                     .Def(d) => (d, d)
                     .Copy { dst, src } => (dst, src)
                     .Use(_) | .Dropped => continue
+                }
+                if live.slot[d.to_u64()] == 0 && !g.in_memory[d.to_u64()] && (same == d || live.slot[same.to_u64()] == 0) {
+                    after_active += 1
                 }
                 for v in live.items {
                     if v != d && v != same && reg_origin(origin, bi, v) != reg_origin(origin, bi, d) { reg_conflict(mut g, d, v) }
@@ -528,12 +562,36 @@ priv fn reg_interference(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> RegG
                     if f.refs[k] is .Def(e) | .Copy { dst: e, .. } && e != d { reg_conflict(mut g, d, e) }
                 }
             }
+            for v in live.items {
+                if after_active > g.peak[v.to_u64()] { g.peak[v.to_u64()] = after_active }
+            }
+            for r in start..end {
+                if f.refs[r] is .Def(d) | .Copy { dst: d, .. } {
+                    if after_active > g.peak[d.to_u64()] { g.peak[d.to_u64()] = after_active }
+                }
+            }
             live.before(f, oi)
+            let before_active = 0u32
+            for v in live.items { if !g.in_memory[v.to_u64()] { before_active += 1 } }
+            for v in live.items {
+                if before_active > g.peak[v.to_u64()] { g.peak[v.to_u64()] = before_active }
+            }
         }
         let (p0, p1) = f.block_params(bi)
+        let entry_active = 0u32
+        for v in live.items { if !g.in_memory[v.to_u64()] { entry_active += 1 } }
         for p in p0..p1 {
-            for v in live.items { if v != f.params[p] { reg_conflict(mut g, f.params[p], v) } }
-            for q in p + 1..p1 { reg_conflict(mut g, f.params[p], f.params[q]) }
+            let pv = f.params[p]
+            if live.slot[pv.to_u64()] == 0 && !g.in_memory[pv.to_u64()] { entry_active += 1 }
+        }
+        for v in live.items {
+            if entry_active > g.peak[v.to_u64()] { g.peak[v.to_u64()] = entry_active }
+        }
+        for p in p0..p1 {
+            let pv = f.params[p]
+            if entry_active > g.peak[pv.to_u64()] { g.peak[pv.to_u64()] = entry_active }
+            for v in live.items { if v != pv { reg_conflict(mut g, pv, v) } }
+            for q in p + 1..p1 { reg_conflict(mut g, pv, f.params[q]) }
         }
     }
     for v in 0..f.vregs {
@@ -585,6 +643,9 @@ priv fn RegGraph.coalesce(mut g: RegGraph, x: u32, y: u32) -> bool {
         }
     } else {
         let mask = g.allowed(a) & g.allowed(b)
+        // Never shrink a pinned class's available register pool by coalescing with a more restricted unpinned node.
+        if g.pinned[a.to_u64()] && !g.pinned[b.to_u64()] && mask != g.allowed(a) { return false }
+        if g.pinned[b.to_u64()] && !g.pinned[a.to_u64()] && mask != g.allowed(b) { return false }
         let hard = 0u32
         for t in near_a { if g.competes(mask, t) && !g.easy(t, if g.mark[t.to_u64()] == 0 { 1 } else { 0 }) { hard += 1 } }
         for t in near_b { if g.mark[t.to_u64()] == in_b && g.competes(mask, t) && !g.easy(t) { hard += 1 } }
@@ -592,6 +653,8 @@ priv fn RegGraph.coalesce(mut g: RegGraph, x: u32, y: u32) -> bool {
     }
     g.parent[b.to_u64()] = a
     g.masks[a.to_u64()] &= g.masks[b.to_u64()]
+    g.pinned[a.to_u64()] = g.pinned[a.to_u64()] || g.pinned[b.to_u64()]
+    if g.peak[b.to_u64()] > g.peak[a.to_u64()] { g.peak[a.to_u64()] = g.peak[b.to_u64()] }
     for t in shared { g.degree[t.to_u64()] -= 1 }
     for t in near_b {
         if g.mark[t.to_u64()] != in_b { continue }
@@ -659,6 +722,9 @@ pub fn allocate_registers(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> Reg
         if d != s { partners[d.to_u64()].push(s); partners[s.to_u64()].push(d) }
     }
 
+    let peak_live: Vec<u32> = Vec.with_capacity(n)
+    for v in 0..f.vregs { peak_live.push(g.peak[g.root(v).to_u64()]) }
+
     let left: Vec<bool> = Vec.filled(n, false)
     let waiting: Vec<u32> = []
     let ready: Vec<u32> = []
@@ -677,7 +743,11 @@ pub fn allocate_registers(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> Reg
                 if !left[v.to_u64()] { continue }
                 keep.push(v)
                 let cheaper = if best is .Some(b) {
-                    cost[v.to_u64()] * g.degree[b.to_u64()].to_u64() < cost[b.to_u64()] * g.degree[v.to_u64()].to_u64()
+                    if g.pinned[v.to_u64()] != g.pinned[b.to_u64()] {
+                        !g.pinned[v.to_u64()]
+                    } else {
+                        cost[v.to_u64()] * g.degree[b.to_u64()].to_u64() < cost[b.to_u64()] * g.degree[v.to_u64()].to_u64()
+                    }
                 } else { true }
                 if cheaper { best = .Some(v) }
             }
@@ -742,7 +812,7 @@ pub fn allocate_registers(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> Reg
     }
     let used: Vec<u8> = []
     for r in spec.callee_saved { if (saved >> r.to_u64()) & 1 != 0 { used.push(r) } }
-    let alloc = RegAllocation { homes, used_callee_saved: used, slots }
+    let alloc = RegAllocation { homes, used_callee_saved: used, slots, peak_live }
     assert verify_allocation(f, spec, alloc)
     alloc
 }

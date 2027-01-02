@@ -86,6 +86,7 @@ pub struct X86Proc {
     // the current Lean internal-call contract.
     pub stack_callees: Set<u32>
     pub pc_labels: Map<u32, str>
+    pub lowering: LoweringProcTelemetry = LoweringProcTelemetry {}
     guard_len: u64 = 0
     cfg: Option<X86CfgSource> = .None
 }
@@ -444,6 +445,18 @@ pub fn x86_frame_depth(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided:
     if lowered is .Some(x) { .Some(x.real_sp_depth) } else { .None }
 }
 
+/// Best-effort per-proc lowering telemetry for the Lowering Checker (`mallow check` / `mallow build`).
+pub fn x86_proc_lowering_telemetry(
+    idx: mallow.ir.ModuleIndex,
+    pr: mallow.ir.IrProc,
+    elided: Set<u64>,
+    reversed_views: Set<u64>
+) -> Option<LoweringProcTelemetry> {
+    if pr.kind is .Gpu | .Unsafe { return .None }
+    let lowered: Option<X86Proc> = try lower_proc_x86(idx, pr, 0, 0, 0, elided, reversed_views, false)
+    if lowered is .Some(x) { .Some(x.lowering) } else { .None }
+}
+
 // SysV passes each non-floating scalar in one GP word. Only the two
 // floating types use the independent XMM bank.
 priv fn sysv_call_shapes(pr: mallow.ir.IrProc, args: Vec<mallow.ir.ValId>) -> Vec<mallow.ir.AbiParamShape> {
@@ -625,11 +638,18 @@ priv fn x86_assigned(h: RegHome, fp: bool, base: u32, entry: ValHome) -> ValHome
 
 priv fn x86_allocate_bank(mut b: X86Bank, pr: mallow.ir.IrProc, fp: bool,
     move caller: Vec<u8>, callee: Vec<u8>, entry: Vec<HomePair>, raw: bool,
+    loop_headers: Vec<bool>, mut spills: Vec<SpilledVarInfo>,
     mut dead: Vec<bool>, mut homes: Vec<HomePair>, mut frame: u32) -> Vec<u8> fails { X86LowerError } {
     b.flow.prune(b.optional)
     let live = reg_liveness(b.flow)
     let fixed: Map<u32, u8> = Map.new()
     for r in 0..16u8 { fixed.insert(r.to_u32(), r) }
+    let pinned_reg: Set<u32> = Set.new()
+    for i in 0..pr.vals.len() {
+        if !pr.vals[i].is_pinned { continue }
+        if homes[i].primary is .Virtual(v, float) && fp == float { let _ = pinned_reg.insert(v) }
+        if !fp && homes[i].aux is .Some(.Virtual(v, _)) { let _ = pinned_reg.insert(v) }
+    }
     // A final u32 cast needs a zx32 checkpoint even if its producer
     // already wrote a dword. Put that checkpoint in EAX itself, folding
     // the self-move into the return transfer. No scratch use intervenes.
@@ -669,9 +689,19 @@ priv fn x86_allocate_bank(mut b: X86Bank, pr: mallow.ir.IrProc, fp: bool,
             }
         }
     }
+    let caller_cap = caller.len().to_u32()
+    let callee_cap = callee.len().to_u32()
     let alloc = allocate_registers(b.flow, live, RegAllocSpec { caller_saved: move caller, callee_saved: callee.clone(),
         fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: b.flow.move_hints(),
-        call_clobbered_live: live.across_calls.clone() })
+        call_clobbered_live: live.across_calls.clone(), pinned_reg })
+    if !(pr.kind is .Unsafe) {
+        let vregs: Vec<(u32, u32, bool)> = []
+        for i in 0..pr.vals.len() {
+            if homes[i].primary is .Virtual(v, float) && fp == float { vregs.push((i.to_u32(), v, false)) }
+            if !fp && homes[i].aux is .Some(.Virtual(v, _)) { vregs.push((i.to_u32(), v, true)) }
+        }
+        collect_bank_spills(pr, b.flow, live, alloc, loop_headers, vregs, fp, caller_cap, callee_cap, mut spills)
+    }
     for oi in 0..pr.ops.len() {
         if pr.ops[oi].dst_val() is .Some(d) && homes[d.to_u64()].primary is .Virtual(v, float) && fp == float
             && b.optional[v.to_u64()] && alloc.homes[v.to_u64()] is .Absent { dead[oi] = true }
@@ -1101,7 +1131,7 @@ priv fn lower_proc_x86(
         fold_guarded_ends(pr, def_op, cmp_vals, fat_len_src, mut slice_idx_fold)
     }
 
-    let loop_depths = compute_block_loop_depths(pr)
+    let (loop_depths, loop_headers) = compute_loop_info(pr)
     if !has_raw_asm {
         x86_loop_literals(pr, loop_depths, is_block_param, guard_inputs, mut const_vals, mut folded_const)
     }
@@ -1130,6 +1160,7 @@ priv fn lower_proc_x86(
             if a.imm.is_none() { reserved |= 1u64 << a.reg.to_u64() }
         }
     }
+    let raw_spills: Vec<SpilledVarInfo> = []
     let has_fp = pr.vals.any { v => v.ty is .Prim(.F32 | .F64) }
     // Allocate temporary registers outside the eight SysV argument slots.
     // Scalar conversions can need two candidates and one spilled input.
@@ -1152,7 +1183,7 @@ priv fn lower_proc_x86(
         let caller: Vec<u8> = []
         for r in 0..16u8 { if reserved & (1u64 << r.to_u64()) == 0 { caller.push(r) } }
         let _ = x86_allocate_bank(mut dry.fp, pr, true, move caller, [], param_entry_homes, has_raw_asm,
-            mut dead_ops, mut homes, mut cur_frame)?
+            loop_headers, mut raw_spills, mut dead_ops, mut homes, mut cur_frame)?
     }
 
     // RAX, R10 and R11 are scratch. RBP holds the budget in bounded procedures.
@@ -1161,7 +1192,7 @@ priv fn lower_proc_x86(
     let callee: Vec<mallow.isa.MachReg> = [.Rbx, .R12, .R13, .R14, .R15]
     if fuel.is_none() { callee.push(.Rbp) }
     let used = x86_allocate_bank(mut dry.gp, pr, false, caller.map { r => r.to_u8() }, callee.map { r => r.to_u8() },
-        param_entry_homes, has_raw_asm, mut dead_ops, mut homes, mut cur_frame)?
+        param_entry_homes, has_raw_asm, loop_headers, mut raw_spills, mut dead_ops, mut homes, mut cur_frame)?
     let spill_bytes = cur_frame - slots_end_frame + max_out_stack_bytes
     let saved_regs: Vec<mallow.isa.MachReg> = []
     if fuel.is_some() { saved_regs.push(.Rbp) }
@@ -1455,6 +1486,7 @@ priv fn lower_proc_x86(
             ElfEmitError { message } => fail X86LowerError { message }
         })
     } else { .None }
+    let insn_count = b.insns.len()
     let declared = pr.kind is .Unsafe
     let body: X86ProcBody = if declared || pr.has_unsafe_block {
         let unsafe_insns: Vec<X86UnsafeInsn> = []
@@ -1482,6 +1514,7 @@ priv fn lower_proc_x86(
         }
         .Safe(b.insns)
     }
+    let lowering = build_x86_telemetry(pr, real_local, insn_count, loop_depths, !has_calls, raw_spills)
     X86Proc {
         name: pr.name.clone()
         is_export: pr.is_export
@@ -1503,6 +1536,7 @@ priv fn lower_proc_x86(
         callee_symbols: b.callee_symbols
         stack_callees: b.stack_callees
         pc_labels: b.pc_labels
+        lowering
         cfg: move cfg
     }
 }

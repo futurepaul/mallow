@@ -85,6 +85,7 @@ priv struct ProcLowerer {
     const_args: Set<u32> = Set.new()
     // Names of arrays that an inlined body received without `mut`.
     read_only: Set<str> = Set.new()
+    match_notes: Vec<MatchLoweringNote> = []
     diags: Vec<mallow.diag.Diag>
 }
 
@@ -360,7 +361,7 @@ priv fn lower_proc(
     // Narrow enum arguments can arrive with unspecified ABI high bits.
     for p in abi_params {
         if p.ty is .Enum { .. } && p.ty.is_narrow_storage() {
-            let dst = alloc_val(mut lo, p.name, p.ty, false)
+            let dst = alloc_like(mut lo, p.val, p.name, p.ty)
             emit_op(mut lo, .Cast { dst, src: p.val, to_ty: p.ty.clone() })
             lo.locals.insert(p.name.clone(), dst)
         }
@@ -450,6 +451,9 @@ priv fn lower_proc(
         requires_preds: sig.requires_preds
         ensures_preds: sig.ensures_preds
         has_unsafe_block: lo.has_unsafe_block
+        no_spill: pr.no_spill
+        no_bounds_checks: pr.no_bounds_checks
+        match_notes: lo.match_notes
         span: sig.span
     }
 }
@@ -478,7 +482,7 @@ priv fn assign_abi_params(
     }
 
     for p in move params {
-        let vid = alloc_val(mut lo, p.name, p.ty, false)
+        let vid = alloc_val(mut lo, p.name, p.ty, false, false, true, .Some(p.span))
         tag_value(mut lo, vid, p.distinct_name)
         lo.locals.insert(p.name.clone(), vid)
 
@@ -565,13 +569,24 @@ priv fn assign_abi_params(
     out
 }
 
-priv fn alloc_val(mut lo: ProcLowerer, name: str, ty: IrType, is_saved: bool) -> ValId {
+priv fn alloc_val(
+    mut lo: ProcLowerer, name: str, ty: IrType, is_saved: bool,
+    is_pinned: bool = false, is_user_var: bool = false,
+    span_override: Option<mallow.diag.Span> = .None
+) -> ValId {
     if lo.target is .Ptx && ty is .Prim(.F64) {
         lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "f64 is not supported on target ptx"))
     }
     let id = ValId { idx: lo.vals.len().to_u32() }
-    lo.vals.push(ValMeta { id, name: name.clone(), ty: ty.clone(), is_saved })
+    let decl_span = span_override ?? lo.cur_span
+    lo.vals.push(ValMeta { id, name: name.clone(), ty: ty.clone(), is_saved, is_pinned, is_user_var, decl_span })
     id
+}
+
+priv fn alloc_like(mut lo: ProcLowerer, old: ValId, name: str, ty: IrType) -> ValId {
+    let om = lo.vals[old.idx.to_u64()]
+    let sp: Option<mallow.diag.Span> = if om.decl_span.line > 0 { .Some(om.decl_span) } else { .None }
+    alloc_val(mut lo, name, ty, om.is_saved, om.is_pinned, om.is_user_var, sp)
 }
 
 priv fn new_block(mut lo: ProcLowerer, label: str) -> BlockId {
@@ -584,14 +599,33 @@ priv fn new_block(mut lo: ProcLowerer, label: str) -> BlockId {
     id
 }
 
-priv fn add_block_param(mut lo: ProcLowerer, bb: BlockId, name: str, ty: IrType, is_saved: bool) -> ValId {
-    let vid = alloc_val(mut lo, name, ty, is_saved)
+priv fn add_block_param(
+    mut lo: ProcLowerer, bb: BlockId, name: str, ty: IrType, is_saved: bool,
+    is_pinned: bool = false, is_user_var: bool = false,
+    span_override: Option<mallow.diag.Span> = .None
+) -> ValId {
+    let pin = is_pinned
+    let user = is_user_var
+    let sp = span_override
+    if lo.locals.get_cloned(name) is .Some(old) {
+        let om = lo.vals[old.idx.to_u64()]
+        if om.is_pinned { pin = true }
+        if om.is_user_var { user = true }
+        if sp.is_none() && om.decl_span.line > 0 { sp = .Some(om.decl_span) }
+    }
+    let vid = alloc_val(mut lo, name, ty, is_saved, pin, user, sp)
     if lo.locals.get_cloned(name) is .Some(old) {
         let tag = value_tag(lo, old)
         tag_value(mut lo, vid, tag)
     }
     lo.block_params[bb.idx.to_u64()].push(vid)
     vid
+}
+
+priv fn add_block_param_like(mut lo: ProcLowerer, bb: BlockId, old: ValId, name: str, ty: IrType) -> ValId {
+    let om = lo.vals[old.idx.to_u64()]
+    let sp: Option<mallow.diag.Span> = if om.decl_span.line > 0 { .Some(om.decl_span) } else { .None }
+    add_block_param(mut lo, bb, name, ty, om.is_saved, om.is_pinned, om.is_user_var, sp)
 }
 
 priv fn emit_op(mut lo: ProcLowerer, move op: IrOp) {
@@ -813,7 +847,7 @@ priv fn join_guard(mut lo: ProcLowerer, move exits: Vec<Exit>, carried: Vec<str>
         values.clear()
         for name in carried {
             let .Some(v) = lo.locals.get_cloned(name) else { continue }
-            values.push(add_block_param(mut lo, bb, name, val_type(lo, v), lo.vals[v.idx.to_u64()].is_saved))
+            values.push(add_block_param_like(mut lo, bb, v, name, val_type(lo, v)))
         }
         for e in exits { emit_edge_args(mut lo, e.from, bb, e.kind, e.args.clone()) }
         lo.block_terminated[bb.idx.to_u64()] = true
@@ -1113,11 +1147,12 @@ priv fn is_const_zero(lo: ProcLowerer, v: ValId) -> bool {
 
 // Every local assignment creates a fresh SSA value and propagates provenance.
 priv fn bind_local(
-    mut lo: ProcLowerer, name: str, src: ValId, ty: IrType, saved: bool, tag: str
+    mut lo: ProcLowerer, name: str, src: ValId, ty: IrType, saved: bool, tag: str,
+    pinned: bool = false, is_user_var: bool = true, decl_span: Option<mallow.diag.Span> = .None
 ) {
     let word = lane_word(mut lo, src, ty)
     let cast = needs_conversion(mut lo, word, ty)
-    let dst = alloc_val(mut lo, name, ty, saved)
+    let dst = alloc_val(mut lo, name, ty, saved, pinned, is_user_var, decl_span)
     tag_value(mut lo, dst, tag)
     if lo.val_global.get_cloned(src.idx) is .Some(gid) { lo.val_global.insert(dst.idx, gid) }
     if ty.is_fat_handle() {
@@ -1168,9 +1203,12 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
     let sp = st.span
     lo.cur_span = sp
     match st.kind {
-        .Lease { name, saved, ty, init } => {
+        .Lease { name, saved, pinned, ty, init } => {
             if init is .Some(eid) && lo.module.exprs[eid.idx.to_u64()].kind is .Call { callee: ".alias", args } {
                 lower_alias(mut lo, name, ty, args[0], sp)
+                if pinned && lo.locals.get_cloned(name) is .Some(v) {
+                    lo.vals[v.idx.to_u64()].is_pinned = true
+                }
                 return
             }
             let init = if init is .Some(eid) && ty is .Some(tid) && lo.module.exprs[eid.idx.to_u64()].kind is .Call { callee, args }
@@ -1248,26 +1286,28 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                         decl_ty = ity.clone()
                     }
                 }
+                let user_var = pinned || (!name.starts_with("__inl_") && !name.starts_with("."))
                 declare_binding(mut lo, name)
                 if in_place(lo, decl_ty) {
-                    let dst = alloc_val(mut lo, name, decl_ty, saved)
+                    let dst = alloc_val(mut lo, name, decl_ty, saved, pinned, user_var, .Some(sp))
                     emit_op(mut lo, .Const { dst, value: 0, float_text: "", ty: decl_ty })
                     copy_register(mut lo, dst, init_v, sp)
                     lo.locals.insert(name, dst)
                     return
                 }
-                if !saved && is_inline_param(lo, name, init_eid, init_v, decl_ty, tag) {
+                if !saved && !pinned && is_inline_param(lo, name, init_eid, init_v, decl_ty, tag) {
                     lo.locals.insert(name, init_v)
                     return
                 }
-                bind_local(mut lo, name, init_v, decl_ty, saved, tag)
+                bind_local(mut lo, name, init_v, decl_ty, saved, tag, pinned, user_var, .Some(sp))
             } else {
+                let user_var = pinned || (!name.starts_with("__inl_") && !name.starts_with("."))
                 declare_binding(mut lo, name)
                 let decl_ty = decl_ty_opt ?? .Prim(.U64)
                 if !lo.in_unsafe && decl_ty.is_fat_handle() {
                     lo.diags.push(mallow.diag.Diag.at("E0302", sp, "fat handle '$name: ${decl_ty.display()}' requires an initializer"))
                 }
-                let dst = alloc_val(mut lo, name, decl_ty, saved)
+                let dst = alloc_val(mut lo, name, decl_ty, saved, pinned, user_var, .Some(sp))
                 if ty is .Some(tid) {
                     let tag = distinct_name(lo.module, lo.index, tid)
                     tag_value(mut lo, dst, tag)
@@ -1336,7 +1376,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             if !lower_effect(mut lo, eid, sp) { let _ = lower_expr(mut lo, eid) }
         }
         .If { cond, then_body, else_body } => lower_if(mut lo, cond, then_body, else_body)
-        .MatchEnum { subject, arms } => lower_match(mut lo, subject, arms, sp)
+        .MatchEnum { subject, arms, require_table } => lower_match(mut lo, subject, arms, require_table, sp)
         .Loop { body } => lower_loop(mut lo, body, .None)
         .While { cond, body } => lower_loop(mut lo, body, .Some(cond))
         .For { var, start, end, inclusive, body } => lower_for(mut lo, var, start, end, inclusive, body)
@@ -1498,7 +1538,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             let joined: Vec<ValId> = []
             for name in carried {
                 let .Some(v) = lo.locals.get_cloned(name) else { continue }
-                joined.push(add_block_param(mut lo, exit_bb, name, val_type(lo, v), lo.vals[v.idx.to_u64()].is_saved))
+                joined.push(add_block_param_like(mut lo, exit_bb, v, name, val_type(lo, v)))
             }
             lo.inline_stack.push(InlineTarget { exit_bb, ret_var: ret_var.clone(), ret_phi, carried: carried.clone(), scope })
             lower_stmts(mut lo, body)
@@ -1716,6 +1756,7 @@ priv fn lower_match_int(
     value: ValId,
     repr: mallow.syntax.PrimType,
     arms: Vec<mallow.syntax.MatchArm>,
+    require_table: bool,
     sp: mallow.diag.Span
 ) {
     let prior_errors = lo.diags.len()
@@ -1765,8 +1806,11 @@ priv fn lower_match_int(
     let is_signed = repr is .I8 | .I16 | .I32 | .I64
     let min_bits: u64 = 0
     let max_bits: u64 = 0
-    let use_jump_table = false
-    if all_cases.len() >= JUMP_TABLE_MIN_CASES && !lo.target.is_gpu() {
+    let non_def_arms: u64 = if arms.len() > 0 { arms.len() - 1 } else { 0 }
+    let span_diff: u64 = 0
+    let has_bounds = false
+    if !all_cases.is_empty() {
+        has_bounds = true
         min_bits = all_cases[0].0
         max_bits = all_cases[0].0
         for ci in 1..all_cases.len() {
@@ -1779,10 +1823,35 @@ priv fn lower_match_int(
                 if b > max_bits { max_bits = b }
             }
         }
-        let diff = max_bits.wrapping_sub(min_bits)
-        let non_def_arms = if arms.len() > 0 { arms.len() - 1 } else { 0 }
-        let wasm_ok = !(lo.target is .Wasm32) || non_def_arms <= WASM_JUMP_TABLE_MAX_ARMS
-        use_jump_table = diff < JUMP_TABLE_MAX_SPAN && wasm_ok
+        span_diff = max_bits.wrapping_sub(min_bits)
+    }
+    let wasm_ok = !(lo.target is .Wasm32) || non_def_arms <= WASM_JUMP_TABLE_MAX_ARMS
+    let use_jump_table = all_cases.len() >= JUMP_TABLE_MIN_CASES && !lo.target.is_gpu()
+        && has_bounds && span_diff < JUMP_TABLE_MAX_SPAN && wasm_ok
+    let span_overflow = has_bounds && span_diff == std.u64.MAX
+    let table_span = if !has_bounds { 0u64 } else if span_overflow { std.u64.MAX } else { span_diff + 1 }
+    if use_jump_table {
+        lo.match_notes.push(MatchLoweringNote {
+            span: sp, require_table, lowered_as_table: true
+            arms: non_def_arms.to_u32(), cases: all_cases.len().to_u32()
+            table_span, span_overflow: false, reason: ""
+        })
+    } else if require_table || (all_cases.len() >= JUMP_TABLE_MIN_CASES && !lo.target.is_gpu()) {
+        let reason: str = if lo.target.is_gpu() {
+            "GPU target '${lo.target.name()}' does not support jump tables"
+        } else if all_cases.len() < JUMP_TABLE_MIN_CASES {
+            "only ${all_cases.len()} case(s) (minimum is ${JUMP_TABLE_MIN_CASES})"
+        } else if span_diff >= JUMP_TABLE_MAX_SPAN {
+            let sp_s = if span_overflow { "> ${JUMP_TABLE_MAX_SPAN} (full 64-bit range)" } else { "$table_span" }
+            "case span $sp_s exceeds maximum ${JUMP_TABLE_MAX_SPAN}"
+        } else {
+            "$non_def_arms arms exceed wasm32 maximum ${WASM_JUMP_TABLE_MAX_ARMS}"
+        }
+        lo.match_notes.push(MatchLoweringNote {
+            span: sp, require_table, lowered_as_table: false
+            arms: non_def_arms.to_u32(), cases: all_cases.len().to_u32()
+            table_span, span_overflow, reason
+        })
     }
 
     if use_jump_table && def_arm_idx is .Some(def_ai) {
@@ -1868,7 +1937,7 @@ priv fn lower_match_int(
     let merge = new_block(mut lo, "match_merge")
     for var in carried {
         if lo.locals.get_cloned(var) is .Some(v) {
-            let phi = add_block_param(mut lo, merge, var, val_type(lo, v), lo.vals[v.idx.to_u64()].is_saved)
+            let phi = add_block_param_like(mut lo, merge, v, var, val_type(lo, v))
             lo.locals.insert(var.clone(), phi)
         }
     }
@@ -1882,12 +1951,13 @@ priv fn lower_match(
     mut lo: ProcLowerer,
     subject: mallow.syntax.ExprId,
     arms: Vec<mallow.syntax.MatchArm>,
+    require_table: bool,
     sp: mallow.diag.Span
 ) {
     // Evaluate once, including when the scrutinee is a procedure call.
     let value = lower_expr(mut lo, subject)
     if val_type(lo, value) is .Prim(repr) && repr is .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64 {
-        lower_match_int(mut lo, value, repr, arms, sp)
+        lower_match_int(mut lo, value, repr, arms, require_table, sp)
         return
     }
     let .Enum { name, repr } = val_type(lo, value) else {
@@ -1927,6 +1997,15 @@ priv fn lower_match(
     }
 
     if lo.diags.len() != prior_errors { return }
+    if require_table {
+        let non_def = if wildcard && arms.len() > 0 { arms.len() - 1 } else { arms.len() }
+        lo.match_notes.push(MatchLoweringNote {
+            span: sp, require_table: true, lowered_as_table: false
+            arms: non_def.to_u32(), cases: covered.len().to_u32()
+            table_span: 0, span_overflow: false
+            reason: "scrutinee is enum '$name', not a runtime integer (cast with ${repr.name()}(expr) for an O(1) jump table)"
+        })
+    }
 
     // Each alternative branches to the same arm body. Exhaustiveness
     // makes the final arm unconditional, even without an explicit wildcard.
@@ -1974,7 +2053,7 @@ priv fn lower_match(
     let merge = new_block(mut lo, "match_merge")
     for var in carried {
         if lo.locals.get_cloned(var) is .Some(v) {
-            let phi = add_block_param(mut lo, merge, var, val_type(lo, v), lo.vals[v.idx.to_u64()].is_saved)
+            let phi = add_block_param_like(mut lo, merge, v, var, val_type(lo, v))
             lo.locals.insert(var.clone(), phi)
         }
     }
@@ -2113,7 +2192,7 @@ priv fn lower_branches(
             let tv = then_locals.get_cloned(k) ?? pv
             let ev = else_locals.get_cloned(k) ?? pv
             if tv != ev {
-                let phi = add_block_param(mut lo, merge, k, val_type(lo, pv), lo.vals[pv.idx.to_u64()].is_saved)
+                let phi = add_block_param_like(mut lo, merge, pv, k, val_type(lo, pv))
                 then_args.push(tv)
                 else_args.push(ev)
                 lo.locals.insert(k.clone(), phi)
@@ -2161,10 +2240,9 @@ priv fn enter_loop(
         carried.push(name.clone())
         entry.push(v)
         let ty = val_type(lo, v)
-        let saved = lo.vals[v.idx.to_u64()].is_saved
-        let _ = add_block_param(mut lo, head, name, ty, saved)
-        if step is .Some(bb) { let _ = add_block_param(mut lo, bb, name, ty, saved) }
-        let _ = add_block_param(mut lo, exit, name, ty, saved)
+        let _ = add_block_param_like(mut lo, head, v, name, ty)
+        if step is .Some(bb) { let _ = add_block_param_like(mut lo, bb, v, name, ty) }
+        let _ = add_block_param_like(mut lo, exit, v, name, ty)
     }
     jump(mut lo, head, move entry)
     bind_loop_params(mut lo, head)
@@ -2249,8 +2327,8 @@ priv fn lower_for(
     let step_bb = new_block(mut lo, "for_step")
     let exit_bb = new_block(mut lo, "for_exit")
 
-    let head_idx_phi = add_block_param(mut lo, head_bb, var, iv_ty, false)
-    let step_idx_phi = add_block_param(mut lo, step_bb, var, iv_ty, false)
+    let head_idx_phi = add_block_param(mut lo, head_bb, var, iv_ty, false, false, true, .Some(lo.cur_span))
+    let step_idx_phi = add_block_param(mut lo, step_bb, var, iv_ty, false, false, true, .Some(lo.cur_span))
     tag_value(mut lo, head_idx_phi, tag)
     tag_value(mut lo, step_idx_phi, tag)
     let outer_carried = enter_loop(mut lo, body, head_bb, exit_bb, .Some(step_bb), var, [start_v])
@@ -2819,11 +2897,18 @@ priv fn lower_assign(
                 // Preserve the declared integer width/signedness of an existing local so assigning
                 // e.g. a `u32` layout field or `i64` return into a `u64` local keeps 64-bit unsigned ops!
                 let preserve_saved = false
+                let preserve_pinned = false
+                let preserve_user = true
+                let preserve_span: Option<mallow.diag.Span> = .None
                 let fty = val_type(lo, final_v)
                 let dst_ty = fty.clone()
                 if lo.locals.get_cloned(name) is .Some(old_v) {
                     check_distinct(value_tag(lo, old_v), tag, sp, mut lo.diags)
-                    preserve_saved = lo.vals[old_v.idx.to_u64()].is_saved
+                    let om = lo.vals[old_v.idx.to_u64()]
+                    preserve_saved = om.is_saved
+                    preserve_pinned = om.is_pinned
+                    preserve_user = om.is_user_var
+                    if om.decl_span.line > 0 { preserve_span = .Some(om.decl_span) }
                     let oty = val_type(lo, old_v)
                     if in_place(lo, oty) {
                         copy_register(mut lo, old_v, final_v, sp)
@@ -2840,7 +2925,7 @@ priv fn lower_assign(
                 } else if !lo.in_unsafe {
                     lo.diags.push(mallow.diag.Diag.at("E0301", sp, "assignment to undefined variable '$name'"))
                 }
-                bind_local(mut lo, name, final_v, dst_ty, preserve_saved, tag)
+                bind_local(mut lo, name, final_v, dst_ty, preserve_saved, tag, preserve_pinned, preserve_user, preserve_span)
             }
         }
         .Index { base, index } => {
@@ -4822,7 +4907,7 @@ priv fn lower_safe_x86_asm(
                         else if bits == 32 { ty is .Prim(.U32 | .U64) }
                         else { ty is .Prim(.U16 | .U32 | .U64) }
                     if ok_ty {
-                        let dst = alloc_val(mut lo, dname, ty, lo.vals[old_v.idx.to_u64()].is_saved)
+                        let dst = alloc_like(mut lo, old_v, dname, ty)
                         emit_op(mut lo, .MaskToGpr { dst, mask, bits })
                         lo.locals.insert(dname, dst)
                         return true
@@ -5085,7 +5170,7 @@ priv fn lower_safe_x86_asm(
                 let dname = unwrap_asm_var(op0)
                 if lo.locals.get_cloned(dname) is .Some(old_v) {
                     let out_bytes: u32 = if mnemonic == "vmovq" { 8 } else { 4 }
-                    let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
+                    let dst = alloc_like(mut lo, old_v, dname, val_type(lo, old_v))
                     emit_op(mut lo, .SimdToGpr { mnemonic: mnemonic.clone(), dst, src_vec: vector_operand(lo, op1), out_bytes })
                     lo.locals.insert(dname, dst)
                     return true
@@ -5104,7 +5189,7 @@ priv fn lower_safe_x86_asm(
             } else {
                 4
             }
-            let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
+            let dst = alloc_like(mut lo, old_v, dname, val_type(lo, old_v))
             emit_op(mut lo, .SimdToGpr { mnemonic: mnemonic.clone(), dst, src_vec: vector_operand(lo, src_vec), out_bytes })
             lo.locals.insert(dname, dst)
             return true
@@ -5166,7 +5251,7 @@ priv fn lower_safe_x86_asm(
         if lo.locals.get_cloned(dname) is .Some(old_v) {
             if lo.locals.get_cloned(sname) is .Some(sv) {
                 let bits: u8 = if op0.starts_with("reg32") || (val_type(lo, sv) is .Prim(.U32) | .Prim(.I32)) { 32 } else { 64 }
-                let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
+                let dst = alloc_like(mut lo, old_v, dname, val_type(lo, old_v))
                 emit_op(mut lo, .ScalarBitOp { op: mnemonic.clone(), dst, src: sv, bits, expression: false })
                 lo.locals.insert(dname, dst)
                 return true
@@ -5178,7 +5263,7 @@ priv fn lower_safe_x86_asm(
         let dname = unwrap_asm_var(op0)
         if lo.locals.get_cloned(dname) is .Some(old_v) {
             let bits: u8 = if op0.starts_with("reg32") || (val_type(lo, old_v) is .Prim(.U32) | .Prim(.I32)) { 32 } else { 64 }
-            let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
+            let dst = alloc_like(mut lo, old_v, dname, val_type(lo, old_v))
             emit_op(mut lo, .ScalarBitOp { op: "bswap", dst, src: old_v, bits, expression: false })
             lo.locals.insert(dname, dst)
             return true
@@ -5252,7 +5337,7 @@ priv fn lower_safe_arm64_asm(
             "$mnemonic requires two 32-bit or two 64-bit integer leases, got ${ty.display()} and ${from.display()}"))
         return true
     }
-    let dst = alloc_val(mut lo, name, ty, lo.vals[old.idx.to_u64()].is_saved)
+    let dst = alloc_like(mut lo, old, name, ty)
     emit_op(mut lo, .ScalarBitOp { op: mnemonic.clone(), dst, src, bits: ty.storage_bits(), expression: false })
     lo.locals.insert(name, dst)
     true

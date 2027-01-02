@@ -236,7 +236,7 @@ pub fn stmt_parts(kind: StmtKind) -> (Vec<ExprId>, Vec<Vec<StmtId>>) {
             for e in [start, end, iter_expr] { if e is .Some(x) { exprs.push(x) } }
             bodies.push(body.clone())
         }
-        .MatchEnum { subject, arms } => {
+        .MatchEnum { subject, arms, .. } => {
             exprs.push(subject)
             for a in arms { bodies.push(a.body.clone()) }
         }
@@ -913,7 +913,7 @@ priv fn collect_calls(m: Module, stmts: Vec<StmtId>, early: bool, mut calls: Vec
                 collect_calls(m, then_body, early, mut calls)
                 collect_calls(m, else_body, early, mut calls)
             }
-            .MatchEnum { subject, arms } => {
+            .MatchEnum { subject, arms, .. } => {
                 expr_calls(m, subject, early, mut calls)
                 for arm in arms { collect_calls(m, arm.body, early, mut calls) }
             }
@@ -1020,7 +1020,7 @@ priv fn inline_result(
         }
         return value
     }
-    let kind: StmtKind = .Lease { name: tmp.clone(), saved: false, ty, init: .None }
+    let kind: StmtKind = .Lease { name: tmp.clone(), saved: false, pinned: false, ty, init: .None }
     out.push(ex.module.add_stmt(Stmt { kind, span: sp }))
     if expanded {
         out.push(ex.module.add_stmt(Stmt { kind: .InlineScope { ret_var: .Some(tmp.clone()), body }, span: sp }))
@@ -1035,10 +1035,10 @@ priv fn inline_result(
 // `.alias_array` does the same for a shared array that the new name may only
 // read, and `.alias_mut_array` for one that it may write.
 priv fn alias_lease(
-    mut m: Module, name: str, ty: Option<TypeId>, value: ExprId, sp: mallow.diag.Span, callee: str = ".alias"
+    mut m: Module, name: str, ty: Option<TypeId>, value: ExprId, sp: mallow.diag.Span, callee: str = ".alias", pinned: bool = false
 ) -> StmtId {
     let init = m.add_expr(Expr { kind: .Call { callee: callee.clone(), args: [value] }, span: sp })
-    m.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, ty, init: .Some(init) }, span: sp })
+    m.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, pinned, ty, init: .Some(init) }, span: sp })
 }
 
 priv fn is_alias(callee: str) -> bool { callee.starts_with(".alias") }
@@ -1145,7 +1145,7 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
                 }
             }
         }
-        .MatchEnum { subject, arms } => {
+        .MatchEnum { subject, arms, require_table } => {
             let subject = expand_expr(mut ex, subject, depth, mut out)
             let expanded: Vec<MatchArm> = []
             for a in arms {
@@ -1162,7 +1162,7 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
                 let body = expand_stmts(mut ex, a.body, depth + 1)
                 expanded.push(MatchArm { patterns: pats, body, span: a.span })
             }
-            out.push(ex.module.add_stmt(Stmt { kind: .MatchEnum { subject, arms: expanded }, span: sp }))
+            out.push(ex.module.add_stmt(Stmt { kind: .MatchEnum { subject, arms: expanded, require_table }, span: sp }))
         }
         .MatchTarget { arms } => {
             // Doing nothing on a target nobody considered would still certify.
@@ -1183,13 +1183,13 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
             let nb = expand_stmts(mut ex, body, depth + 1)
             out.push(ex.module.add_stmt(Stmt { kind: .Unsafe { body: nb }, span: sp }))
         }
-        .Lease { name, saved, ty, init } => {
+        .Lease { name, saved, pinned, ty, init } => {
             let init = expand_optional(mut ex, init, depth, mut out)
             if init is .Some(value) && plain_name(ex.module, value) is .Some(result) && ex.owned.remove(result) {
-                out.push(alias_lease(mut ex.module, name, ty, value, sp))
+                out.push(alias_lease(mut ex.module, name, ty, value, sp, ".alias", pinned))
                 return
             }
-            out.push(ex.module.add_stmt(Stmt { kind: .Lease { name, saved, ty, init }, span: sp }))
+            out.push(ex.module.add_stmt(Stmt { kind: .Lease { name, saved, pinned, ty, init }, span: sp }))
         }
         .Slot { name, ty, init } => {
             let init = expand_optional(mut ex, init, depth, mut out)
@@ -1410,7 +1410,7 @@ priv fn hold_values(
         let sp = prev.span
         let name = "__inl_${ex.next_hygiene}_arg"
         ex.next_hygiene += 1
-        let kind: StmtKind = .Lease { name: name.clone(), saved: false, ty: .None, init: .Some(values[j]) }
+        let kind: StmtKind = .Lease { name: name.clone(), saved: false, pinned: false, ty: .None, init: .Some(values[j]) }
         out.push(ex.module.add_stmt(Stmt { kind, span: sp }))
         values[j] = ex.module.add_expr(Expr { kind: .Ident(name), span: sp })
     }
@@ -1560,7 +1560,7 @@ priv fn expand_logical(
     let name = "__inl_${ex.next_hygiene}_cond"
     ex.next_hygiene += 1
     let ty = ex.module.add_type(TypeNode { kind: .Prim(.Bool), span: sp })
-    out.push(ex.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, ty: .Some(ty), init: .None }, span: sp }))
+    out.push(ex.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, pinned: false, ty: .Some(ty), init: .None }, span: sp }))
     let settled = operand_test(mut ex, left)
     if op is .And { settled = ex.module.add_expr(Expr { kind: .Unary { op: .Not, operand: settled }, span: sp }) }
     let leave = return_bool(mut ex.module, op is .Or, sp)
@@ -1699,7 +1699,7 @@ priv fn inline_body(
         }
         rename.insert(param.name, fresh.clone())
         scope.push(ex.module.add_stmt(Stmt {
-            kind: .Lease { name: fresh, saved: false, ty: .Some(param.ty), init: .Some(args[i]) }
+            kind: .Lease { name: fresh, saved: false, pinned: false, ty: .Some(param.ty), init: .Some(args[i]) }
             span: sp
         }))
     }
@@ -1753,7 +1753,7 @@ priv fn expand_block(
         if shared {
             out.push(alias_lease(mut ex.module, fresh, .Some(ty), args[i], sp))
         } else {
-            let kind: StmtKind = .Lease { name: fresh.clone(), saved: false, ty: .Some(ty), init: .Some(args[i]) }
+            let kind: StmtKind = .Lease { name: fresh.clone(), saved: false, pinned: false, ty: .Some(ty), init: .Some(args[i]) }
             out.push(ex.module.add_stmt(Stmt { kind, span: sp }))
         }
         rename.insert(name, fresh)
@@ -2076,11 +2076,11 @@ priv fn clone_stmts_hygienic(
         let st = m.stmts[sid.idx.to_u64()].clone()
         let sp = st.span
         let kind: StmtKind = match st.kind {
-            .Lease { name, saved, ty, init } => {
+            .Lease { name, saved, pinned, ty, init } => {
                 let new_init = clone_optional_expr(mut m, init, rename, expr_subst)
                 let fresh = "${prefix}${name}"
                 rename.insert(name, fresh.clone())
-                .Lease { name: fresh, saved, ty, init: new_init }
+                .Lease { name: fresh, saved, pinned, ty, init: new_init }
             }
             .Slot { name, ty, init } => {
                 let new_init = clone_optional_expr(mut m, init, rename, expr_subst)
@@ -2176,7 +2176,7 @@ priv fn clone_stmts_hygienic(
             }
             .Label(lname) => .Label("${prefix}${lname}")
             .CompileError(msg) => .CompileError(clone_expr_hygienic(mut m, msg, rename, expr_subst))
-            .MatchEnum { subject, arms } => {
+            .MatchEnum { subject, arms, require_table } => {
                 let value = clone_expr_hygienic(mut m, subject, rename, expr_subst)
                 let new_arms: Vec<MatchArm> = []
                 for a in arms {
@@ -2199,7 +2199,7 @@ priv fn clone_stmts_hygienic(
                     let body = clone_stmts_hygienic(mut m, a.body, prefix, mut local, expr_subst)
                     new_arms.push(MatchArm { patterns: pats, body, span: a.span })
                 }
-                .MatchEnum { subject: value, arms: new_arms }
+                .MatchEnum { subject: value, arms: new_arms, require_table }
             }
             .MatchTarget { arms } => {
                 let new_arms: Vec<TargetArm> = []

@@ -1596,6 +1596,8 @@ priv fn merge_imported_ast(
         for pr in src.procs {
             if pr.kind is .Inline && seen_procs.insert(pr.name.clone()) {
                 dst.procs.push(mallow.syntax.ProcDecl {
+                    no_spill: pr.no_spill
+                    no_bounds_checks: pr.no_bounds_checks
                     name: pr.name.clone()
                     kind: .Inline
                     is_export: false
@@ -1710,7 +1712,7 @@ priv fn shift_expr(e: mallow.syntax.Expr, e_off: u32) -> mallow.syntax.Expr {
 
 priv fn shift_stmt(st: mallow.syntax.Stmt, e_off: u32, s_off: u32, t_off: u32) -> mallow.syntax.Stmt {
     let kind: mallow.syntax.StmtKind = match st.kind {
-        .Lease { name, saved, ty, init } => .Lease { name: name.clone(), saved, ty: shift_opt_tid(ty, t_off), init: shift_opt_eid(init, e_off) }
+        .Lease { name, saved, pinned, ty, init } => .Lease { name: name.clone(), saved, pinned, ty: shift_opt_tid(ty, t_off), init: shift_opt_eid(init, e_off) }
         .Slot { name, ty, init } => .Slot { name: name.clone(), ty: shift_tid(ty, t_off), init: shift_opt_eid(init, e_off) }
         .Shared { name, ty } => .Shared { name: name.clone(), ty: shift_tid(ty, t_off) }
         .Assign { target, op, value } => .Assign { target: shift_eid(target, e_off), op, value: shift_eid(value, e_off) }
@@ -1751,14 +1753,14 @@ priv fn shift_stmt(st: mallow.syntax.Stmt, e_off: u32, s_off: u32, t_off: u32) -
         .Unsafe { body } => .Unsafe { body: shift_sids(body, s_off) }
         .InlineScope { ret_var, body } => .InlineScope { ret_var: ret_var.clone(), body: shift_sids(body, s_off) }
         .BlockCall { call, params, body } => .BlockCall { call: shift_eid(call, e_off), params: params.clone(), body: shift_sids(body, s_off) }
-        .MatchEnum { subject, arms } => {
+        .MatchEnum { subject, arms, require_table } => {
             let shifted: Vec<mallow.syntax.MatchArm> = []
             for a in arms {
                 shifted.push(mallow.syntax.MatchArm {
                     patterns: a.patterns.clone(), body: shift_sids(a.body, s_off), span: a.span
                 })
             }
-            .MatchEnum { subject: shift_eid(subject, e_off), arms: shifted }
+            .MatchEnum { subject: shift_eid(subject, e_off), arms: shifted, require_table }
         }
         .Break | .Continue | .Label(_) | .Asm { .. } => st.kind.clone()
     }

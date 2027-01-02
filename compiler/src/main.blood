@@ -97,7 +97,7 @@ priv fn usage_text() -> str {
 
         Usage:
           mallow --version | -V
-          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--require-ptx-race-static] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
+          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--require-ptx-race-static] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--strict-lowering | -Wno-lowering] [--lowering-report] [--report-proc <name>] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
           mallow verify [--hermetic] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--assumptions] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
           mallow export-lean [--target x86_64|arm64|wasm32|ptx] [--emit elf|macho|wasm|ptx] <file.mlw> [--only <name>] -o <Impl.lean>
           mallow import-wasm <file.wasm> [--export <name>...] [-m <ModuleName>] -o <RefWasm.lean>
@@ -108,7 +108,7 @@ priv fn usage_text() -> str {
           mallow diff-check <file.mlw> [--proc <name>]
           mallow objcheck <file.mlw>
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
-          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--require-ptx-race-static] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
+          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--require-ptx-race-static] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--strict-lowering | -Wno-lowering] [--lowering-report] [--report-proc <name>] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
           mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
@@ -183,6 +183,11 @@ priv fn usage_text() -> str {
         --emit-stats prints GAS instruction and stack counts on stderr for x86_64 and arm64.
         It lists up to ten procedures, ranked by stack accesses in loops, then instruction count.
         Loops span backward branches. This flag alone does not make check run Lean.
+
+        Lowering contracts (`pin lease`, `no_spill`, `no_bounds_checks`, `table match`) are hard
+        errors (E0801..E0804) in both check and build. Default-on lowering warnings (W0801..W0804)
+        go to stderr; --strict-lowering promotes them to hard errors, -Wno-lowering silences them.
+        --lowering-report and --report-proc <name> print per-procedure lowering summaries on stderr.
 
         --timings adds a phase breakdown to the elapsed time that check and build print on stderr.
         It repeats verification and the Lean calls to measure them, and leaves that out of the total.
@@ -318,6 +323,86 @@ priv fn TvFlags.all_found(f: TvFlags, reports: Vec<mallow.verify.TvCoverageRepor
 priv fn TvFlags.allow_build(f: TvFlags, path: str, target: mallow.syntax.TargetArch, tv: mallow.verify.TvCoverageReport) -> bool
     needs { std.sys.Stdio } {
     f.settle(path, target, tv, true) && f.all_found([tv.clone()])
+}
+
+/// `--strict-lowering`, `-Wno-lowering`, `--lowering-report`, and `--report-proc <name>`.
+priv struct LoweringFlags {
+    cfg: mallow.emit.LoweringCheckConfig = mallow.emit.LoweringCheckConfig {}
+}
+
+priv fn LoweringFlags.read(mut f: LoweringFlags, args: Vec<str>, i: u64) -> Option<u64> needs { std.sys.Stdio } {
+    match args[i] {
+        "--strict-lowering" => { f.cfg.strict = true; .Some(1) }
+        "-Wno-lowering" => { f.cfg.suppress_warnings = true; .Some(1) }
+        "--lowering-report" => { f.cfg.report_all = true; .Some(1) }
+        "--report-proc" => {
+            if i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("-") {
+                std.sys.Stdio.eprintln("error: --report-proc requires a procedure name")
+                return .None
+            }
+            f.cfg.report_procs.push(args[i + 1].clone())
+            .Some(2)
+        }
+        _ => .Some(0)
+    }
+}
+
+priv fn LoweringFlags.valid(f: LoweringFlags) -> bool needs { std.sys.Stdio } {
+    if f.cfg.strict && f.cfg.suppress_warnings {
+        std.sys.Stdio.eprintln("error: --strict-lowering and -Wno-lowering contradict each other; pass one")
+        return false
+    }
+    true
+}
+
+priv fn run_lowering_checks_single(
+    path: str,
+    src: str,
+    ir: mallow.ir.IrModule,
+    vrep: mallow.verify.ModuleVerifyReport,
+    cfg: mallow.emit.LoweringCheckConfig,
+    precomputed: Map<str, mallow.emit.LoweringProcTelemetry> = Map.new()
+) -> bool needs { std.sys.Stdio } {
+    let lines: Vec<str> = []
+    let matched: Set<str> = Set.new()
+    let rep = mallow.emit.check_module_lowering(ir, vrep, precomputed)
+    let failed = mallow.emit.render_lowering_report(rep, cfg, path, src, mut lines, mut matched)
+    for wanted in cfg.report_procs {
+        if !matched.contains(wanted) {
+            lines.push("lowering: no procedure named '$wanted'")
+        }
+    }
+    for line in lines { std.sys.Stdio.eprintln(line) }
+    !failed
+}
+
+priv fn run_lowering_checks_workspace(
+    modules: Vec<mallow.verify.WorkspaceModuleResult>,
+    cfg: mallow.emit.LoweringCheckConfig,
+    root_precomputed: Map<str, mallow.emit.LoweringProcTelemetry> = Map.new()
+) -> bool needs { std.sys.Stdio } {
+    let lines: Vec<str> = []
+    let matched: Set<str> = Set.new()
+    let failed = false
+    let empty_pre: Map<str, mallow.emit.LoweringProcTelemetry> = Map.new()
+    for mi in 0..modules.len() {
+        let m = modules[mi]
+        let rep = if mi == 0 {
+            mallow.emit.check_module_lowering(m.ir, m.verify_report, root_precomputed)
+        } else {
+            mallow.emit.check_module_lowering(m.ir, m.verify_report, empty_pre)
+        }
+        if mallow.emit.render_lowering_report(rep, cfg, m.path, m.src, mut lines, mut matched) {
+            failed = true
+        }
+    }
+    for wanted in cfg.report_procs {
+        if !matched.contains(wanted) {
+            lines.push("lowering: no procedure named '$wanted'")
+        }
+    }
+    for line in lines { std.sys.Stdio.eprintln(line) }
+    !failed
 }
 
 /// Phase times in nanoseconds, filled in only under `--timings`.
@@ -989,6 +1074,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let run_objcheck = false
     let show_assumptions = false
     let emit_stats = false
+    let lc = LoweringFlags {}
     let tv = TvFlags {}
     let require_ptx_static = false
     let target_override: Option<mallow.syntax.TargetArch> = .None
@@ -1002,6 +1088,8 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             i += used
             continue
         }
+        let .Some(lused) = lc.read(args, i) else { return 2 }
+        if lused > 0 { i += lused; continue }
         if a == "--certify" || a == "--certify-inproc" {
             // Both spellings run the embedded checker on the object `build` emits.
             certify = true
@@ -1053,8 +1141,9 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         }
         i += 1
     }
+    if !lc.valid() { return 2 }
     if paths.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--require-ptx-race-static] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ...] <file.mlw|dir> [...]")
+        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--require-ptx-race-static] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--strict-lowering | -Wno-lowering] [--lowering-report] [--report-proc <name>] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ...] <file.mlw|dir> [...]")
         return 2
     }
 
@@ -1098,6 +1187,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             std.sys.Stdio.eprintln("error: --require-ptx-race-static requires a PTX kernel")
             return 2
         }
+        if !run_lowering_checks_workspace(ws.modules, lc.cfg) { return 1 }
         let valid = true
         let coverage: Vec<mallow.verify.TvCoverageReport> = []
         let uncompared: Vec<str> = []
@@ -1221,6 +1311,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         std.sys.Stdio.eprintln("error[E0701]: --deny-unsafe: '$path' contains an unsafe procedure or block")
         return 1
     }
+    if !run_lowering_checks_single(path, src, res.ir, vrep, lc.cfg) { return 1 }
     if emit_stats { report_emit_stats(res.ir, 0) }
     let summary = "ok: $path (target=${res.ir.target.name()}, procs=${vrep.procs.len()}, bounds elided=${vrep.elided_checks}/${vrep.total_checks}, max stack=${vrep.max_stack_bytes}B)\n"
     write_stdout(summary)
@@ -1493,6 +1584,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let cert_path: str = ""
     let extra = BuildExtras {}
     let emit_stats = false
+    let lc = LoweringFlags {}
     let tv = TvFlags {}
     let require_ptx_static = false
     let target_override: Option<mallow.syntax.TargetArch> = .None
@@ -1504,6 +1596,8 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             i += used
             continue
         }
+        let .Some(lused) = lc.read(args, i) else { return 2 }
+        if lused > 0 { i += lused; continue }
         if a == "--hermetic" {
             hermetic = true
             deny_unsafe = true
@@ -1586,8 +1680,9 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         }
         i += 1
     }
+    if !lc.valid() { return 2 }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--require-ptx-race-static] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--require-ptx-race-static] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--strict-lowering | -Wno-lowering] [--lowering-report] [--report-proc <name>] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
         return 2
     }
     if !extra.asm_path.is_empty() && extra.header.is_empty() {
@@ -1692,6 +1787,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             std.sys.Stdio.eprintln("error[E0701]: --emit-cert requires safe procedures; no certificate covers '$path' with its unsafe code")
             return 1
         }
+        if !run_lowering_checks_workspace(ws.modules, lc.cfg) { return 1 }
         if emit_stats { report_emit_stats(ir, 0) }
         return build_with_unsafe(ws.modules, path, out_path, eff_emit, tv, mut phases)
     }
@@ -1711,6 +1807,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             std.sys.Stdio.eprintln("error: --emit-cert and -o name the same file")
             return 2
         }
+        if !run_lowering_checks_workspace(ws.modules, lc.cfg) { return 1 }
         // Lean checks the exact object and certificate written below.
         let inputs = if hermetic { mallow.verify.guest_inputs(ws.modules, 0, eff_emit == "macho") }
             else { mallow.verify.artifact_inputs(ws.modules, 0, false) }
@@ -1752,6 +1849,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         return extra.finish(ws, path, made.coverage, if hermetic && ir.target is .X86_64 { made.x86_stack_bound } else { ws.max_stack_bytes })
     }
     let text: str = if !(ir.target is .X86_64) && !is_text {
+        if !run_lowering_checks_workspace(ws.modules, lc.cfg) { return 1 }
         let linked = mallow.verify.link_order(ws.modules, 0)
         // The artifact's own target picks the emitter, for a `ptx` source too.
         let target = shader_target(eff_emit) ?? ir.target
@@ -1795,6 +1893,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             }
         }
     } else if ir.target is .Arm64 {
+        if !run_lowering_checks_workspace(ws.modules, lc.cfg) { return 1 }
         // Text has no object of its own. Lean must accept the ELF64 object
         // lowered from the same IR before GAS source is printed. The asm
         // listing is for reading, often to see why Lean refused, so a refusal
@@ -1827,6 +1926,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     } else {
         let cg = mallow.verify.analyze_callgraph(ir, 0)
         let .Some(xm) = lower_cli_x86(ir, cg, "E0701") else { return 1 }
+        if !run_lowering_checks_workspace(ws.modules, lc.cfg, mallow.emit.x86_module_telemetry(xm)) { return 1 }
         if has_unsafe {
             std.sys.Stdio.eprintln("note: unsafe boundary in '$path' or its imports — unsafe procedures and blocks are outside Lean certification")
         }

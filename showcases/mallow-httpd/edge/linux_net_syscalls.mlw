@@ -1,0 +1,142 @@
+// Linux x86-64 raw socket/OS syscall edge for mallow-httpd. Zero libc and zero C.
+//
+// Supplements `pkg/iouring/edge/linux_iouring_syscalls.mlw` (which provides
+// io_uring_setup/enter/register, mmap/munmap, openat/getdents64/read/close/close_range,
+// and mw_iouring_address) with only the socket/process syscalls needed by mallow-httpd.
+//
+// Every proc here is `unsafe`: Lean checks none of it, so every line is tiny
+// and audited directly. Build with `mallow build --emit elf --allow-unsafe`.
+//
+// SysV64 passes args in rdi, rsi, rdx, rcx, r8, r9 and returns in rax.
+// Linux x86-64 syscalls take nr in eax and args in rdi, rsi, rdx, r10, r8, r9
+// (clobbering rcx and r11, both caller-saved under SysV64). Each wrapper moves
+// rcx -> r10 only when >= 4 arguments are present, loads eax, executes syscall,
+// and returns the raw kernel result (value >= 0, or -errno in [-4095, -1]).
+
+target x86_64;
+
+// ---- File / stdio & metadata syscalls ----
+
+// SYS_write = 1 (rdi fd, rsi buf, rdx count)
+export unsafe proc sys_write(fd: rdi as i64, buf: rsi as u64, count: rdx as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 1;
+  syscall;
+  ret;
+}
+
+// SYS_fstat = 5 (rdi fd, rsi statbuf)
+export unsafe proc sys_fstat(fd: rdi as i64, statbuf: rsi as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 5;
+  syscall;
+  ret;
+}
+
+// ---- Signal & time/process syscalls ----
+
+// SYS_rt_sigaction = 13 (rdi signum, rsi act, rdx oldact, r10 sigsetsize)
+export unsafe proc sys_rt_sigaction(
+  signum: rdi as i64,
+  act: rsi as u64,
+  oldact: rdx as u64,
+  sigsetsize: rcx as u64,
+) -> rax as i64
+abi sysv64
+{
+  mov r10, rcx;
+  mov eax, 13;
+  syscall;
+  ret;
+}
+
+// SYS_clock_gettime = 228 (rdi clk_id, rsi tp)
+export unsafe proc sys_clock_gettime(clk_id: rdi as i64, tp: rsi as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 228;
+  syscall;
+  ret;
+}
+
+// ---- Socket setup syscalls ----
+
+// SYS_socket = 41 (rdi domain, rsi sock_type, rdx protocol)
+export unsafe proc sys_socket(
+  domain: rdi as i64,
+  sock_type: rsi as i64,
+  protocol: rdx as i64,
+) -> rax as i64
+abi sysv64
+{
+  mov eax, 41;
+  syscall;
+  ret;
+}
+
+// SYS_connect = 42 (rdi fd, rsi addr, rdx addrlen)
+export unsafe proc sys_connect(fd: rdi as i64, addr: rsi as u64, addrlen: rdx as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 42;
+  syscall;
+  ret;
+}
+
+// SYS_shutdown = 48 (rdi fd, rsi how)
+export unsafe proc sys_shutdown(fd: rdi as i64, how: rsi as i64) -> rax as i64
+abi sysv64
+{
+  mov eax, 48;
+  syscall;
+  ret;
+}
+
+// SYS_bind = 49 (rdi fd, rsi addr, rdx addrlen)
+export unsafe proc sys_bind(fd: rdi as i64, addr: rsi as u64, addrlen: rdx as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 49;
+  syscall;
+  ret;
+}
+
+// SYS_listen = 50 (rdi fd, rsi backlog)
+export unsafe proc sys_listen(fd: rdi as i64, backlog: rsi as i64) -> rax as i64
+abi sysv64
+{
+  mov eax, 50;
+  syscall;
+  ret;
+}
+
+// SYS_getsockname = 51 (rdi fd, rsi addr, rdx addrlen)
+export unsafe proc sys_getsockname(
+  fd: rdi as i64,
+  addr: rsi as u64,
+  addrlen: rdx as u64,
+) -> rax as i64
+abi sysv64
+{
+  mov eax, 51;
+  syscall;
+  ret;
+}
+
+// SYS_setsockopt = 54 (rdi fd, rsi level, rdx optname, r10 optval, r8 optlen)
+export unsafe proc sys_setsockopt(
+  fd: rdi as i64,
+  level: rsi as i64,
+  optname: rdx as i64,
+  optval: rcx as u64,
+  optlen: r8 as u64,
+) -> rax as i64
+abi sysv64
+{
+  mov r10, rcx;
+  mov eax, 54;
+  syscall;
+  ret;
+}

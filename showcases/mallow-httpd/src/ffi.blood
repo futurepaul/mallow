@@ -1,0 +1,196 @@
+namespace mallow_httpd
+
+// FFI definitions and verified `@repr(C)` ABI layouts bridging Blood to:
+//   - Lean-certified `kv_store.mlw` (`--deny-unsafe --require-tv-all`)
+//   - Lean-certified `server_core.mlw` (`--deny-unsafe --require-tv-all`)
+//   - Lean-certified `httpd_ring_ops.mlw` (`--deny-unsafe --require-tv-all`)
+//   - Audited zero-C syscall edge `edge/linux_net_syscalls.mlw`
+//   - `pkg/iouring` (`mallow_iouring`: Lean-certified `ring_ops.mlw` + `linux_iouring_syscalls.mlw`)
+
+// ---- HTTP parser & KV route / content-type constants (matching server_core.mlw & kv_store.mlw) ----
+
+pub const HTTP_METHOD_GET: u32 = 1
+
+pub const HTTP_ROUTE_RAY_HTML: u32 = 1
+pub const HTTP_ROUTE_RAY_WASM: u32 = 2
+pub const HTTP_ROUTE_KV_GET: u32 = 3
+pub const HTTP_ROUTE_KV_PUT: u32 = 4
+pub const HTTP_ROUTE_RAY_WGPU_HTML: u32 = 5
+pub const HTTP_ROUTE_RAY_WGPU_WGSL: u32 = 6
+pub const HTTP_ROUTE_INDEX: u32 = 8
+pub const HTTP_ROUTE_KV_DELETE: u32 = 9
+
+pub const HTTP_PARSE_OK: i64 = 0
+pub const HTTP_PARSE_INCOMPLETE: i64 = 1
+
+pub const HTTP_STATUS_OK: u32 = 200
+pub const HTTP_STATUS_CREATED: u32 = 201
+pub const HTTP_STATUS_BAD_REQUEST: u32 = 400
+pub const HTTP_STATUS_NOT_FOUND: u32 = 404
+pub const HTTP_STATUS_TOO_LARGE: u32 = 413
+
+pub const CTYPE_HTML: u8 = 0
+pub const CTYPE_WASM: u8 = 1
+pub const CTYPE_TEXT: u8 = 2
+pub const CTYPE_JSON: u8 = 3
+
+// ---- User-data tags extending pkg/iouring's [63:56]=kind [55:44]=buf [43:32]=conn [31:0]=gen ----
+
+pub const TAG_KIND_ACCEPT: u64 = 6
+pub const TAG_KIND_CLOSE_FD: u64 = 7
+
+// ---- Linux x86-64 socket, signal, and clock ABI constants ----
+
+pub const AF_INET: i64 = 2
+pub const SOCK_STREAM: i64 = 1
+pub const SOCK_NONBLOCK: i64 = 0x800
+pub const SOCK_CLOEXEC: i64 = 0x80000
+
+pub const SOL_SOCKET: i64 = 1
+pub const SO_REUSEADDR: i64 = 2
+pub const SO_LINGER: i64 = 13
+
+pub const IPPROTO_TCP: i64 = 6
+pub const TCP_NODELAY: i64 = 1
+
+pub const MSG_NOSIGNAL: u32 = 0x4000
+pub const SHUT_WR: i64 = 1
+
+pub const SIGPIPE: i64 = 13
+pub const SIG_IGN: u64 = 1
+
+pub const CLOCK_MONOTONIC: i64 = 1
+
+pub const ERRNO_EINTR: i32 = 4
+pub const ERRNO_EAGAIN: i32 = 11
+pub const ERRNO_EINPROGRESS: i32 = 115
+
+// ---- Verified ABI layouts ----
+
+/// Mallow layout `KvEntry` (sizeof=32, alignof=32).
+@repr(C)
+@align(32)
+@derive(Copy, Eq, Show)
+pub struct KvEntry {
+    pub hash: u64 = 0
+    pub key_off: u32 = 0
+    pub key_len: u32 = 0
+    pub val_off: u32 = 0
+    pub val_len: u32 = 0
+    pub ctype: u8 = 0
+    pub occupied: u8 = 0
+    pub _pad: [u8; 6] = [0u8; 6]
+}
+
+/// Mallow layout `KvHit` (sizeof=16, alignof=4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct KvHit {
+    pub val_off: u32 = 0
+    pub val_len: u32 = 0
+    pub ctype: u8 = 0
+    pub _pad: [u8; 7] = [0u8; 7]
+}
+
+/// Mallow layout `HttpReq` (sizeof=64, alignof=64).
+@repr(C)
+@align(64)
+@derive(Copy, Eq, Show)
+pub struct HttpReq {
+    pub method: u32 = 0
+    pub route: u32 = 0
+    pub status: u32 = 0
+    pub header_end: u32 = 0
+    pub path_off: u32 = 0
+    pub path_len: u32 = 0
+    pub key_off: u32 = 0
+    pub key_len: u32 = 0
+    pub body_off: u32 = 0
+    pub body_len: u32 = 0
+    pub content_length: u64 = 0
+    pub has_content_length: u32 = 0
+    pub ctype: u32 = 0
+    pub _pad0: u32 = 0
+    pub _pad1: u32 = 0
+}
+
+/// Mallow layout `NetSubmitArgs` (sizeof=48, alignof=8).
+@repr(C)
+@align(8)
+@derive(Copy, Eq, Show)
+pub struct NetSubmitArgs {
+    pub sq_head: u32 = 0
+    pub sq_tail: u32 = 0
+    pub sq_cap: u32 = 0
+    pub sq_mask: u32 = 0
+    pub fd: i32 = 0
+    pub op_flags: u32 = 0
+    pub addr: u64 = 0
+    pub len: u32 = 0
+    pub buf_slot: u32 = 0
+    pub user_data: u64 = 0
+}
+
+pub fn verify_abi_layouts() {
+    mallow_iouring.verify_abi_layouts()
+    let sqe_cursor: u64 = 0
+    for f in mallow_iouring.sqe_field_layout() {
+        assert f.offset == sqe_cursor && f.width > 0 && sqe_cursor % f.width == 0
+        sqe_cursor += f.width
+    }
+    assert sqe_cursor == mallow_iouring.SQE_SIZE
+    let cqe_cursor: u64 = 0
+    for f in mallow_iouring.cqe_field_layout() {
+        assert f.offset == cqe_cursor && f.width > 0 && cqe_cursor % f.width == 0
+        cqe_cursor += f.width
+    }
+    assert cqe_cursor == mallow_iouring.CQE_SIZE
+    assert std.mem.size_of<KvEntry>() == 32
+    assert std.mem.align_of<KvEntry>() == 32
+    assert std.mem.size_of<KvHit>() == 16
+    assert std.mem.align_of<KvHit>() == 4
+    assert std.mem.size_of<HttpReq>() == 64
+    assert std.mem.align_of<HttpReq>() == 64
+    assert std.mem.size_of<NetSubmitArgs>() == 48
+    assert std.mem.align_of<NetSubmitArgs>() == 8
+}
+
+// ---- Lean-certified pure 0-unsafe HTTP/1.1 + KV pool kernels ----
+
+pub shareable extern service HttpKernels {
+    fn kv_init(mut entries: [KvEntry]) = "kv_init"
+    fn kv_hash_fnv1a(key: [u8]) -> u64 = "kv_hash_fnv1a"
+    fn kv_put(mut entries: [KvEntry], mut arena: [u8], arena_used: u64, key: [u8], val: [u8], ctype: u8) -> i64 = "kv_put"
+    fn kv_get(entries: [KvEntry], arena: [u8], key: [u8], mut out_meta: KvHit) -> i64 = "kv_get"
+    fn kv_delete(mut entries: [KvEntry], arena: [u8], key: [u8]) -> i64 = "kv_delete"
+    fn http_parse_request(rx: [u8], mut out_req: HttpReq) -> i64 = "http_parse_request"
+    fn http_build_response(status: u32, ctype: u8, body: [u8], mut dst: [u8]) -> i64 = "http_build_response"
+    fn http_build_kv_hit_response(arena: [u8], hit: KvHit, mut dst: [u8]) -> i64 = "http_build_kv_hit_response"
+    fn http_build_kv_entry_response(entries: [KvEntry], slot_idx: u32, arena: [u8], mut dst: [u8]) -> i64 = "http_build_kv_entry_response"
+    fn http_build_error(status: u32, mut dst: [u8]) -> i64 = "http_build_error"
+}
+
+// ---- Lean-certified pure 0-unsafe io_uring socket SQE submission kernels ----
+
+pub shareable extern service HttpRingOps {
+    fn try_submit_accept(sqes_addr: u64, sqes_len: u64, args: NetSubmitArgs) -> u32 = "httpd_try_submit_accept"
+    fn try_submit_recv(sqes_addr: u64, sqes_len: u64, mut buf_state: [u8], args: NetSubmitArgs) -> u32 = "httpd_try_submit_recv"
+    fn try_submit_send(sqes_addr: u64, sqes_len: u64, mut buf_state: [u8], args: NetSubmitArgs) -> u32 = "httpd_try_submit_send"
+    fn try_submit_close(sqes_addr: u64, sqes_len: u64, args: NetSubmitArgs) -> u32 = "httpd_try_submit_close"
+}
+
+// ---- Audited zero-C Linux x86-64 socket/OS syscall edge ----
+
+pub shareable extern service LinuxNet {
+    fn write(fd: i64, buf: [u8]) -> i64 = "sys_write"
+    fn fstat(fd: i64, @ptr mut statbuf: [u8]) -> i64 = "sys_fstat"
+    fn rt_sigaction(signum: i64, @ptr act: [u8], oldact: u64, sigsetsize: u64) -> i64 = "sys_rt_sigaction"
+    fn clock_gettime(clk_id: i64, @ptr mut tp: [u8]) -> i64 = "sys_clock_gettime"
+    fn socket(domain: i64, sock_type: i64, protocol: i64) -> i64 = "sys_socket"
+    fn connect(fd: i64, addr: [u8]) -> i64 = "sys_connect"
+    fn shutdown(fd: i64, how: i64) -> i64 = "sys_shutdown"
+    fn bind(fd: i64, addr: [u8]) -> i64 = "sys_bind"
+    fn listen(fd: i64, backlog: i64) -> i64 = "sys_listen"
+    fn getsockname(fd: i64, @ptr mut addr: [u8], @ptr mut addrlen: [u8]) -> i64 = "sys_getsockname"
+    fn setsockopt(fd: i64, level: i64, optname: i64, optval: [u8]) -> i64 = "sys_setsockopt"
+}

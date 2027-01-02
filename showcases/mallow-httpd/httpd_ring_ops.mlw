@@ -1,0 +1,206 @@
+// Pure safe, 100% Lean-certified io_uring socket proactor SQE submission kernels
+// for mallow-httpd.
+//
+// Zero `unsafe` blocks. Checked with:
+//   mallow check --deny-unsafe --certify-inproc --require-tv-all httpd_ring_ops.mlw
+//
+// Supplements `pkg/iouring/src/ring_ops.mlw` with atomic single-owner submission
+// transitions for `IORING_OP_ACCEPT`, `IORING_OP_RECV`, `IORING_OP_SEND`, and
+// `IORING_OP_CLOSE`, matching `io_ring.tla` and `lean/MallowCert/Core/IoRing.lean`.
+
+target x86_64;
+
+// ---- Linux x86-64 io_uring ABI constants (from Core/IoRing.lean) ----
+
+const IORING_OP_ACCEPT: u8 = 13;
+const IORING_OP_CLOSE: u8 = 19;
+const IORING_OP_SEND: u8 = 26;
+const IORING_OP_RECV: u8 = 27;
+
+// ---- Single-owner buffer lifecycle states (from Core/IoRing.lean & io_ring.tla) ----
+
+const STATE_OWNED: u8 = 0;
+const STATE_SQ_QUEUED: u8 = 1;
+
+// ---- Verified ABI layouts ----
+
+layout IoUringSqe align(64) {
+  opcode: u8,
+  flags: u8,
+  ioprio: u16,
+  fd: i32,
+  off: u64,
+  addr: u64,
+  len: u32,
+  op_flags: u32,
+  user_data: u64,
+  buf_index: u16,
+  personality: u16,
+  file_index: u32,
+  addr3: u64,
+  _pad2: u64,
+}
+
+layout NetSubmitArgs align(8) {
+  sq_head: u32,
+  sq_tail: u32,
+  sq_cap: u32,
+  sq_mask: u32,
+  fd: i32,
+  op_flags: u32,
+  addr: u64,
+  len: u32,
+  buf_slot: u32,
+  user_data: u64,
+}
+
+law httpd_ring_abi_matches_lean {
+  sizeof(IoUringSqe) == 64 && alignof(IoUringSqe) == 64 && offsetof(IoUringSqe, opcode) == 0 && offsetof(IoUringSqe, flags) == 1 && offsetof(IoUringSqe, ioprio) == 2 && offsetof(IoUringSqe, fd) == 4 && offsetof(IoUringSqe, off) == 8 && offsetof(IoUringSqe, addr) == 16 && offsetof(IoUringSqe, len) == 24 && offsetof(IoUringSqe, op_flags) == 28 && offsetof(IoUringSqe, user_data) == 32 && offsetof(IoUringSqe, buf_index) == 40 && offsetof(IoUringSqe, personality) == 42 && offsetof(IoUringSqe, file_index) == 44 && offsetof(IoUringSqe, addr3) == 48 && sizeof(NetSubmitArgs) == 48 && alignof(NetSubmitArgs) == 8 && offsetof(NetSubmitArgs, sq_head) == 0 && offsetof(NetSubmitArgs, sq_tail) == 4 && offsetof(NetSubmitArgs, sq_cap) == 8 && offsetof(NetSubmitArgs, sq_mask) == 12 && offsetof(NetSubmitArgs, fd) == 16 && offsetof(NetSubmitArgs, op_flags) == 20 && offsetof(NetSubmitArgs, addr) == 24 && offsetof(NetSubmitArgs, len) == 32 && offsetof(NetSubmitArgs, buf_slot) == 36 && offsetof(NetSubmitArgs, user_data) == 40
+}
+
+// ---- Internal helpers ----
+
+proc sq_avail_u32(head: u32, tail: u32, cap: u32) -> u32 {
+  lease used: u32 = tail - head;
+  if used >= cap {
+    return 0;
+  }
+  return cap - used;
+}
+
+proc sqe_clear(sqes: mut pool<IoUringSqe>, idx: u64) {
+  if idx >= sqes.len {
+    return;
+  }
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = 0;
+  sqes[si].flags = 0;
+  sqes[si].ioprio = 0;
+  sqes[si].fd = 0;
+  sqes[si].off = 0;
+  sqes[si].addr = 0;
+  sqes[si].len = 0;
+  sqes[si].op_flags = 0;
+  sqes[si].user_data = 0;
+  sqes[si].buf_index = 0;
+  sqes[si].personality = 0;
+  sqes[si].file_index = 0;
+  sqes[si].addr3 = 0;
+  sqes[si]._pad2 = 0;
+}
+
+// ---- Exported Lean-certified SQE submission procedures ----
+
+// Queue one `IORING_OP_ACCEPT` SQE on `args.fd` (listen socket) if SQ has room.
+// Returns 1 on success (caller advances sq_tail += 1), or 0 on SQ-full backpressure.
+export proc httpd_try_submit_accept(
+  sqes: volatile mut pool<IoUringSqe>,
+  args: ptr<NetSubmitArgs>,
+) -> u32 {
+  if sq_avail_u32(args.sq_head, args.sq_tail, args.sq_cap) < 1 {
+    return 0;
+  }
+  lease idx: u64 = u64(args.sq_tail & args.sq_mask);
+  if idx >= sqes.len {
+    return 0;
+  }
+  sqe_clear(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_ACCEPT;
+  sqes[si].fd = args.fd;
+  sqes[si].addr = 0;
+  sqes[si].off = 0;
+  sqes[si].op_flags = args.op_flags;
+  sqes[si].user_data = args.user_data;
+  return 1;
+}
+
+// Enforce `buf_state[buf_slot] == STATE_OWNED`, transition `Owned -> SqQueued`,
+// and write one `IORING_OP_RECV` SQE (`io_ring.tla` `SubmitRecv`).
+// Returns 1 on success, or 0 on SQ-full backpressure / ownership violation.
+export proc httpd_try_submit_recv(
+  sqes: volatile mut pool<IoUringSqe>,
+  buf_state: mut slice<u8>,
+  args: ptr<NetSubmitArgs>,
+) -> u32 {
+  if sq_avail_u32(args.sq_head, args.sq_tail, args.sq_cap) < 1 {
+    return 0;
+  }
+  lease b_idx: u64 = u64(args.buf_slot);
+  if b_idx >= buf_state.len {
+    return 0;
+  }
+  if buf_state[b_idx] != STATE_OWNED {
+    return 0;
+  }
+  lease idx: u64 = u64(args.sq_tail & args.sq_mask);
+  if idx >= sqes.len {
+    return 0;
+  }
+  buf_state[b_idx] = STATE_SQ_QUEUED;
+  sqe_clear(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_RECV;
+  sqes[si].fd = args.fd;
+  sqes[si].addr = args.addr;
+  sqes[si].len = args.len;
+  sqes[si].op_flags = args.op_flags;
+  sqes[si].user_data = args.user_data;
+  return 1;
+}
+
+// Enforce `buf_state[buf_slot] == STATE_OWNED`, transition `Owned -> SqQueued`,
+// and write one `IORING_OP_SEND` SQE (`io_ring.tla` `SubmitSend`).
+// Returns 1 on success, or 0 on SQ-full backpressure / ownership violation.
+export proc httpd_try_submit_send(
+  sqes: volatile mut pool<IoUringSqe>,
+  buf_state: mut slice<u8>,
+  args: ptr<NetSubmitArgs>,
+) -> u32 {
+  if sq_avail_u32(args.sq_head, args.sq_tail, args.sq_cap) < 1 {
+    return 0;
+  }
+  lease b_idx: u64 = u64(args.buf_slot);
+  if b_idx >= buf_state.len {
+    return 0;
+  }
+  if buf_state[b_idx] != STATE_OWNED {
+    return 0;
+  }
+  lease idx: u64 = u64(args.sq_tail & args.sq_mask);
+  if idx >= sqes.len {
+    return 0;
+  }
+  buf_state[b_idx] = STATE_SQ_QUEUED;
+  sqe_clear(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_SEND;
+  sqes[si].fd = args.fd;
+  sqes[si].addr = args.addr;
+  sqes[si].len = args.len;
+  sqes[si].op_flags = args.op_flags;
+  sqes[si].user_data = args.user_data;
+  return 1;
+}
+
+// Queue one `IORING_OP_CLOSE` SQE on regular client socket fd `args.fd`.
+// Returns 1 on success, or 0 on SQ-full backpressure.
+export proc httpd_try_submit_close(
+  sqes: volatile mut pool<IoUringSqe>,
+  args: ptr<NetSubmitArgs>,
+) -> u32 {
+  if sq_avail_u32(args.sq_head, args.sq_tail, args.sq_cap) < 1 {
+    return 0;
+  }
+  lease idx: u64 = u64(args.sq_tail & args.sq_mask);
+  if idx >= sqes.len {
+    return 0;
+  }
+  sqe_clear(sqes, idx);
+  lease si: index<u64 in IoUringSqe> = index<IoUringSqe>(idx);
+  sqes[si].opcode = IORING_OP_CLOSE;
+  sqes[si].fd = args.fd;
+  sqes[si].file_index = 0;
+  sqes[si].user_data = args.user_data;
+  return 1;
+}

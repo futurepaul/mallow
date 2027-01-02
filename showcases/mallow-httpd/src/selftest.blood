@@ -1,0 +1,763 @@
+namespace mallow_httpd
+
+// Zero-C functional, adversarial 5,000-mutation canary fuzz, and live Linux io_uring
+// proactor test suite for mallow-httpd.
+
+const TEST_POOL_CAP: u64 = 256
+const TEST_ARENA_CAP: u64 = 262144
+const TEST_RX_CAP: u64 = 65536
+const TEST_TX_CAP: u64 = 131072
+const GUARD_SZ: u64 = 64
+const ENTRY_GUARD: u64 = 2
+
+priv struct GuardedMem {
+    priv entries: Vec<KvEntry>
+    priv arena: Vec<u8>
+    priv rx_buf: Vec<u8>
+    priv tx_buf: Vec<u8>
+    priv arena_used: u64
+}
+
+priv fn sentinel_entry() -> KvEntry {
+    KvEntry {
+        hash: 0xa5a5a5a5a5a5a5a5
+        key_off: 0x5a5a5a5a
+        key_len: 0xa5a5a5a5
+        val_off: 0x5a5a5a5a
+        val_len: 0xa5a5a5a5
+        ctype: 0xa5
+        occupied: 0x5a
+        _pad: [0xa5, 0x5a, 0xa5, 0x5a, 0xa5, 0x5a]
+    }
+}
+
+priv fn init_guarded_mem() -> GuardedMem needs { HttpKernels } {
+    let entries: Vec<KvEntry> = Vec.filled(ENTRY_GUARD + TEST_POOL_CAP + ENTRY_GUARD, sentinel_entry())
+    HttpKernels.kv_init(mut entries[ENTRY_GUARD..ENTRY_GUARD + TEST_POOL_CAP])
+
+    let arena: Vec<u8> = Vec.filled(GUARD_SZ + TEST_ARENA_CAP + GUARD_SZ, 0u8)
+    let rx_buf: Vec<u8> = Vec.filled(GUARD_SZ + TEST_RX_CAP + GUARD_SZ, 0u8)
+    let tx_buf: Vec<u8> = Vec.filled(GUARD_SZ + TEST_TX_CAP + GUARD_SZ, 0u8)
+
+    for i in 0..GUARD_SZ {
+        arena[i] = 0xa5u8
+        arena[GUARD_SZ + TEST_ARENA_CAP + i] = 0x5au8
+        rx_buf[i] = 0x5au8
+        rx_buf[GUARD_SZ + TEST_RX_CAP + i] = 0xa5u8
+        tx_buf[i] = 0xa5u8
+        tx_buf[GUARD_SZ + TEST_TX_CAP + i] = 0x5au8
+    }
+
+    GuardedMem {
+        entries: move entries
+        arena: move arena
+        rx_buf: move rx_buf
+        tx_buf: move tx_buf
+        arena_used: 0
+    }
+}
+
+priv fn check_guards(m: GuardedMem) -> bool {
+    let sent = sentinel_entry()
+    for i in 0..ENTRY_GUARD {
+        if m.entries[i] != sent || m.entries[ENTRY_GUARD + TEST_POOL_CAP + i] != sent {
+            return false
+        }
+    }
+    for i in 0..GUARD_SZ {
+        if m.arena[i] != 0xa5u8
+            || m.arena[GUARD_SZ + TEST_ARENA_CAP + i] != 0x5au8
+            || m.rx_buf[i] != 0x5au8
+            || m.rx_buf[GUARD_SZ + TEST_RX_CAP + i] != 0xa5u8
+            || m.tx_buf[i] != 0xa5u8
+            || m.tx_buf[GUARD_SZ + TEST_TX_CAP + i] != 0x5au8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn expect_contains(buf: [u8], len: i64, needle: str) -> bool {
+    let nlen = needle.len()
+    if len < 0 || len.to_u64() < nlen {
+        return false
+    }
+    let lim = len.to_u64() - nlen
+    for i in 0..lim + 1 {
+        let ok = for j in 0..nlen {
+            if buf[i + j] != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn rng_next(st: u64) -> (u64, u64) {
+    let x = st
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    (x, x * 2685821657736338717u64)
+}
+
+priv fn seed_mem_kv(mut m: GuardedMem, key: str, val: [u8], ctype: u8) -> bool needs { HttpKernels } {
+    let kb = std.bytes.of_str(key)
+    let nu = HttpKernels.kv_put(
+        mut m.entries[ENTRY_GUARD..ENTRY_GUARD + TEST_POOL_CAP],
+        mut m.arena[GUARD_SZ..GUARD_SZ + TEST_ARENA_CAP],
+        m.arena_used,
+        kb,
+        val,
+        ctype,
+    )
+    if nu < 0 {
+        return false
+    }
+    m.arena_used = nu.to_u64()
+    true
+}
+
+priv fn handle_http_request_mem(mut m: GuardedMem, rx: [u8], tx_cap: u64, final_eof: bool) -> i64
+    needs { HttpKernels } {
+    let req = HttpReq {}
+    let prc = HttpKernels.http_parse_request(rx, mut req)
+    if prc == HTTP_PARSE_INCOMPLETE && !final_eof {
+        return 0
+    }
+    let tx_lo = GUARD_SZ
+    let tx_hi = GUARD_SZ + tx_cap
+    if prc != HTTP_PARSE_OK {
+        let st = if prc == HTTP_PARSE_INCOMPLETE { HTTP_STATUS_BAD_REQUEST } else { prc.to_u32() }
+        return HttpKernels.http_build_error(st, mut m.tx_buf[tx_lo..tx_hi])
+    }
+
+    let k_lo = req.key_off.to_u64()
+    let k_hi = k_lo + req.key_len.to_u64()
+    let key_s = rx[k_lo..k_hi]
+    let e_lo = ENTRY_GUARD
+    let e_hi = ENTRY_GUARD + TEST_POOL_CAP
+    let a_lo = GUARD_SZ
+    let a_hi = GUARD_SZ + TEST_ARENA_CAP
+
+    if req.route == HTTP_ROUTE_INDEX
+        || req.route == HTTP_ROUTE_RAY_HTML
+        || req.route == HTTP_ROUTE_RAY_WASM
+        || req.route == HTTP_ROUTE_RAY_WGPU_HTML
+        || req.route == HTTP_ROUTE_RAY_WGPU_WGSL
+        || req.route == HTTP_ROUTE_KV_GET {
+        let hit = KvHit {}
+        let slot = HttpKernels.kv_get(m.entries[e_lo..e_hi], m.arena[a_lo..a_hi], key_s, mut hit)
+        if slot < 0 {
+            return HttpKernels.http_build_error(HTTP_STATUS_NOT_FOUND, mut m.tx_buf[tx_lo..tx_hi])
+        }
+        return HttpKernels.http_build_kv_hit_response(m.arena[a_lo..a_hi], hit, mut m.tx_buf[tx_lo..tx_hi])
+    }
+    if req.route == HTTP_ROUTE_KV_PUT {
+        let v_lo = req.body_off.to_u64()
+        let v_hi = v_lo + req.body_len.to_u64()
+        let nu = HttpKernels.kv_put(
+            mut m.entries[e_lo..e_hi],
+            mut m.arena[a_lo..a_hi],
+            m.arena_used,
+            key_s,
+            rx[v_lo..v_hi],
+            (req.ctype & 0xff).to_u8(),
+        )
+        if nu < 0 {
+            return HttpKernels.http_build_error(HTTP_STATUS_TOO_LARGE, mut m.tx_buf[tx_lo..tx_hi])
+        }
+        m.arena_used = nu.to_u64()
+        return HttpKernels.http_build_error(HTTP_STATUS_CREATED, mut m.tx_buf[tx_lo..tx_hi])
+    }
+    if req.route == HTTP_ROUTE_KV_DELETE {
+        let slot = HttpKernels.kv_delete(mut m.entries[e_lo..e_hi], m.arena[a_lo..a_hi], key_s)
+        if slot < 0 {
+            return HttpKernels.http_build_error(HTTP_STATUS_NOT_FOUND, mut m.tx_buf[tx_lo..tx_hi])
+        }
+        let deleted_body: [u8; 21] = [
+            123, 34, 115, 116, 97, 116, 117, 115, 34, 58, 34, 100, 101, 108, 101, 116, 101, 100, 34, 125, 10,
+        ]
+        return HttpKernels.http_build_response(HTTP_STATUS_OK, CTYPE_JSON, deleted_body, mut m.tx_buf[tx_lo..tx_hi])
+    }
+    HttpKernels.http_build_error(HTTP_STATUS_NOT_FOUND, mut m.tx_buf[tx_lo..tx_hi])
+}
+
+/// Functional + 5,000 adversarial mutation fuzz test suite with guard canaries.
+pub fn run_functional_and_fuzz_tests() -> bool needs { HttpKernels, LinuxNet } {
+    verify_abi_layouts()
+    let m = init_guarded_mem()
+
+    // 1. FNV-1a exact reference vectors
+    let empty_b: Vec<u8> = []
+    if HttpKernels.kv_hash_fnv1a(empty_b) != 0xcbf29ce484222325u64
+        || HttpKernels.kv_hash_fnv1a(std.bytes.of_str("a")) != 0xaf63dc4c8601ec8cu64
+        || HttpKernels.kv_hash_fnv1a(std.bytes.of_str("foobar")) != 0x85944171f73967e8u64 {
+        eprint_str("FAIL: FNV-1a hash mismatch\n")
+        return false
+    }
+
+    // 2. Small-pool collision, linear probing, in-place update, delete tombstone & reuse
+    let tiny_pool: [KvEntry; 4] = [KvEntry {}, KvEntry {}, KvEntry {}, KvEntry {}]
+    let tiny_arena: [u8; 128] = [0u8; 128]
+    HttpKernels.kv_init(mut tiny_pool)
+    let tu: i64 = 0
+    for i in 0u8..4u8 {
+        let kb: [u8; 2] = [107u8, 48u8 + i]
+        let vb: [u8; 2] = [118u8, 48u8 + i]
+        tu = HttpKernels.kv_put(mut tiny_pool, mut tiny_arena, tu.to_u64(), kb, vb, CTYPE_TEXT)
+        if tu < 0 {
+            eprint_str("FAIL: tiny pool insert $i\n")
+            return false
+        }
+    }
+    if HttpKernels.kv_put(mut tiny_pool, mut tiny_arena, tu.to_u64(), std.bytes.of_str("k4"), std.bytes.of_str("v4"), CTYPE_TEXT) != -1 {
+        eprint_str("FAIL: full pool should return -1\n")
+        return false
+    }
+    let tu2 = HttpKernels.kv_put(mut tiny_pool, mut tiny_arena, tu.to_u64(), std.bytes.of_str("k2"), std.bytes.of_str("Z!"), CTYPE_JSON)
+    if tu2 != tu {
+        eprint_str("FAIL: in-place update changed arena_used\n")
+        return false
+    }
+    let thit = KvHit {}
+    let g2 = HttpKernels.kv_get(tiny_pool, tiny_arena, std.bytes.of_str("k2"), mut thit)
+    if g2 < 0
+        || thit.val_len != 2
+        || thit.ctype != CTYPE_JSON
+        || !bytes_eq(tiny_arena[thit.val_off.to_u64()..thit.val_off.to_u64() + 2], std.bytes.of_str("Z!")) {
+        eprint_str("FAIL: tiny pool updated get mismatch\n")
+        return false
+    }
+    if HttpKernels.kv_delete(mut tiny_pool, tiny_arena, std.bytes.of_str("k1")) < 0 {
+        eprint_str("FAIL: tiny pool delete k1\n")
+        return false
+    }
+    if HttpKernels.kv_get(tiny_pool, tiny_arena, std.bytes.of_str("k1"), mut thit) >= 0 {
+        eprint_str("FAIL: deleted k1 still found\n")
+        return false
+    }
+    if HttpKernels.kv_get(tiny_pool, tiny_arena, std.bytes.of_str("k3"), mut thit) < 0
+        || !bytes_eq(tiny_arena[thit.val_off.to_u64()..thit.val_off.to_u64() + 2], std.bytes.of_str("v3")) {
+        eprint_str("FAIL: probe chain broken after delete\n")
+        return false
+    }
+    let tu3 = HttpKernels.kv_put(mut tiny_pool, mut tiny_arena, tu2.to_u64(), std.bytes.of_str("k4"), std.bytes.of_str("v4"), CTYPE_TEXT)
+    if tu3 < 0
+        || HttpKernels.kv_get(tiny_pool, tiny_arena, std.bytes.of_str("k4"), mut thit) < 0
+        || !bytes_eq(tiny_arena[thit.val_off.to_u64()..thit.val_off.to_u64() + 2], std.bytes.of_str("v4")) {
+        eprint_str("FAIL: tombstone reuse insert k4\n")
+        return false
+    }
+
+    // 3. Seed /, /raytracer.html, /raytracer.wasm, /raytracer_webgpu.html & /raytracer_webgpu.wgsl
+    let idx_html = "<!doctype html><html><body><h1>mallow-httpd</h1></body></html>\n"
+    let html = "<!doctype html><html><body><h1>Mallow Raytracer</h1><canvas id=c></canvas></body></html>\n"
+    let wgpu_html = "<!doctype html><html><body><h1>Mallow WebGPU Raytracer</h1><canvas id=gpu></canvas></body></html>\n"
+    let wgpu_wgsl = "@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {}\n"
+    let wasm_bin: Vec<u8> = Vec.filled(256, 0u8)
+    let wasm_hdr: [u8; 8] = [0x00, 97, 115, 109, 0x01, 0x00, 0x00, 0x00]
+    for i in 0..8u64 { wasm_bin[i] = wasm_hdr[i] }
+    for i in 8..256u64 { wasm_bin[i] = ((i * 37 + 13) & 0xff).to_u8() }
+
+    if !seed_mem_kv(mut m, "/", std.bytes.of_str(idx_html), CTYPE_HTML)
+        || !seed_mem_kv(mut m, "/raytracer.html", std.bytes.of_str(html), CTYPE_HTML)
+        || !seed_mem_kv(mut m, "/raytracer.wasm", wasm_bin, CTYPE_WASM)
+        || !seed_mem_kv(mut m, "/raytracer_webgpu.html", std.bytes.of_str(wgpu_html), CTYPE_HTML)
+        || !seed_mem_kv(mut m, "/raytracer_webgpu.wgsl", std.bytes.of_str(wgpu_wgsl), CTYPE_TEXT) {
+        eprint_str("FAIL: asset seeding failed\n")
+        return false
+    }
+
+    // 4. End-to-end HTTP tests
+    let req_root = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let n = handle_http_request_mem(mut m, std.bytes.of_str(req_root), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 200 OK\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Content-Type: text/html; charset=utf-8\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "mallow-httpd") {
+        eprint_str("FAIL: GET /\n")
+        return false
+    }
+
+    let req_html = "GET /raytracer.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_html), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 200 OK\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Content-Type: text/html; charset=utf-8\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Mallow Raytracer") {
+        eprint_str("FAIL: GET /raytracer.html\n")
+        return false
+    }
+
+    let req_wasm = "GET /raytracer.wasm HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_wasm), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 200 OK\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Content-Type: application/wasm\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Content-Length: 256\r\n\r\n")
+        || n < 256
+        || !bytes_eq(m.tx_buf[GUARD_SZ + n.to_u64() - 256..GUARD_SZ + n.to_u64()], wasm_bin) {
+        eprint_str("FAIL: GET /raytracer.wasm binary mismatch\n")
+        return false
+    }
+
+    // Direct pool KvEntry response parity check
+    let wh = KvHit {}
+    let wslot = HttpKernels.kv_get(
+        m.entries[ENTRY_GUARD..ENTRY_GUARD + TEST_POOL_CAP],
+        m.arena[GUARD_SZ..GUARD_SZ + TEST_ARENA_CAP],
+        std.bytes.of_str("/raytracer.wasm"),
+        mut wh,
+    )
+    let alt_tx: [u8; 1024] = [0u8; 1024]
+    let alt_n = HttpKernels.http_build_kv_entry_response(
+        m.entries[ENTRY_GUARD..ENTRY_GUARD + TEST_POOL_CAP],
+        wslot.to_u32(),
+        m.arena[GUARD_SZ..GUARD_SZ + TEST_ARENA_CAP],
+        mut alt_tx,
+    )
+    if wslot < 0 || alt_n != n || !bytes_eq(alt_tx[0..n.to_u64()], m.tx_buf[GUARD_SZ..GUARD_SZ + n.to_u64()]) {
+        eprint_str("FAIL: http_build_kv_entry_response parity\n")
+        return false
+    }
+
+    let req_wgpu_html = "GET /raytracer_webgpu.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_wgpu_html), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 200 OK\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Content-Type: text/html; charset=utf-8\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Mallow WebGPU Raytracer") {
+        eprint_str("FAIL: GET /raytracer_webgpu.html\n")
+        return false
+    }
+
+    let req_wgpu_wgsl = "GET /raytracer_webgpu.wgsl HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_wgpu_wgsl), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 200 OK\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Content-Type: text/plain; charset=utf-8\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "@compute @workgroup_size(8, 8)") {
+        eprint_str("FAIL: GET /raytracer_webgpu.wgsl\n")
+        return false
+    }
+
+    // PUT /kv/hello + GET /kv/hello + JSON update via /api/kv/hello + DELETE /kv/hello
+    let req_put = "PUT /kv/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello world"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_put), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 201 Created\r\n") {
+        eprint_str("FAIL: PUT /kv/hello\n")
+        return false
+    }
+    let req_get = "GET /kv/hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_get), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 200 OK\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Content-Length: 11\r\n\r\nhello world") {
+        eprint_str("FAIL: GET /kv/hello\n")
+        return false
+    }
+    let req_put2 = "PUT /api/kv/hello HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"ok\":true,\"n\":42}"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_put2), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 201 Created\r\n") {
+        eprint_str("FAIL: PUT update /api/kv/hello\n")
+        return false
+    }
+    let req_get_api = "GET /api/kv/hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_get_api), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "Content-Type: application/json\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "{\"ok\":true,\"n\":42}") {
+        eprint_str("FAIL: GET updated /api/kv/hello\n")
+        return false
+    }
+    let req_del = "DELETE /kv/hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_del), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 200 OK\r\n")
+        || !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "{\"status\":\"deleted\"}") {
+        eprint_str("FAIL: DELETE /kv/hello\n")
+        return false
+    }
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_get), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 404 Not Found\r\n") {
+        eprint_str("FAIL: GET after DELETE should be 404\n")
+        return false
+    }
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_del), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 404 Not Found\r\n") {
+        eprint_str("FAIL: second DELETE should be 404\n")
+        return false
+    }
+
+    // 400 adversarial cases, 404, and 413
+    let bad_400: Vec<str> = [
+        "GET /../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /kv/../../secret HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /api/kv/../../secret HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /api/kv/a\r\nX-Evil: 1 HTTP/1.1\r\n\r\n",
+        "GET /api/kv/hello HTTP/1.1\r\nHost: ok\rX-Evil: 1\r\n\r\n",
+        "GET /api/kv/hello HTTP/1.1\r\nHost: ok\nX-Evil: 1\r\n\r\n",
+        "GET /api/kv/hello HTTP/1.1\r\n Obs-Fold: 1\r\n\r\n",
+        "PUT /api/kv/hello HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+        "PUT /api/kv/hello HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello",
+        "POST /kv/hello HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "DELETE /kv/hello HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody",
+        "GET /kv/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /api/kv/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    ]
+    for i in 0..bad_400.len() {
+        n = handle_http_request_mem(mut m, std.bytes.of_str(bad_400[i]), TEST_TX_CAP, true)
+        if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 400 Bad Request\r\n") {
+            eprint_str("FAIL: adversarial case $i not rejected with 400\n")
+            return false
+        }
+    }
+    let req_404 = "GET /kv/does_not_exist HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_404), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 404 Not Found\r\n") {
+        eprint_str("FAIL: expected 404\n")
+        return false
+    }
+    let req_413 = "PUT /kv/huge HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n"
+    n = handle_http_request_mem(mut m, std.bytes.of_str(req_413), TEST_TX_CAP, true)
+    if !expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + TEST_TX_CAP], n, "HTTP/1.1 413 Payload Too Large\r\n") {
+        eprint_str("FAIL: expected 413\n")
+        return false
+    }
+
+    // Keep-alive detection & zero-body-copy header rewrite check
+    let ka_req = std.bytes.of_str("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+    assert has_keep_alive_header(ka_req, ka_req.len())
+    assert !has_keep_alive_header(std.bytes.of_str(req_root), req_root.len())
+    let ka_buf: Vec<u8> = Vec.filled(512, 0u8)
+    let built_ka = HttpKernels.http_build_response(HTTP_STATUS_OK, CTYPE_TEXT, std.bytes.of_str("ok!"), mut ka_buf[5..512])
+    assert built_ka > 0
+    let (rewritten_len, ka_ok) = rewrite_keep_alive_in_place(mut ka_buf, 0, built_ka.to_u64())
+    assert ka_ok && rewritten_len == built_ka + 5
+    assert expect_contains(ka_buf, rewritten_len, "Connection: keep-alive\r\nContent-Length: 3\r\n\r\nok!")
+
+    // 5. 5,000 adversarial random / truncated / mutated HTTP requests with guard canaries
+    let seeds: Vec<Vec<u8>> = [
+        std.bytes.of_str(req_root),
+        std.bytes.of_str(req_html),
+        std.bytes.of_str(req_wasm),
+        std.bytes.of_str(req_wgpu_html),
+        std.bytes.of_str(req_wgpu_wgsl),
+        std.bytes.of_str(req_put),
+        std.bytes.of_str(req_get),
+        std.bytes.of_str(req_del),
+        std.bytes.of_str(bad_400[0]),
+        std.bytes.of_str(bad_400[3]),
+        std.bytes.of_str(req_413),
+    ]
+    let spicy: [u8; 11] = [0x00, 13, 10, 46, 47, 92, 37, 58, 32, 0x7f, 0xff]
+
+    let rng: u64 = 0xc001f00dcafe1234u64
+    let fuzz_ok: u64 = 0
+    let fuzz_err: u64 = 0
+    let fuzz_trunc_tx: u64 = 0
+
+    for iter in 0u32..5000u32 {
+        let (r1, v1) = rng_next(rng)
+        rng = r1
+        let mode = v1 % 4
+        let rlen: u64 = 0
+
+        if mode == 0 {
+            let (r2, v2) = rng_next(rng)
+            rng = r2
+            rlen = v2 % 300
+            for j in 0..rlen {
+                let (rj, vj) = rng_next(rng)
+                rng = rj
+                m.rx_buf[GUARD_SZ + j] = (vj & 0xff).to_u8()
+            }
+        } else if mode == 1 {
+            let (r2, v2) = rng_next(rng)
+            rng = r2
+            let base = seeds[v2 % seeds.len()]
+            let (r3, v3) = rng_next(rng)
+            rng = r3
+            rlen = v3 % (base.len() + 1)
+            for j in 0..rlen {
+                m.rx_buf[GUARD_SZ + j] = base[j]
+            }
+        } else {
+            let (r2, v2) = rng_next(rng)
+            rng = r2
+            let base = seeds[v2 % seeds.len()]
+            rlen = base.len()
+            for j in 0..rlen {
+                m.rx_buf[GUARD_SZ + j] = base[j]
+            }
+            let (r3, v3) = rng_next(rng)
+            rng = r3
+            let flips = 1 + (v3 % 6)
+            for _ in 0..flips {
+                if rlen == 0 { break }
+                let (r4, v4) = rng_next(rng)
+                rng = r4
+                let idx = v4 % rlen
+                let (r5, v5) = rng_next(rng)
+                rng = r5
+                m.rx_buf[GUARD_SZ + idx] = if mode == 2 {
+                    spicy[v5 % spicy.len()]
+                } else {
+                    (v5 & 0xff).to_u8()
+                }
+            }
+        }
+
+        let tx_lim: u64 = if iter % 17 == 0 {
+            let (rt, vt) = rng_next(rng)
+            rng = rt
+            vt % 96
+        } else {
+            4096
+        }
+
+        // Place sentinel byte right after `tx_lim` to verify zero out-of-slice writes.
+        m.tx_buf[GUARD_SZ + tx_lim] = 0xeeu8
+        let res = handle_http_request_mem(mut m, m.rx_buf[GUARD_SZ..GUARD_SZ + rlen], tx_lim, true)
+        if res < -1
+            || (res >= 0 && res.to_u64() > tx_lim)
+            || m.tx_buf[GUARD_SZ + tx_lim] != 0xeeu8
+            || !check_guards(m) {
+            eprint_str("FAIL: fuzz iter $iter violated bounds/canary (res=$res, tx_lim=$tx_lim)\n")
+            return false
+        }
+        if res == -1 {
+            fuzz_trunc_tx += 1
+        } else if expect_contains(m.tx_buf[GUARD_SZ..GUARD_SZ + tx_lim], res, "HTTP/1.1 20") {
+            fuzz_ok += 1
+        } else {
+            fuzz_err += 1
+        }
+    }
+
+    let msg = "PASS: functional tests + 5000 adversarial fuzz mutations (2xx=$fuzz_ok, 4xx=$fuzz_err, tight_tx_reject=$fuzz_trunc_tx, 0 crashes, 0 canary overruns)\n"
+    write_all_fd(1, std.bytes.of_str(msg))
+    true
+}
+
+// ---- Non-blocking client helpers for in-process live Linux io_uring proactor self-test ----
+
+priv fn nb_connect_loopback(port: u16) -> i64 needs { LinuxNet } {
+    let cfd = LinuxNet.socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+    assert cfd >= 0
+    let addr = make_loopback_sockaddr(port)
+    let rc = LinuxNet.connect(cfd, addr)
+    assert rc == 0 || rc == 0 - ERRNO_EINPROGRESS.to_i64()
+    cfd
+}
+
+priv fn nb_send_str(fd: i64, s: str) needs { LinuxNet } {
+    let b = std.bytes.of_str(s)
+    let off: u64 = 0
+    while off < b.len() {
+        let n = LinuxNet.write(fd, b[off..b.len()])
+        if n > 0 {
+            off += n.to_u64()
+        } else {
+            assert n == 0 - ERRNO_EINTR.to_i64() || n == 0 - ERRNO_EAGAIN.to_i64()
+        }
+    }
+}
+
+priv fn nb_drain_into(fd: i64, mut out: Vec<u8>) -> bool needs { mallow_iouring.LinuxIoUring } {
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let eof = false
+    while true {
+        let n = mallow_iouring.LinuxIoUring.read(fd, mut chunk)
+        if n > 0 {
+            for i in 0..n.to_u64() { out.push(chunk[i]) }
+        } else if n == 0 {
+            eof = true
+            break
+        } else {
+            break
+        }
+    }
+    eof
+}
+
+priv fn rst_close_fd(fd: i64) needs { LinuxNet, mallow_iouring.LinuxIoUring } {
+    // struct linger { int l_onoff = 1; int l_linger = 0; } -> forces TCP RST on close!
+    let linger: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let _ = LinuxNet.setsockopt(fd, SOL_SOCKET, SO_LINGER, linger)
+    let _ = mallow_iouring.LinuxIoUring.close(fd)
+}
+
+/// Live Linux kernel `io_uring` proactor self-test:
+///   1. Single-owner SQE double-submit rejection & `proactor_buf_cpu_allowed` gate
+///   2. Split-packet HTTP GET, persistent HTTP/1.1 keep-alive (3 requests on 1 socket),
+///      `/api/stats` live conservation telemetry, and abrupt mid-flight TCP RST recovery
+///   3. Exact post-drain conservation: `active_conns == 0` and `owned == num_bufs`
+pub fn run_live_iouring_proactor_test() -> bool
+    needs { mallow_iouring.LinuxIoUring, mallow_iouring.RingOps, HttpKernels, HttpRingOps, LinuxNet } {
+    let sig_ok = try ignore_sigpipe()
+    assert sig_ok.is_ok()
+
+    let sock_res = try create_listen_socket(0)
+    let (sfd, port) = match sock_res {
+        .Ok(pair) => pair
+        .Err(err) => {
+            eprint_str("FAIL: ephemeral listen socket failed: ${std.text.show(err)}\n")
+            return false
+        }
+    }
+
+    // Small ring (num_conns=8, sq=8, cq=16, buf=4096) also stresses SQ backpressure & wrap!
+    let pr_res = try HttpProactor.create(sfd, port, 8, 4096, 8, 16)
+    let p = match pr_res {
+        .Ok(pr) => move pr
+        .Err(err) => {
+            let _ = mallow_iouring.LinuxIoUring.close(sfd.to_i64())
+            eprint_str("FAIL: io_uring proactor create failed: ${std.text.show(err)}\n")
+            return false
+        }
+    }
+    defer HttpProactor.close(move p)
+
+    assert p.seed_kv(std.bytes.of_str("/"), std.bytes.of_str("<h1>live-ring</h1>"), CTYPE_HTML)
+    p.assert_invariants()
+
+    // 1. Verify single-owner ownership gate: double-submit on a non-Owned buffer is rejected!
+    assert mallow_iouring.RingOps.proactor_buf_cpu_allowed(p.ring.buf_state, 0) == 1
+    p.ring.buf_state[0] = mallow_iouring.BUF_STATE_SQ_QUEUED
+    assert mallow_iouring.RingOps.proactor_buf_cpu_allowed(p.ring.buf_state, 0) == 0
+    let dup_args = NetSubmitArgs {
+        sq_head: 0
+        sq_tail: 0
+        sq_cap: 8
+        sq_mask: 7
+        fd: 0
+        op_flags: 0
+        addr: p.ring.buf_slab_addr
+        len: 64
+        buf_slot: 0
+        user_data: 0
+    }
+    assert HttpRingOps.try_submit_recv(p.ring.sqes_addr, 8, mut p.ring.buf_state, dup_args) == 0
+    assert HttpRingOps.try_submit_send(p.ring.sqes_addr, 8, mut p.ring.buf_state, dup_args) == 0
+    p.ring.buf_state[0] = mallow_iouring.BUF_STATE_OWNED
+    assert mallow_iouring.RingOps.proactor_buf_cpu_allowed(p.ring.buf_state, 0) == 1
+
+    // Arm initial ACCEPT before opening non-blocking loopback clients.
+    assert !p.submit_ready(true, 4)
+    let sub0 = try p.ring.submit_and_wait(0)
+    assert sub0.is_ok()
+
+    // Client A: split-packet GET /
+    let c_split = nb_connect_loopback(port)
+    // Client B: HTTP/1.1 keep-alive (PUT -> GET -> GET /api/stats on one socket)
+    let c_ka = nb_connect_loopback(port)
+    // Client C: partial request followed by abrupt TCP RST mid-flight!
+    let c_rst = nb_connect_loopback(port)
+
+    // Pump accepts and send initial chunks.
+    for _ in 0..8 {
+        let st1 = try p.step_once(true, 4, 0)
+        assert st1.is_ok()
+        p.assert_invariants()
+    }
+
+    nb_send_str(c_split, "GET / HTTP/1.1\r\nHost: ")
+    nb_send_str(c_rst, "PUT /api/kv/aborted HTTP/1.1\r\nContent-Length: 4000\r\n\r\npartial")
+    nb_send_str(c_ka, "PUT /api/kv/ka1 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello")
+
+    for _ in 0..8 {
+        let st2 = try p.step_once(true, 4, 0)
+        assert st2.is_ok()
+        p.assert_invariants()
+    }
+
+    // Trigger abrupt TCP RST on Client C while its RECV for remaining body is in flight!
+    rst_close_fd(c_rst)
+
+    // Finish second half of Client A's split request + SHUT_WR.
+    nb_send_str(c_split, "localhost\r\n\r\n")
+    let _ = LinuxNet.shutdown(c_split, SHUT_WR)
+
+    let split_resp: Vec<u8> = []
+    let ka_resp: Vec<u8> = []
+    let ka_stage: u32 = 0
+    let split_done = false
+
+    for _ in 0..64 {
+        let st3 = try p.step_once(true, 4, 0)
+        assert st3.is_ok()
+        p.assert_invariants()
+
+        if !split_done {
+            if nb_drain_into(c_split, mut split_resp) {
+                split_done = true
+                let _ = mallow_iouring.LinuxIoUring.close(c_split)
+            }
+        }
+        if ka_stage < 3 {
+            let _ = nb_drain_into(c_ka, mut ka_resp)
+            if ka_stage == 0 && expect_contains(ka_resp, ka_resp.len().to_i64(), "201 Created") {
+                ka_resp.clear()
+                nb_send_str(c_ka, "GET /api/kv/ka1 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+                ka_stage = 1
+            } else if ka_stage == 1 && expect_contains(ka_resp, ka_resp.len().to_i64(), "hello") {
+                ka_resp.clear()
+                nb_send_str(c_ka, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                let _ = LinuxNet.shutdown(c_ka, SHUT_WR)
+                ka_stage = 2
+            } else if ka_stage == 2 && expect_contains(ka_resp, ka_resp.len().to_i64(), "\"buf_owned\":") {
+                let _ = mallow_iouring.LinuxIoUring.close(c_ka)
+                ka_stage = 3
+            }
+        }
+        if split_done && ka_stage == 3 && p.active_conns == 0 {
+            break
+        }
+    }
+
+    assert split_done
+    assert expect_contains(split_resp, split_resp.len().to_i64(), "<h1>live-ring</h1>")
+    assert ka_stage == 3
+    assert expect_contains(ka_resp, ka_resp.len().to_i64(), "\"num_bufs\":8")
+
+    // Drain any final close CQE until all connection slots & buffers return home.
+    for _ in 0..16 {
+        if p.active_conns == 0 { break }
+        let st4 = try p.step_once(false, 0, 0)
+        assert st4.is_ok()
+        p.assert_invariants()
+    }
+
+    let bc = p.ring.buf_conservation()
+    assert p.active_conns == 0
+    assert bc.owned == 8 && bc.sq_queued == 0 && bc.in_flight == 0 && bc.completed == 0 && bc.reclaimed == 0
+    assert p.keepalive_reuses >= 2
+    assert p.resets_total >= 1
+
+    let msg = "PASS: live io_uring proactor self-test (split-packet, keepalive_reuses=${p.keepalive_reuses}, mid-flight RST resets=${p.resets_total}, active_conns=0, buf_owned=${bc.owned}/8)\n"
+    write_all_fd(1, std.bytes.of_str(msg))
+    true
+}
+
+pub fn run_all_tests() -> u8
+    needs { mallow_iouring.LinuxIoUring, mallow_iouring.RingOps, HttpKernels, HttpRingOps, LinuxNet } {
+    if !run_functional_and_fuzz_tests() {
+        return 1
+    }
+    if !run_live_iouring_proactor_test() {
+        return 1
+    }
+    0
+}

@@ -1,71 +1,100 @@
 # mallow-httpd
 
-Lean-4-certified, zero-`unsafe`, zero-assumption, zero-`malloc` x86-64 (`+avx2, +bmi2`) HTTP/1.1 & pool KV server serving Wasm32 and WebGPU 3D raytracers.
+**100% zero-C** concurrent Linux x86-64 `io_uring` HTTP/1.1 & pool KV server built from **Lean-4-certified Mallow `.mlw` kernels** (`+avx2, +bmi2`), **Blood 0.0.30** proactor orchestration (reusing `pkg/iouring`), and **209 bytes of audited raw Linux x86-64 `syscall` edge** — serving Wasm32 and WebGPU 3D raytracers with **zero `.c` files** and **zero heap allocation on the request/response hot path**.
 
-Compiled directly to Lean-verified ELF64 object files by the single-binary Mallow compiler (`target/mallow`) with **zero GAS** and **zero external certifier** (`PATH="" MALLOW_CERT_BIN=/bin/false`).
+All certified Mallow x86-64 modules compile directly to Lean-verified ELF64 object bytes via `target/mallow` (`PATH="" MALLOW_CERT_BIN=/bin/false --deny-unsafe --require-tv-all`), transcribed into `vendor/*.S` and checked byte-for-byte against fresh Mallow output on every build.
 
-## Architecture & Files
+## Trust Boundary Breakdown
 
-- `kv_store.mlw` — Pure-data pool KV & static-asset store (`pool<KvEntry>` + `index<u32 in KvEntry>` + flat `mut slice<u8>` byte arena, zero pointers in memory):
-  - `layout KvEntry align(32)` (32 B: `hash`, `key_off`, `key_len`, `val_off`, `val_len`, `ctype`, `occupied`)
-  - `layout KvHit` (16 B: `val_off`, `val_len`, `ctype`)
-  - Exports: `kv_init`, `kv_hash_fnv1a`, `kv_put` (bounded linear probing, in-place shrink updates, tombstone slot reuse), `kv_get`, `kv_delete` (tombstone-safe deletion preserving probe chains)
-- `server_core.mlw` — Zero-allocation HTTP/1.1 request parser & response builder wired to `KvEntry`/`KvHit`:
-  - `layout HttpReq align(64)` (64 B single cache line, pure `(off, len)` spans)
-  - Routes:
-    - `GET /` (`text/html`)
-    - `GET /raytracer.html` (`text/html`)
-    - `GET /raytracer.wasm` (`application/wasm`)
-    - `GET /raytracer_webgpu.html` (`text/html`)
-    - `GET /raytracer_webgpu.wgsl` (`text/plain`)
-    - `PUT /kv/<key>` & `PUT /api/kv/<key>` (strict `Content-Length`, `201 Created`)
-    - `GET /kv/<key>` & `GET /api/kv/<key>` (`200 OK` / `404 Not Found`)
-    - `DELETE /kv/<key>` & `DELETE /api/kv/<key>` (`200 OK` / `404 Not Found`)
-  - Security hardening: rejects path traversal (`..`, `\`, `%`, nested `/` in keys), unsupported verbs, bare `\r`/`\n`/NUL CRLF smuggling, obs-fold, duplicate `Content-Length`, `Transfer-Encoding`, nonzero `Content-Length` on `GET`/`DELETE`, and oversized payloads (`413 Payload Too Large`)
-  - Exports: `http_parse_request`, `http_build_response`, `http_build_kv_hit_response`, `http_build_kv_entry_response`, `http_build_error`
-- `raytracer.mlw` — Fixed-point Q16 3D BVH raytracer compiled with Mallow to Wasm32 (`www/raytracer.wasm`, 0 imports)
-- `www/` — Served static assets (`index.html`, `raytracer.html`, `raytracer.wasm`, `raytracer_webgpu.html`, `raytracer_webgpu.wgsl`)
-- `io_ring.tla` + `io_ring.cfg` — Formal TLA+ specification of the single-owner `io_uring` proactor lifecycle (`Owned -> SqQueued -> InFlight -> Completed -> Reclaimed -> Owned`)
-- `server_runner.c` — Minimal static-memory C TCP & end-to-end test/fuzz harness (`--test` default, `--serve <port> <www_dir>`)
-- `build.sh` — Reproducible direct-ELF64 + Wasm32 + stripped binary build script
-- `test_server.sh` — End-to-end `fmt --check`, in-process Lean 4 certification, build, unit + 5,000-case adversarial fuzz suite with guard canaries, and ephemeral-port live TCP smoke test
+Be exact about what is **proved**, **checked & tested**, and **assumed**:
+
+1. **Lean-4-certified machine code (`--deny-unsafe --certify-inproc --require-tv-all`, 0 unsafe, 0 assumptions):**
+   - `kv_store.mlw` — Pure-data pool KV & static-asset store (`pool<KvEntry>` + flat `mut slice<u8>` arena, zero pointers in memory; FNV-1a hashing, bounded linear probing, in-place updates, tombstone-safe deletion).
+   - `server_core.mlw` — Zero-allocation HTTP/1.1 request parser & response builder (`HttpReq align(64)` pure `(off, len)` spans, CRLF/obs-fold/TE/duplicate-CL/traversal hardening).
+   - `httpd_ring_ops.mlw` — Atomic `IORING_OP_ACCEPT`, `IORING_OP_RECV`, `IORING_OP_SEND`, and `IORING_OP_CLOSE` SQE submission kernels enforcing `buf_state[b] == Owned -> SqQueued` before exposing buffers to kernel DMA.
+   - `../../pkg/iouring/src/ring_ops.mlw` — Wrapping 32-bit ring arithmetic, volatile SQ/CQ control-word access, `proactor_drain_cqes` (`Completed -> Reclaimed`), `proactor_finish_reclaimed` (`Reclaimed -> Owned`), and `proactor_buf_cpu_allowed`.
+   - `raytracer.mlw` — Fixed-point Q16 3D BVH raytracer compiled to Wasm32 (`www/raytracer.wasm`, 0 imports; Lean proved memory safety for all 24 procs, CFG-TV 22/24).
+   - `../../lean/MallowCert/Core/IoRing.lean` + `io_ring.tla` — Formal unbounded-N `io_uring` buffer/fd ownership state machine, conservation laws, deadlock-free CQ draining, and Lean-generated ABI truth table (`src/iouring_gen.blood`, synced byte-for-byte from `pkg/iouring/src/iouring_gen.blood`).
+2. **Blood 0.0.30 proactor orchestration (`src/`, NOT Lean-proved; checked with `blood check`, `blood lint`, and live kernel stress tests):**
+   - `src/proactor.blood` — Realizes the fixed-pool `io_ring.tla` proactor (`64` default connection slots + `64 × 48 KiB` registered I/O buffers = `3.0 MiB` under default Linux `ulimit -l 8192`; configurable via `--conns <N>`), O(1) free-slot/ready-queue pools, partial reads/writes, persistent HTTP/1.1 `Connection: keep-alive` (zero-body-copy header rewrite), mid-flight TCP RST (`-ECONNRESET` / `-EPIPE`) recovery, and live `/api/stats` JSON conservation telemetry.
+   - `src/ffi.blood`, `src/ring.blood` (byte-for-byte with `pkg/iouring/src/ring.blood`), `src/selftest.blood`, `src/httpd_tests.blood`, `src/main.blood`.
+3. **Audited raw Linux x86-64 syscall edges (`--allow-unsafe`, 22 transparent `mallow check --assumptions` boundaries, 209 B `.text` total):**
+   - `edge/linux_net_syscalls.mlw` — 11 tiny `unsafe proc` wrappers (`105 B` `.text`, `0 B` stack): `sys_write (1)`, `sys_fstat (5)`, `sys_rt_sigaction (13)`, `sys_socket (41)`, `sys_connect (42)`, `sys_shutdown (48)`, `sys_bind (49)`, `sys_listen (50)`, `sys_getsockname (51)`, `sys_setsockopt (54)`, `sys_clock_gettime (228)`.
+   - `../../pkg/iouring/edge/linux_iouring_syscalls.mlw` — 11 tiny `unsafe proc` wrappers (`104 B` `.text`, `0 B` stack): `sys_io_uring_setup (425)`, `sys_io_uring_enter (426)`, `sys_io_uring_register (427)`, `sys_mmap (9)`, `sys_munmap (11)`, `sys_openat (257)`, `sys_getdents64 (217)`, `sys_read (0)`, `sys_close (3)`, `sys_close_range (436)`, `mw_iouring_address`.
+   - Plus the Linux kernel (`io_uring` + TCP/IP stack) and the Blood runtime.
+
+## Routes
+
+- `GET /` (`text/html`) — `www/index.html`
+- `GET /raytracer.html` (`text/html`) — `www/raytracer.html`
+- `GET /raytracer.wasm` (`application/wasm`) — `www/raytracer.wasm` (built from `raytracer.mlw`)
+- `GET /raytracer_webgpu.html` (`text/html`) — `www/raytracer_webgpu.html`
+- `GET /raytracer_webgpu.wgsl` (`text/plain`) — `www/raytracer_webgpu.wgsl`
+- `PUT /kv/<key>` & `PUT /api/kv/<key>` (strict `Content-Length`, `201 Created`)
+- `GET /kv/<key>` & `GET /api/kv/<key>` (`200 OK` / `404 Not Found`)
+- `DELETE /kv/<key>` & `DELETE /api/kv/<key>` (`200 OK` / `404 Not Found`)
+- `GET /api/stats` (`application/json`) — Live `io_uring` proactor & single-owner buffer conservation counters (`num_conns`, `num_bufs`, `active_conns`, `buf_owned`, `buf_sq_queued`, `buf_in_flight`, `buf_completed`, `buf_reclaimed`, `requests_total`, `accepted_total`, `closed_total`, `resets_total`, `keepalive_reuses`, `partial_writes`, `sq_backpressure`, `kv_arena_used`, `uptime_ms`)
 
 ## Verification & Footprint Summary
 
-| Module | Target | Procs | Unsafe | Assumptions | Bounds Elided | Max Stack | Verification | Output Size | `.text` + `.rodata` |
+| Module | Target | Procs | Unsafe | Assumptions | Bounds Elided | Max Stack | Verification | ELF / Wasm Size | `.text` + `.rodata` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
-| `kv_store.mlw` | `x86_64` | 8 | 0 | 0 | 43/43 (100%) | 16 B | **LEAN CERTIFIED** | 4,152 B (`kv_store.o`) | 3,136 B |
-| `server_core.mlw` | `x86_64` | 25 | 0 | 0 | 102/102 (100%) | 16 B | **LEAN CERTIFIED** | 15,756 B (`server_core.o`) | 11,686 B |
-| **Server Core Total** | `x86_64` | **33** | **0** | **0** | **145/145 (100%)** | **16 B** | **LEAN CERTIFIED** | **19,908 B** | **14,822 B (14.47 KiB)** |
-| `raytracer.mlw` | `wasm32` | 24 | 0 | 0 | 171/171 (100%) | 128 B | Lean-certified (Wasm32, `tv: 22/24 procs`) | 39,399 B (`raytracer.wasm`) | — |
+| `kv_store.mlw` | `x86_64` | 8 | 0 | 0 | 43/43 (100%) | 16 B | **LEAN CERTIFIED** (`tv: 8/8`) | 4,152 B | 3,136 B |
+| `server_core.mlw` | `x86_64` | 25 | 0 | 0 | 102/102 (100%) | 16 B | **LEAN CERTIFIED** (`tv: 25/25`) | 15,756 B | 11,686 B |
+| `httpd_ring_ops.mlw` | `x86_64` | 6 | 0 | 0 | 40/40 (100%) | 8 B | **LEAN CERTIFIED** (`tv: 6/6`) | 2,252 B | 1,253 B |
+| `pkg/iouring/src/ring_ops.mlw` | `x86_64` | 17 | 0 | 0 | 93/93 (100%) | 8 B | **LEAN CERTIFIED** (`tv: 17/17`) | 4,507 B | 3,043 B |
+| **Certified x86-64 Total** | `x86_64` | **56** | **0** | **0** | **278/278 (100%)** | **16 B** | **LEAN CERTIFIED (56/56 TV)** | **26,667 B** | **19,118 B (18.67 KiB)** |
+| `edge/linux_net_syscalls.mlw` | `x86_64` | 11 | 11 | 11 | — | 0 B | Audited raw syscall edge | 1,256 B | 105 B |
+| `pkg/iouring/edge/linux_iouring_syscalls.mlw` | `x86_64` | 11 | 11 | 11 | — | 0 B | Audited raw syscall edge | 1,266 B | 104 B |
+| `raytracer.mlw` | `wasm32` | 24 | 0 | 0 | 171/171 (100%) | 128 B | Lean-certified (`tv: 22/24`) | 39,399 B | — |
 
-- Lean certified memory safety for all 24 Wasm procedures. CFG-TV skipped two with local storage or views. Both x86-64 modules had full coverage (33/33).
-- Stripped `mallow-httpd` ELF binary (`server_runner.c` + `kv_store.o` + `server_core.o`): **35,256 bytes (34.43 KiB)**, zero runtime `malloc`.
+- Zero `.c` / `.h` files anywhere in `showcases/mallow-httpd/`.
+- Final zero-C release executable (`blood build --release`): **230,840 bytes (225.4 KiB)** including Blood runtime, `pkg/iouring` proactor, Lean-certified HTTP/KV/ring kernels, and built-in `--test` / fuzz / live-ring self-test suite.
+- Blood checks: `blood check` passes, `blood lint --format compact` reports **0 lint findings**, `BLOOD_NO_VERDICT_CACHE=1 blood test` passes **3/3**.
+
+## Live Loopback Throughput Benchmark
+
+Measured on **AMD Ryzen 9 9950X3D** (Linux 7.3.6-15-omarchy x86-64, single-threaded `mallow-httpd` release build with 64 fixed connection slots and `64 × 48 KiB` registered buffers, local `127.0.0.1` loopback, 4-thread `epoll` HTTP/1.1 `Connection: keep-alive` load generator, 3 s per run, `0` errors across all 8,472,932 requests):
+
+| Route | Response Size | 1 conn | 16 conns | 64 conns | Peak Bandwidth |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GET /api/kv/bench` (11 B KV value) | 115 B | 173,128 req/s | 461,110 req/s | **485,352 req/s** | 53.2 MiB/s |
+| `GET /` (`index.html`, 3,475 B) | 3,590 B | 152,407 req/s | **308,903 req/s** | 304,861 req/s | **1,054.6 MiB/s** |
+| `GET /api/stats` (live conservation JSON) | ~422 B | 172,205 req/s | 376,359 req/s | **389,359 req/s** | 157.0 MiB/s |
+
+Post-benchmark `/api/stats` verification after **8,472,932** requests (`8,472,931` keep-alive reuses, `245` accepted connections, `244` closed, `27` deadline peer resets cleanly recovered):
+- `active_conns = 1` (the solo `/api/stats` probe itself — 0 leaked connection slots)
+- `buf_owned = 64 / 64`, `buf_sq_queued = 0`, `buf_in_flight = 0`, `buf_completed = 0`, `buf_reclaimed = 0`
+
+*(Baseline note: the deleted blocking single-client C `server_runner.c` closed every TCP connection after one request and could serve only one client at a time, so concurrent keep-alive comparisons are against the single-threaded zero-C `io_uring` proactor itself.)*
 
 ## Build & Run
 
-Build the Lean-verified ELF64 objects, the Wasm32 raytracer, and the stripped `mallow-httpd` binary:
+Build and byte-verify all Lean-certified kernels, the Wasm32 raytracer, and the zero-C `mallow-httpd` release binary:
 
 ```bash
 ./build.sh
 ```
 
-Run the full verification, unit/fuzz, and live loopback TCP smoke test suite (uses an ephemeral localhost port and cleans up on exit):
+Run the full verification suite (`fmt --check`, in-process Lean 4 certification & `--assumptions`, zero-C guard, `blood check` + `blood lint` + `blood test`, `--test` functional + 5,000 adversarial canary fuzz + live `io_uring` self-test, ephemeral-port TCP smoke test, and 64-client concurrent + 32 mid-flight TCP RST conservation stress test):
 
 ```bash
 ./test_server.sh
 ```
 
-Run the HTTP/1.1 + KV server on a chosen port (e.g. `18081`):
+Run the server on a chosen port (both CLI styles supported):
 
 ```bash
 ./mallow-httpd --serve 18081 ./www
+# or:
+./mallow-httpd --port 18081 --www ./www [--conns 64]
 ```
 
-Then open `http://127.0.0.1:18081/` in a browser or test the KV API with `curl`:
+Exercise the KV API and live conservation telemetry with `curl`:
 
 ```bash
-curl -i -X PUT --data 'hello mallow' http://127.0.0.1:18081/kv/greeting
-curl -i http://127.0.0.1:18081/kv/greeting
-curl -i -X DELETE http://127.0.0.1:18081/kv/greeting
+curl -i -X PUT --data 'hello mallow' http://127.0.0.1:18081/api/kv/greeting
+curl -i http://127.0.0.1:18081/api/kv/greeting
+curl -i http://127.0.0.1:18081/api/stats
+curl -i -X DELETE http://127.0.0.1:18081/api/kv/greeting
 ```

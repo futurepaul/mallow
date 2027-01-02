@@ -1,0 +1,1262 @@
+namespace mallow_httpd
+
+// Zero-C concurrent Linux io_uring HTTP/1.1 proactor realizing `io_ring.tla`
+// and `lean/MallowCert/Core/IoRing.lean`.
+//
+// Hot-path guarantees:
+//   - Fixed preallocated connection pool (`num_conns`) and I/O buffer pool (`num_bufs`)
+//   - Zero heap allocations during `accept -> recv -> parse -> kv -> build -> send -> close`
+//   - Single-owner buffer lifecycle enforced by Lean-certified `httpd_ring_ops.mlw`
+//     and `pkg/iouring/src/ring_ops.mlw`:
+//       Owned -> SqQueued -> InFlight -> Completed -> Reclaimed -> Owned
+//   - Deadlock-free CQ draining (never gated on SQ space)
+
+pub const DEFAULT_NUM_CONNS: u32 = 64
+pub const DEFAULT_BUF_SIZE: u32 = 49152
+pub const DEFAULT_SQ_CAP: u32 = 128
+pub const DEFAULT_CQ_CAP: u32 = 256
+
+pub const KV_POOL_CAP: u64 = 512
+pub const KV_ARENA_CAP: u64 = 524288
+
+pub const CONN_NONE: u32 = 0xfff
+pub const BUF_NONE: u32 = 0xfff
+
+pub const CONN_FREE: u8 = 0
+pub const CONN_RECV_READY: u8 = 1
+pub const CONN_RECV_SUBMITTED: u8 = 2
+pub const CONN_SEND_READY: u8 = 3
+pub const CONN_SEND_SUBMITTED: u8 = 4
+pub const CONN_CLOSING_READY: u8 = 5
+pub const CONN_CLOSING_SUBMITTED: u8 = 6
+
+const MAX_PENDING_ACCEPTS: u32 = 4
+const LISTEN_BACKLOG: i64 = 512
+const STATS_SCRATCH_CAP: u64 = 768
+const KEEPALIVE_PAD: u64 = 5
+
+@derive(Eq, Show)
+pub enum ServerError {
+    IoRing { err: mallow_iouring.IoRingError }
+    Syscall { call: str, errno: i64 }
+    Config { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct ProactorStats {
+    pub num_conns: u32
+    pub num_bufs: u32
+    pub active_conns: u32
+    pub buf_owned: u64
+    pub buf_sq_queued: u64
+    pub buf_in_flight: u64
+    pub buf_completed: u64
+    pub buf_reclaimed: u64
+    pub requests_total: u64
+    pub accepted_total: u64
+    pub closed_total: u64
+    pub resets_total: u64
+    pub keepalive_reuses: u64
+    pub partial_writes: u64
+    pub sq_backpressure: u64
+    pub kv_arena_used: u64
+    pub uptime_ms: u64
+}
+
+// ---- Low-level zero-C OS helpers ----
+
+pub fn write_all_fd(fd: i64, data: [u8]) needs { LinuxNet } {
+    let off: u64 = 0
+    while off < data.len() {
+        let n = LinuxNet.write(fd, data[off..data.len()])
+        if n == 0 - ERRNO_EINTR.to_i64() {
+            continue
+        }
+        if n <= 0 {
+            break
+        }
+        off += n.to_u64()
+    }
+}
+
+pub fn eprint_str(s: str) needs { LinuxNet } {
+    let b = std.bytes.of_str(s)
+    write_all_fd(2, b)
+}
+
+pub fn ignore_sigpipe() needs { LinuxNet } fails { ServerError } {
+    // struct kernel_sigaction on Linux x86-64:
+    //   [0..8]   sa_handler  = SIG_IGN (1)
+    //   [8..16]  sa_flags    = 0
+    //   [16..24] sa_restorer = 0
+    //   [24..32] sa_mask     = 0 (sigsetsize = 8)
+    let act: [u8; 32] = [0u8; 32]
+    act[0] = SIG_IGN.to_u8()
+    let rc = LinuxNet.rt_sigaction(SIGPIPE, act, 0, 8)
+    if rc < 0 && rc >= -4095 {
+        fail .Syscall { call: "rt_sigaction(SIGPIPE)", errno: 0 - rc }
+    }
+}
+
+pub fn monotonic_ms() -> u64 needs { LinuxNet } {
+    let tp: [u8; 16] = [0u8; 16]
+    let rc = LinuxNet.clock_gettime(CLOCK_MONOTONIC, mut tp)
+    if rc != 0 {
+        return 0
+    }
+    let sec = std.bytes.load_u64_le(tp, 0)
+    let nsec = std.bytes.load_u64_le(tp, 8)
+    sec * 1000 + nsec / 1000000
+}
+
+pub fn make_loopback_sockaddr(port: u16) -> [u8; 16] {
+    let addr: [u8; 16] = [0u8; 16]
+    addr[0] = AF_INET.to_u8()
+    addr[1] = 0u8
+    addr[2] = ((port >> 8) & 0xff).to_u8()
+    addr[3] = (port & 0xff).to_u8()
+    // 127.0.0.1 in network byte order
+    addr[4] = 127u8
+    addr[5] = 0u8
+    addr[6] = 0u8
+    addr[7] = 1u8
+    addr
+}
+
+pub fn create_listen_socket(port: u16) -> (i32, u16) needs { LinuxNet, mallow_iouring.LinuxIoUring } fails { ServerError } {
+    let sfd = LinuxNet.socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    if sfd < 0 && sfd >= -4095 {
+        fail .Syscall { call: "socket", errno: 0 - sfd }
+    }
+
+    let one: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    let _ = LinuxNet.setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, one)
+    let _ = LinuxNet.setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, one)
+
+    let addr = make_loopback_sockaddr(port)
+    let brc = LinuxNet.bind(sfd, addr)
+    if brc < 0 && brc >= -4095 {
+        let _ = mallow_iouring.LinuxIoUring.close(sfd)
+        fail .Syscall { call: "bind", errno: 0 - brc }
+    }
+
+    let lrc = LinuxNet.listen(sfd, LISTEN_BACKLOG)
+    if lrc < 0 && lrc >= -4095 {
+        let _ = mallow_iouring.LinuxIoUring.close(sfd)
+        fail .Syscall { call: "listen", errno: 0 - lrc }
+    }
+
+    // Read actual bound port (supports port == 0 ephemeral binding).
+    let actual_addr: [u8; 16] = [0u8; 16]
+    let addrlen: [u8; 4] = [16u8, 0u8, 0u8, 0u8]
+    let grc = LinuxNet.getsockname(sfd, mut actual_addr, mut addrlen)
+    let actual_port: u16 = if grc == 0 {
+        ((actual_addr[2].to_u16() << 8) | actual_addr[3].to_u16())
+    } else {
+        port
+    }
+    (sfd.to_i32(), actual_port)
+}
+
+// ---- Zero-alloc byte formatting & HTTP header inspection helpers ----
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+pub fn is_stats_path(rx: [u8], off: u64, len: u64) -> bool {
+    if len != 10 || off + 10 > rx.len() {
+        return false
+    }
+    // "/api/stats"
+    rx[off] == 47
+        && rx[off + 1] == 97
+        && rx[off + 2] == 112
+        && rx[off + 3] == 105
+        && rx[off + 4] == 47
+        && rx[off + 5] == 115
+        && rx[off + 6] == 116
+        && rx[off + 7] == 97
+        && rx[off + 8] == 116
+        && rx[off + 9] == 115
+}
+
+priv fn match_ci(buf: [u8], off: u64, pat: [u8]) -> bool {
+    if off + pat.len() > buf.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if ascii_lower(buf[off + i]) != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation check for explicit `Connection: ...keep-alive...` header
+/// inside the already-validated HTTP header block `[0..header_end)`.
+pub fn has_keep_alive_header(rx: [u8], header_end: u64) -> bool {
+    let lim = if header_end > rx.len() { rx.len() } else { header_end }
+    // Skip request line to first \r\n.
+    let pos: u64 = 0
+    while pos + 1 < lim {
+        if rx[pos] == 13 && rx[pos + 1] == 10 {
+            pos += 2
+            break
+        }
+        pos += 1
+    }
+    let conn_name: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110] // "connection"
+    let ka_val: [u8; 10] = [107, 101, 101, 112, 45, 97, 108, 105, 118, 101] // "keep-alive"
+    while pos + 1 < lim {
+        // Find end of this header line (\r\n).
+        let line_end = pos
+        while line_end + 1 < lim {
+            if rx[line_end] == 13 && rx[line_end + 1] == 10 {
+                break
+            }
+            line_end += 1
+        }
+        if line_end == pos {
+            break
+        }
+        if line_end - pos > 11 && match_ci(rx, pos, conn_name) && rx[pos + 10] == 58 {
+            let scan = pos + 11
+            while scan + 10 <= line_end {
+                if match_ci(rx, scan, ka_val) {
+                    return true
+                }
+                scan += 1
+            }
+        }
+        pos = line_end + 2
+    }
+    false
+}
+
+/// Zero-body-copy rewrite of `"Connection: close\r\n"` (19 B) written at `base + 5`
+/// into `"Connection: keep-alive\r\n"` (24 B) aligned at `base + 0`.
+/// Moves only the ~55-byte status + Content-Type header prefix; leaves
+/// `Content-Length: ...\r\n\r\n<body>` completely untouched in place.
+pub fn rewrite_keep_alive_in_place(mut slab: [u8], base: u64, built: u64) -> (i64, bool) {
+    let close_hdr: [u8; 19] = [
+        67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10,
+    ]
+    let ka_hdr: [u8; 24] = [
+        67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 107, 101, 101, 112, 45, 97, 108, 105, 118, 101, 13, 10,
+    ]
+    let search_cap = if built < 180 { built } else { 180 }
+    let found_off: u64 = 0
+    let found = false
+    if search_cap >= 19 {
+        let limit = search_cap - 19
+        for rel in 0..limit + 1 {
+            let ok = for k in 0..19u64 {
+                if slab[base + KEEPALIVE_PAD + rel + k] != close_hdr[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                found_off = rel
+                found = true
+                break
+            }
+        }
+    }
+    if found {
+        for i in 0..found_off {
+            slab[base + i] = slab[base + KEEPALIVE_PAD + i]
+        }
+        for k in 0..24u64 {
+            slab[base + found_off + k] = ka_hdr[k]
+        }
+        return ((built + KEEPALIVE_PAD).to_i64(), true)
+    }
+    // Fail-safe: shift unmodified response back to base and close connection.
+    for i in 0..built {
+        slab[base + i] = slab[base + KEEPALIVE_PAD + i]
+    }
+    (built.to_i64(), false)
+}
+
+priv fn scratch_push_str(mut dst: [u8], pos: u64, s: str) -> u64 {
+    let p = pos
+    for i in 0..s.len() {
+        if p >= dst.len() { break }
+        dst[p] = s.byte(i)
+        p += 1
+    }
+    p
+}
+
+priv fn scratch_push_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    if pos >= dst.len() { return pos }
+    if val == 0 {
+        dst[pos] = 48u8
+        return pos + 1
+    }
+    let tmp: [u8; 24] = [0u8; 24]
+    let n: u64 = 0
+    let cur = val
+    while cur > 0 && n < 24 {
+        tmp[n] = (48 + (cur % 10)).to_u8()
+        cur /= 10
+        n += 1
+    }
+    let p = pos
+    let i = n
+    while i > 0 {
+        i -= 1
+        if p >= dst.len() { break }
+        dst[p] = tmp[i]
+        p += 1
+    }
+    p
+}
+
+/// Format live proactor + single-owner conservation JSON into a preallocated scratch buffer (0 alloc).
+pub fn format_stats_json(mut dst: [u8], st: ProactorStats) -> u64 {
+    let p: u64 = 0
+    p = scratch_push_str(mut dst, p, "{\"num_conns\":")
+    p = scratch_push_u64(mut dst, p, st.num_conns.to_u64())
+    p = scratch_push_str(mut dst, p, ",\"num_bufs\":")
+    p = scratch_push_u64(mut dst, p, st.num_bufs.to_u64())
+    p = scratch_push_str(mut dst, p, ",\"active_conns\":")
+    p = scratch_push_u64(mut dst, p, st.active_conns.to_u64())
+    p = scratch_push_str(mut dst, p, ",\"buf_owned\":")
+    p = scratch_push_u64(mut dst, p, st.buf_owned)
+    p = scratch_push_str(mut dst, p, ",\"buf_sq_queued\":")
+    p = scratch_push_u64(mut dst, p, st.buf_sq_queued)
+    p = scratch_push_str(mut dst, p, ",\"buf_in_flight\":")
+    p = scratch_push_u64(mut dst, p, st.buf_in_flight)
+    p = scratch_push_str(mut dst, p, ",\"buf_completed\":")
+    p = scratch_push_u64(mut dst, p, st.buf_completed)
+    p = scratch_push_str(mut dst, p, ",\"buf_reclaimed\":")
+    p = scratch_push_u64(mut dst, p, st.buf_reclaimed)
+    p = scratch_push_str(mut dst, p, ",\"requests_total\":")
+    p = scratch_push_u64(mut dst, p, st.requests_total)
+    p = scratch_push_str(mut dst, p, ",\"accepted_total\":")
+    p = scratch_push_u64(mut dst, p, st.accepted_total)
+    p = scratch_push_str(mut dst, p, ",\"closed_total\":")
+    p = scratch_push_u64(mut dst, p, st.closed_total)
+    p = scratch_push_str(mut dst, p, ",\"resets_total\":")
+    p = scratch_push_u64(mut dst, p, st.resets_total)
+    p = scratch_push_str(mut dst, p, ",\"keepalive_reuses\":")
+    p = scratch_push_u64(mut dst, p, st.keepalive_reuses)
+    p = scratch_push_str(mut dst, p, ",\"partial_writes\":")
+    p = scratch_push_u64(mut dst, p, st.partial_writes)
+    p = scratch_push_str(mut dst, p, ",\"sq_backpressure\":")
+    p = scratch_push_u64(mut dst, p, st.sq_backpressure)
+    p = scratch_push_str(mut dst, p, ",\"kv_arena_used\":")
+    p = scratch_push_u64(mut dst, p, st.kv_arena_used)
+    p = scratch_push_str(mut dst, p, ",\"uptime_ms\":")
+    p = scratch_push_u64(mut dst, p, st.uptime_ms)
+    p = scratch_push_str(mut dst, p, "}\n")
+    p
+}
+
+// ---- Static asset loading via zero-C Linux syscalls ----
+
+priv fn c_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len() + 1)
+    for ch in b { out.push(ch) }
+    out.push(0u8)
+    out
+}
+
+priv fn read_file_raw(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { mallow_iouring.LinuxIoUring, LinuxNet } {
+    let cpath = c_bytes(path)
+    let flags = (mallow_iouring.O_RDONLY | mallow_iouring.O_CLOEXEC).to_u64()
+    let fd = mallow_iouring.LinuxIoUring.openat(mallow_iouring.AT_FDCWD.to_i64(), cpath, flags, 0)
+    if fd < 0 {
+        return .None
+    }
+    defer mallow_iouring.LinuxIoUring.close(fd)
+
+    // Linux x86-64 struct stat is 144 bytes; st_size is at offset 48 (i64).
+    let stbuf: [u8; 144] = [0u8; 144]
+    let cap_hint: u64 = 4096
+    if LinuxNet.fstat(fd, mut stbuf) == 0 {
+        let fsz = std.bytes.load_u64_le(stbuf, 48)
+        if fsz > 0 && fsz <= max_bytes {
+            cap_hint = fsz
+        } else if fsz > max_bytes {
+            cap_hint = max_bytes
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(cap_hint)
+    let chunk: Vec<u8> = Vec.filled(8192, 0u8)
+    while out.len() < max_bytes {
+        let rem = max_bytes - out.len()
+        let want = if rem < chunk.len() { rem } else { chunk.len() }
+        let n = mallow_iouring.LinuxIoUring.read(fd, mut chunk[0..want])
+        if n == 0 - ERRNO_EINTR.to_i64() {
+            continue
+        }
+        if n <= 0 {
+            break
+        }
+        for i in 0..n.to_u64() {
+            out.push(chunk[i])
+        }
+    }
+    .Some(move out)
+}
+
+// ---- Next power of two helper ----
+
+priv fn next_pow2_u64(v: u64) -> u64 {
+    let p: u64 = 1
+    while p < v { p *= 2 }
+    p
+}
+
+// ---- Concurrent io_uring HTTP/1.1 Proactor ----
+
+pub struct HttpProactor {
+    pub listen_fd: i32
+    pub listen_port: u16
+    pub num_conns: u32
+    pub num_bufs: u32
+    pub buf_size: u32
+    pub start_ms: u64
+    pub ring: mallow_iouring.IoRing
+    pub cqes: Vec<mallow_iouring.IoUringCqe>
+
+    // Lean-certified KV + static asset store (zero pointers, pure indices + flat arena)
+    pub kv_entries: Vec<KvEntry>
+    pub kv_arena: Vec<u8>
+    pub kv_arena_used: u64
+
+    // Fixed connection pool (`0..num_conns`) and buffer ownership bijection (`0..num_bufs`)
+    pub conn_fd: Vec<i32>
+    pub conn_state: Vec<u8>
+    pub conn_buf: Vec<u32>
+    pub conn_rx_len: Vec<u32>
+    pub conn_tx_len: Vec<u32>
+    pub conn_tx_sent: Vec<u32>
+    pub conn_keep_alive: Vec<bool>
+    pub conn_gen: Vec<u32>
+    pub conn_in_ready: Vec<bool>
+    pub buf_owner: Vec<u32>
+
+    // O(1) zero-alloc free stacks and ready submission queue
+    pub free_conn_stack: Vec<u32>
+    pub free_conn_top: u64
+    pub free_buf_stack: Vec<u32>
+    pub free_buf_top: u64
+    pub ready_ring: Vec<u32>
+    pub ready_head: u64
+    pub ready_tail: u64
+    pub ready_mask: u64
+
+    // Preallocated scratch for `/api/stats` JSON (0 hot-path alloc)
+    pub stats_scratch: Vec<u8>
+
+    // Proactor counters
+    pub active_conns: u32
+    pub accepts_in_flight: u32
+    pub accept_seq: u32
+    pub accepted_total: u64
+    pub closed_total: u64
+    pub requests_total: u64
+    pub resets_total: u64
+    pub keepalive_reuses: u64
+    pub partial_writes: u64
+    pub sq_backpressure: u64
+}
+
+pub fn HttpProactor.create(
+    listen_fd: i32,
+    listen_port: u16,
+    num_conns: u32,
+    buf_size: u32,
+    sq_cap: u32,
+    cq_cap: u32,
+) -> HttpProactor needs { mallow_iouring.LinuxIoUring, mallow_iouring.RingOps, HttpKernels, LinuxNet } fails { ServerError } {
+    if num_conns == 0 || num_conns >= CONN_NONE {
+        fail .Config { reason: "num_conns must be in [1, 4094]" }
+    }
+    let ring = try {
+        mallow_iouring.IoRing.create(sq_cap, cq_cap, 1, num_conns, buf_size)?
+    } catch {
+        err => fail .IoRing { err }
+    }
+
+    let kv_entries: Vec<KvEntry> = Vec.filled(KV_POOL_CAP, KvEntry {})
+    HttpKernels.kv_init(mut kv_entries)
+    let kv_arena: Vec<u8> = Vec.filled(KV_ARENA_CAP, 0u8)
+
+    let n = num_conns.to_u64()
+    let free_conn_stack: Vec<u32> = Vec.with_capacity(n)
+    let free_buf_stack: Vec<u32> = Vec.with_capacity(n)
+    // Push in reverse so slot 0 pops first.
+    let k = num_conns
+    while k > 0 {
+        k -= 1
+        free_conn_stack.push(k)
+        free_buf_stack.push(k)
+    }
+
+    let ready_cap = next_pow2_u64(n * 2)
+    let cqe_batch = if cq_cap < 128 { cq_cap.to_u64() } else { 128 }
+
+    HttpProactor {
+        listen_fd
+        listen_port
+        num_conns
+        num_bufs: num_conns
+        buf_size
+        start_ms: monotonic_ms()
+        ring: move ring
+        cqes: Vec.filled(cqe_batch, mallow_iouring.IoUringCqe {})
+        kv_entries: move kv_entries
+        kv_arena: move kv_arena
+        kv_arena_used: 0
+        conn_fd: Vec.filled(n, -1i32)
+        conn_state: Vec.filled(n, CONN_FREE)
+        conn_buf: Vec.filled(n, BUF_NONE)
+        conn_rx_len: Vec.filled(n, 0u32)
+        conn_tx_len: Vec.filled(n, 0u32)
+        conn_tx_sent: Vec.filled(n, 0u32)
+        conn_keep_alive: Vec.filled(n, false)
+        conn_gen: Vec.filled(n, 1u32)
+        conn_in_ready: Vec.filled(n, false)
+        buf_owner: Vec.filled(n, CONN_NONE)
+        free_conn_stack: move free_conn_stack
+        free_conn_top: n
+        free_buf_stack: move free_buf_stack
+        free_buf_top: n
+        ready_ring: Vec.filled(ready_cap, 0u32)
+        ready_head: 0
+        ready_tail: 0
+        ready_mask: ready_cap - 1
+        stats_scratch: Vec.filled(STATS_SCRATCH_CAP, 0u8)
+        active_conns: 0
+        accepts_in_flight: 0
+        accept_seq: 1
+        accepted_total: 0
+        closed_total: 0
+        requests_total: 0
+        resets_total: 0
+        keepalive_reuses: 0
+        partial_writes: 0
+        sq_backpressure: 0
+    }
+}
+
+pub fn HttpProactor.close(move p: HttpProactor) needs { mallow_iouring.LinuxIoUring } {
+    for c in 0..p.num_conns.to_u64() {
+        let fd = p.conn_fd[c]
+        if fd >= 0 {
+            let _ = mallow_iouring.LinuxIoUring.close(fd.to_i64())
+        }
+    }
+    if p.listen_fd >= 0 {
+        let _ = mallow_iouring.LinuxIoUring.close(p.listen_fd.to_i64())
+    }
+    mallow_iouring.IoRing.close(move p.ring)
+}
+
+pub fn HttpProactor.seed_kv(mut p: HttpProactor, key: [u8], val: [u8], ctype: u8) -> bool needs { HttpKernels } {
+    let nu = HttpKernels.kv_put(mut p.kv_entries, mut p.kv_arena, p.kv_arena_used, key, val, ctype)
+    if nu < 0 {
+        return false
+    }
+    p.kv_arena_used = nu.to_u64()
+    true
+}
+
+priv fn load_asset_or_default(
+    mut p: HttpProactor,
+    dir: str,
+    name: str,
+    key: str,
+    ctype: u8,
+    fallback: [u8],
+    verbose: bool,
+) needs { mallow_iouring.LinuxIoUring, HttpKernels, LinuxNet } {
+    let path = "$dir/$name"
+    let kb = std.bytes.of_str(key)
+    let loaded = read_file_raw(path, p.buf_size.to_u64())
+    if loaded is .Some(bytes) {
+        if bytes.len() > 0 && p.seed_kv(kb, bytes, ctype) {
+            if verbose {
+                eprint_str("seeded $key from $path (${bytes.len()} bytes)\n")
+            }
+            return
+        }
+    }
+    let _ = p.seed_kv(kb, fallback, ctype)
+    if verbose {
+        eprint_str("seeded $key with built-in placeholder (${fallback.len()} bytes)\n")
+    }
+}
+
+pub fn HttpProactor.load_www_assets(mut p: HttpProactor, dir: str, verbose: bool)
+    needs { mallow_iouring.LinuxIoUring, HttpKernels, LinuxNet } {
+    let fb_index = std.bytes.of_str(
+        "<!doctype html><html><body><h1>mallow-httpd</h1><ul><li><a href=\"/raytracer.html\">Wasm32 Raytracer</a></li><li><a href=\"/raytracer_webgpu.html\">WebGPU Raytracer</a></li></ul></body></html>\n"
+    )
+    let fb_html = std.bytes.of_str("<!doctype html><html><body><h1>Mallow Wasm32 Raytracer</h1></body></html>\n")
+    let fb_wasm: [u8; 8] = [0x00, 97, 115, 109, 0x01, 0x00, 0x00, 0x00]
+    let fb_wgpu_html = std.bytes.of_str("<!doctype html><html><body><h1>Mallow WebGPU Raytracer</h1></body></html>\n")
+    let fb_wgpu_wgsl = std.bytes.of_str("@compute @workgroup_size(8, 8) fn main() {}\n")
+
+    load_asset_or_default(mut p, dir, "index.html", "/", CTYPE_HTML, fb_index, verbose)
+    load_asset_or_default(mut p, dir, "raytracer.html", "/raytracer.html", CTYPE_HTML, fb_html, verbose)
+    load_asset_or_default(mut p, dir, "raytracer.wasm", "/raytracer.wasm", CTYPE_WASM, fb_wasm, verbose)
+    load_asset_or_default(mut p, dir, "raytracer_webgpu.html", "/raytracer_webgpu.html", CTYPE_HTML, fb_wgpu_html, verbose)
+    load_asset_or_default(mut p, dir, "raytracer_webgpu.wgsl", "/raytracer_webgpu.wgsl", CTYPE_TEXT, fb_wgpu_wgsl, verbose)
+}
+
+pub fn HttpProactor.snapshot_stats(p: HttpProactor) -> ProactorStats needs { LinuxNet } {
+    let bc = p.ring.buf_conservation()
+    let now = monotonic_ms()
+    let up = if now >= p.start_ms { now - p.start_ms } else { 0 }
+    ProactorStats {
+        num_conns: p.num_conns
+        num_bufs: p.num_bufs
+        active_conns: p.active_conns
+        buf_owned: bc.owned
+        buf_sq_queued: bc.sq_queued
+        buf_in_flight: bc.in_flight
+        buf_completed: bc.completed
+        buf_reclaimed: bc.reclaimed
+        requests_total: p.requests_total
+        accepted_total: p.accepted_total
+        closed_total: p.closed_total
+        resets_total: p.resets_total
+        keepalive_reuses: p.keepalive_reuses
+        partial_writes: p.partial_writes
+        sq_backpressure: p.sq_backpressure
+        kv_arena_used: p.kv_arena_used
+        uptime_ms: up
+    }
+}
+
+/// Assert the exact `io_ring.tla` `NoLostBuffer` & `NoUseWhileInFlight` invariants.
+pub fn HttpProactor.assert_invariants(p: HttpProactor) {
+    let bc = p.ring.buf_conservation()
+    assert bc.owned + bc.sq_queued + bc.in_flight + bc.completed + bc.reclaimed == p.num_bufs.to_u64()
+    assert p.free_conn_top + p.active_conns.to_u64() == p.num_conns.to_u64()
+    assert p.free_buf_top + p.active_conns.to_u64() == p.num_bufs.to_u64()
+    assert p.active_conns + p.accepts_in_flight <= p.num_conns
+
+    for c in 0..p.num_conns {
+        let cu = c.to_u64()
+        let st = p.conn_state[cu]
+        let b = p.conn_buf[cu]
+        if st == CONN_FREE {
+            assert b == BUF_NONE
+            assert p.conn_fd[cu] < 0
+        } else {
+            assert b < p.num_bufs
+            assert p.buf_owner[b.to_u64()] == c
+            if st == CONN_RECV_READY || st == CONN_SEND_READY || st == CONN_CLOSING_READY || st == CONN_CLOSING_SUBMITTED {
+                assert p.ring.buf_state[b.to_u64()] == mallow_iouring.BUF_STATE_OWNED
+            }
+        }
+    }
+    for b in 0..p.num_bufs {
+        let bu = b.to_u64()
+        let owner = p.buf_owner[bu]
+        if owner == CONN_NONE {
+            assert p.ring.buf_state[bu] == mallow_iouring.BUF_STATE_OWNED
+        } else {
+            assert owner < p.num_conns
+            assert p.conn_buf[owner.to_u64()] == b
+        }
+    }
+}
+
+priv fn enqueue_ready(mut p: HttpProactor, c: u32) {
+    let cu = c.to_u64()
+    if p.conn_in_ready[cu] {
+        return
+    }
+    p.conn_in_ready[cu] = true
+    p.ready_ring[p.ready_tail & p.ready_mask] = c
+    p.ready_tail += 1
+}
+
+@overflow(wrap)
+priv fn advance_sq_tail(mut ring: mallow_iouring.IoRing) {
+    ring.sq_tail += 1
+    ring.sq_pending += 1
+}
+
+@overflow(wrap)
+priv fn next_gen(v: u32) -> u32 {
+    let n = v + 1
+    if n == 0 { 1 } else { n }
+}
+
+/// Process the HTTP request currently sitting in connection `c`'s owned buffer `b`
+/// (in-place inside `ring.buf_slab`, zero heap allocations).
+/// Returns:
+///   0   => incomplete request, keep receiving
+///   > 0 => response bytes written at `buf_slab[base..base + resp_len)`
+///   < 0 => response build error (close connection)
+priv fn process_conn_request(mut p: HttpProactor, c: u32, final_eof: bool) -> i64
+    needs { mallow_iouring.RingOps, HttpKernels, LinuxNet } {
+    let cu = c.to_u64()
+    let b = p.conn_buf[cu]
+    assert b < p.num_bufs
+    assert mallow_iouring.RingOps.proactor_buf_cpu_allowed(p.ring.buf_state, b) == 1
+
+    let base = b.to_u64() * p.buf_size.to_u64()
+    let rx_len = p.conn_rx_len[cu].to_u64()
+    let req = HttpReq {}
+    let prc = HttpKernels.http_parse_request(p.ring.buf_slab[base..base + rx_len], mut req)
+    if prc == HTTP_PARSE_INCOMPLETE && !final_eof {
+        return 0
+    }
+
+    // Check `/api/stats` route (already validated by Lean-certified `http_parse_request`).
+    let is_stats = prc == HTTP_STATUS_NOT_FOUND.to_i64()
+        && req.method == HTTP_METHOD_GET
+        && is_stats_path(p.ring.buf_slab[base..base + rx_len], req.path_off.to_u64(), req.path_len.to_u64())
+
+    let consumed = req.header_end.to_u64() + req.body_len.to_u64()
+    let want_ka = !final_eof
+        && (prc == HTTP_PARSE_OK || is_stats)
+        && rx_len == consumed
+        && has_keep_alive_header(p.ring.buf_slab[base..base + rx_len], req.header_end.to_u64())
+
+    // Phase 1: execute all KV lookups/mutations that borrow `rx` slices before mutating `buf_slab`.
+    // Response action codes:
+    //   0 = error(err_status)
+    //   1 = kv_hit(hit)
+    //   2 = deleted_200
+    //   3 = stats_200(stats_len)
+    let action: u8 = 0
+    let err_status: u32 = HTTP_STATUS_BAD_REQUEST
+    let hit = KvHit {}
+    let stats_len: u64 = 0
+
+    if is_stats {
+        let snap = p.snapshot_stats()
+        stats_len = format_stats_json(mut p.stats_scratch, snap)
+        action = 3
+    } else if prc != HTTP_PARSE_OK {
+        err_status = if prc == HTTP_PARSE_INCOMPLETE { HTTP_STATUS_BAD_REQUEST } else { prc.to_u32() }
+        want_ka = false
+        action = 0
+    } else {
+        let k_start = base + req.key_off.to_u64()
+        let k_end = k_start + req.key_len.to_u64()
+        let route = req.route
+        if route == HTTP_ROUTE_INDEX
+            || route == HTTP_ROUTE_RAY_HTML
+            || route == HTTP_ROUTE_RAY_WASM
+            || route == HTTP_ROUTE_RAY_WGPU_HTML
+            || route == HTTP_ROUTE_RAY_WGPU_WGSL
+            || route == HTTP_ROUTE_KV_GET {
+            let slot = HttpKernels.kv_get(p.kv_entries, p.kv_arena, p.ring.buf_slab[k_start..k_end], mut hit)
+            if slot < 0 {
+                err_status = HTTP_STATUS_NOT_FOUND
+                action = 0
+            } else {
+                action = 1
+            }
+        } else if route == HTTP_ROUTE_KV_PUT {
+            let v_start = base + req.body_off.to_u64()
+            let v_end = v_start + req.body_len.to_u64()
+            let nu = HttpKernels.kv_put(
+                mut p.kv_entries,
+                mut p.kv_arena,
+                p.kv_arena_used,
+                p.ring.buf_slab[k_start..k_end],
+                p.ring.buf_slab[v_start..v_end],
+                (req.ctype & 0xff).to_u8(),
+            )
+            if nu < 0 {
+                err_status = HTTP_STATUS_TOO_LARGE
+                action = 0
+            } else {
+                p.kv_arena_used = nu.to_u64()
+                err_status = HTTP_STATUS_CREATED
+                action = 0
+            }
+        } else if route == HTTP_ROUTE_KV_DELETE {
+            let slot = HttpKernels.kv_delete(mut p.kv_entries, p.kv_arena, p.ring.buf_slab[k_start..k_end])
+            if slot < 0 {
+                err_status = HTTP_STATUS_NOT_FOUND
+                action = 0
+            } else {
+                action = 2
+            }
+        } else {
+            err_status = HTTP_STATUS_NOT_FOUND
+            action = 0
+        }
+    }
+
+    // Phase 2: build the HTTP response directly into `ring.buf_slab[base + pad .. base + buf_size)`.
+    let pad: u64 = if want_ka { KEEPALIVE_PAD } else { 0 }
+    let dst_start = base + pad
+    let dst_end = base + p.buf_size.to_u64()
+
+    let built: i64 = if action == 1 {
+        HttpKernels.http_build_kv_hit_response(p.kv_arena, hit, mut p.ring.buf_slab[dst_start..dst_end])
+    } else if action == 2 {
+        let deleted_body: [u8; 21] = [
+            123, 34, 115, 116, 97, 116, 117, 115, 34, 58, 34, 100, 101, 108, 101, 116, 101, 100, 34, 125, 10,
+        ]
+        HttpKernels.http_build_response(HTTP_STATUS_OK, CTYPE_JSON, deleted_body, mut p.ring.buf_slab[dst_start..dst_end])
+    } else if action == 3 {
+        HttpKernels.http_build_response(HTTP_STATUS_OK, CTYPE_JSON, p.stats_scratch[0..stats_len], mut p.ring.buf_slab[dst_start..dst_end])
+    } else {
+        HttpKernels.http_build_error(err_status, mut p.ring.buf_slab[dst_start..dst_end])
+    }
+
+    if built <= 0 {
+        p.conn_keep_alive[cu] = false
+        return built
+    }
+
+    if want_ka {
+        let (final_len, ka_ok) = rewrite_keep_alive_in_place(mut p.ring.buf_slab, base, built.to_u64())
+        p.conn_keep_alive[cu] = ka_ok
+        return final_len
+    }
+    p.conn_keep_alive[cu] = false
+    built
+}
+
+priv fn handle_accept_cqe(mut p: HttpProactor, res: i32) needs { mallow_iouring.LinuxIoUring } {
+    assert p.accepts_in_flight > 0
+    p.accepts_in_flight -= 1
+    if res < 0 {
+        return
+    }
+    if p.free_conn_top == 0 || p.free_buf_top == 0 {
+        // Defensive: should never trigger thanks to `active_conns + accepts_in_flight <= num_conns`.
+        let _ = mallow_iouring.LinuxIoUring.close(res.to_i64())
+        return
+    }
+    p.free_conn_top -= 1
+    let c = p.free_conn_stack[p.free_conn_top]
+    p.free_buf_top -= 1
+    let b = p.free_buf_stack[p.free_buf_top]
+
+    let cu = c.to_u64()
+    let bu = b.to_u64()
+    assert p.conn_state[cu] == CONN_FREE
+    assert p.buf_owner[bu] == CONN_NONE
+    assert p.ring.buf_state[bu] == mallow_iouring.BUF_STATE_OWNED
+
+    p.conn_fd[cu] = res
+    p.conn_buf[cu] = b
+    p.buf_owner[bu] = c
+    p.conn_rx_len[cu] = 0
+    p.conn_tx_len[cu] = 0
+    p.conn_tx_sent[cu] = 0
+    p.conn_keep_alive[cu] = false
+    p.conn_gen[cu] = next_gen(p.conn_gen[cu])
+    p.conn_state[cu] = CONN_RECV_READY
+    p.active_conns += 1
+    p.accepted_total += 1
+    enqueue_ready(mut p, c)
+}
+
+priv fn handle_recv_cqe(mut p: HttpProactor, c: u32, b: u32, res: i32)
+    needs { mallow_iouring.RingOps, HttpKernels, LinuxNet } {
+    let cu = c.to_u64()
+    assert c < p.num_conns
+    assert p.conn_state[cu] == CONN_RECV_SUBMITTED
+    assert p.conn_buf[cu] == b
+    assert p.ring.finish_reclaimed(b)
+
+    if res < 0 {
+        if res == 0 - ERRNO_EINTR || res == 0 - ERRNO_EAGAIN {
+            p.conn_state[cu] = CONN_RECV_READY
+        } else {
+            p.resets_total += 1
+            p.conn_state[cu] = CONN_CLOSING_READY
+        }
+        enqueue_ready(mut p, c)
+        return
+    }
+
+    if res == 0 {
+        if p.conn_rx_len[cu] == 0 {
+            p.conn_state[cu] = CONN_CLOSING_READY
+            enqueue_ready(mut p, c)
+            return
+        }
+        let resp_len = process_conn_request(mut p, c, true)
+        if resp_len > 0 {
+            p.requests_total += 1
+            p.conn_tx_len[cu] = resp_len.to_u32()
+            p.conn_tx_sent[cu] = 0
+            p.conn_state[cu] = CONN_SEND_READY
+        } else {
+            p.conn_state[cu] = CONN_CLOSING_READY
+        }
+        enqueue_ready(mut p, c)
+        return
+    }
+
+    p.conn_rx_len[cu] += res.to_u32()
+    let resp_len = process_conn_request(mut p, c, false)
+    if resp_len == 0 {
+        if p.conn_rx_len[cu] >= p.buf_size {
+            let base = b.to_u64() * p.buf_size.to_u64()
+            let err_len = HttpKernels.http_build_error(
+                HTTP_STATUS_TOO_LARGE,
+                mut p.ring.buf_slab[base..base + p.buf_size.to_u64()],
+            )
+            p.conn_keep_alive[cu] = false
+            if err_len > 0 {
+                p.requests_total += 1
+                p.conn_tx_len[cu] = err_len.to_u32()
+                p.conn_tx_sent[cu] = 0
+                p.conn_state[cu] = CONN_SEND_READY
+            } else {
+                p.conn_state[cu] = CONN_CLOSING_READY
+            }
+        } else {
+            p.conn_state[cu] = CONN_RECV_READY
+        }
+    } else if resp_len > 0 {
+        p.requests_total += 1
+        p.conn_tx_len[cu] = resp_len.to_u32()
+        p.conn_tx_sent[cu] = 0
+        p.conn_state[cu] = CONN_SEND_READY
+    } else {
+        p.conn_state[cu] = CONN_CLOSING_READY
+    }
+    enqueue_ready(mut p, c)
+}
+
+priv fn handle_send_cqe(mut p: HttpProactor, c: u32, b: u32, res: i32)
+    needs { mallow_iouring.RingOps } {
+    let cu = c.to_u64()
+    assert c < p.num_conns
+    assert p.conn_state[cu] == CONN_SEND_SUBMITTED
+    assert p.conn_buf[cu] == b
+    assert p.ring.finish_reclaimed(b)
+
+    if res < 0 {
+        if res == 0 - ERRNO_EINTR || res == 0 - ERRNO_EAGAIN {
+            p.conn_state[cu] = CONN_SEND_READY
+        } else {
+            p.resets_total += 1
+            p.conn_state[cu] = CONN_CLOSING_READY
+        }
+        enqueue_ready(mut p, c)
+        return
+    }
+
+    if res == 0 {
+        p.conn_state[cu] = CONN_CLOSING_READY
+        enqueue_ready(mut p, c)
+        return
+    }
+
+    p.conn_tx_sent[cu] += res.to_u32()
+    if p.conn_tx_sent[cu] < p.conn_tx_len[cu] {
+        p.partial_writes += 1
+        p.conn_state[cu] = CONN_SEND_READY
+    } else if p.conn_keep_alive[cu] {
+        p.keepalive_reuses += 1
+        p.conn_rx_len[cu] = 0
+        p.conn_tx_len[cu] = 0
+        p.conn_tx_sent[cu] = 0
+        p.conn_keep_alive[cu] = false
+        p.conn_state[cu] = CONN_RECV_READY
+    } else {
+        p.conn_state[cu] = CONN_CLOSING_READY
+    }
+    enqueue_ready(mut p, c)
+}
+
+priv fn handle_close_cqe(mut p: HttpProactor, c: u32) {
+    let cu = c.to_u64()
+    assert c < p.num_conns
+    assert p.conn_state[cu] == CONN_CLOSING_SUBMITTED
+    let b = p.conn_buf[cu]
+    assert b < p.num_bufs
+    let bu = b.to_u64()
+    assert p.buf_owner[bu] == c
+    assert p.ring.buf_state[bu] == mallow_iouring.BUF_STATE_OWNED
+
+    p.buf_owner[bu] = CONN_NONE
+    p.conn_buf[cu] = BUF_NONE
+    p.conn_fd[cu] = -1i32
+    p.conn_rx_len[cu] = 0
+    p.conn_tx_len[cu] = 0
+    p.conn_tx_sent[cu] = 0
+    p.conn_keep_alive[cu] = false
+    p.conn_state[cu] = CONN_FREE
+
+    p.free_buf_stack[p.free_buf_top] = b
+    p.free_buf_top += 1
+    p.free_conn_stack[p.free_conn_top] = c
+    p.free_conn_top += 1
+    p.active_conns -= 1
+    p.closed_total += 1
+}
+
+/// Drain ready CQEs (never gated on SQ space) and dispatch all transitions.
+pub fn HttpProactor.drain_and_process(mut p: HttpProactor) -> u32
+    needs { mallow_iouring.LinuxIoUring, mallow_iouring.RingOps, HttpKernels, LinuxNet } {
+    let total: u32 = 0
+    let done = false
+    while !done {
+        let n = p.ring.drain_cqes(mut p.cqes)
+        if n == 0 {
+            done = true
+            continue
+        }
+        total += n
+        for i in 0..n.to_u64() {
+            let ev = p.cqes[i]
+            let tag = mallow_iouring.decode_user_data(ev.user_data)
+            if tag.kind == TAG_KIND_ACCEPT {
+                handle_accept_cqe(mut p, ev.res)
+            } else if tag.kind == mallow_iouring.TAG_KIND_RECV {
+                handle_recv_cqe(mut p, tag.fd_slot, tag.buf_slot, ev.res)
+            } else if tag.kind == mallow_iouring.TAG_KIND_SEND {
+                handle_send_cqe(mut p, tag.fd_slot, tag.buf_slot, ev.res)
+            } else if tag.kind == TAG_KIND_CLOSE_FD {
+                handle_close_cqe(mut p, tag.fd_slot)
+            }
+        }
+    }
+    total
+}
+
+/// Queue SQEs for ready connections and re-arm `IORING_OP_ACCEPT` within `sq_avail()`.
+/// Returns `true` if SQ filled up before all ready connections could be queued.
+pub fn HttpProactor.submit_ready(mut p: HttpProactor, accept_enabled: bool, max_accepts: u32) -> bool
+    needs { mallow_iouring.RingOps, HttpRingOps } {
+    let sq_full = false
+    while p.ready_head < p.ready_tail {
+        let sq_head = p.ring.sq_head()
+        if mallow_iouring.RingOps.ring_sq_avail(sq_head, p.ring.sq_tail, p.ring.sq_entries) < 1 {
+            p.sq_backpressure += 1
+            sq_full = true
+            break
+        }
+        let c = p.ready_ring[p.ready_head & p.ready_mask]
+        let cu = c.to_u64()
+        let st = p.conn_state[cu]
+        let b = p.conn_buf[cu]
+
+        let pushed: u32 = 0
+        if st == CONN_RECV_READY {
+            let rx_off = p.conn_rx_len[cu].to_u64()
+            let rem_len = p.buf_size - p.conn_rx_len[cu]
+            let addr = p.ring.buf_slab_addr + b.to_u64() * p.buf_size.to_u64() + rx_off
+            let ud = mallow_iouring.encode_user_data(mallow_iouring.TAG_KIND_RECV, b, c, p.conn_gen[cu])
+            let args = NetSubmitArgs {
+                sq_head
+                sq_tail: p.ring.sq_tail
+                sq_cap: p.ring.sq_entries
+                sq_mask: p.ring.sq_mask
+                fd: p.conn_fd[cu]
+                op_flags: 0
+                addr
+                len: rem_len
+                buf_slot: b
+                user_data: ud
+            }
+            pushed = HttpRingOps.try_submit_recv(
+                p.ring.sqes_addr,
+                p.ring.sq_entries.to_u64(),
+                mut p.ring.buf_state,
+                args,
+            )
+            if pushed == 1 {
+                advance_sq_tail(mut p.ring)
+                p.conn_state[cu] = CONN_RECV_SUBMITTED
+            }
+        } else if st == CONN_SEND_READY {
+            let tx_off = p.conn_tx_sent[cu].to_u64()
+            let rem_len = p.conn_tx_len[cu] - p.conn_tx_sent[cu]
+            let addr = p.ring.buf_slab_addr + b.to_u64() * p.buf_size.to_u64() + tx_off
+            let ud = mallow_iouring.encode_user_data(mallow_iouring.TAG_KIND_SEND, b, c, p.conn_gen[cu])
+            let args = NetSubmitArgs {
+                sq_head
+                sq_tail: p.ring.sq_tail
+                sq_cap: p.ring.sq_entries
+                sq_mask: p.ring.sq_mask
+                fd: p.conn_fd[cu]
+                op_flags: MSG_NOSIGNAL
+                addr
+                len: rem_len
+                buf_slot: b
+                user_data: ud
+            }
+            pushed = HttpRingOps.try_submit_send(
+                p.ring.sqes_addr,
+                p.ring.sq_entries.to_u64(),
+                mut p.ring.buf_state,
+                args,
+            )
+            if pushed == 1 {
+                advance_sq_tail(mut p.ring)
+                p.conn_state[cu] = CONN_SEND_SUBMITTED
+            }
+        } else if st == CONN_CLOSING_READY {
+            let ud = mallow_iouring.encode_user_data(TAG_KIND_CLOSE_FD, mallow_iouring.TAG_SLOT_NONE.to_u32(), c, p.conn_gen[cu])
+            let args = NetSubmitArgs {
+                sq_head
+                sq_tail: p.ring.sq_tail
+                sq_cap: p.ring.sq_entries
+                sq_mask: p.ring.sq_mask
+                fd: p.conn_fd[cu]
+                op_flags: 0
+                addr: 0
+                len: 0
+                buf_slot: BUF_NONE
+                user_data: ud
+            }
+            pushed = HttpRingOps.try_submit_close(
+                p.ring.sqes_addr,
+                p.ring.sq_entries.to_u64(),
+                args,
+            )
+            if pushed == 1 {
+                advance_sq_tail(mut p.ring)
+                p.conn_state[cu] = CONN_CLOSING_SUBMITTED
+            }
+        } else {
+            // Connection already transitioned; pop cleanly.
+            pushed = 1
+        }
+
+        if pushed == 1 {
+            p.ready_head += 1
+            p.conn_in_ready[cu] = false
+        } else {
+            p.sq_backpressure += 1
+            sq_full = true
+            break
+        }
+    }
+
+    // Re-arm asynchronous `IORING_OP_ACCEPT` while free slots and SQ room exist.
+    if accept_enabled && !sq_full {
+        while p.accepts_in_flight < max_accepts && p.active_conns + p.accepts_in_flight < p.num_conns {
+            let sq_head = p.ring.sq_head()
+            if mallow_iouring.RingOps.ring_sq_avail(sq_head, p.ring.sq_tail, p.ring.sq_entries) < 1 {
+                p.sq_backpressure += 1
+                sq_full = true
+                break
+            }
+            let ud = mallow_iouring.encode_user_data(
+                TAG_KIND_ACCEPT,
+                mallow_iouring.TAG_SLOT_NONE.to_u32(),
+                mallow_iouring.TAG_SLOT_NONE.to_u32(),
+                p.accept_seq,
+            )
+            let args = NetSubmitArgs {
+                sq_head
+                sq_tail: p.ring.sq_tail
+                sq_cap: p.ring.sq_entries
+                sq_mask: p.ring.sq_mask
+                fd: p.listen_fd
+                op_flags: SOCK_CLOEXEC.to_u32()
+                addr: 0
+                len: 0
+                buf_slot: BUF_NONE
+                user_data: ud
+            }
+            let pushed = HttpRingOps.try_submit_accept(
+                p.ring.sqes_addr,
+                p.ring.sq_entries.to_u64(),
+                args,
+            )
+            if pushed != 1 {
+                p.sq_backpressure += 1
+                sq_full = true
+                break
+            }
+            advance_sq_tail(mut p.ring)
+            p.accept_seq = next_gen(p.accept_seq)
+            p.accepts_in_flight += 1
+        }
+    }
+    sq_full
+}
+
+/// Run one iteration of the proactor loop: submit ready ops, enter kernel, drain CQEs.
+pub fn HttpProactor.step_once(mut p: HttpProactor, accept_enabled: bool, max_accepts: u32, wait_min: u32) -> u32
+    needs { mallow_iouring.LinuxIoUring, mallow_iouring.RingOps, HttpKernels, HttpRingOps, LinuxNet } fails { ServerError } {
+    let sq_full = p.submit_ready(accept_enabled, max_accepts)
+    let want_wait: u32 = if sq_full { 0 } else { wait_min }
+    let _ = try {
+        p.ring.submit_and_wait(want_wait)?
+    } catch {
+        err => fail .IoRing { err }
+    }
+    p.drain_and_process()
+}
+
+/// Run the concurrent HTTP/1.1 `io_uring` proactor loop indefinitely.
+pub fn HttpProactor.run_forever(mut p: HttpProactor)
+    needs { mallow_iouring.LinuxIoUring, mallow_iouring.RingOps, HttpKernels, HttpRingOps, LinuxNet } fails { ServerError } {
+    while true {
+        let _ = p.step_once(true, MAX_PENDING_ACCEPTS, 1)?
+    }
+}
+
+pub fn run_server(port: u16, www_dir: str, num_conns: u32) -> u8
+    needs { mallow_iouring.LinuxIoUring, mallow_iouring.RingOps, HttpKernels, HttpRingOps, LinuxNet } {
+    verify_abi_layouts()
+    let sig_res = try ignore_sigpipe()
+    if sig_res.is_err() {
+        eprint_str("error: failed to ignore SIGPIPE\n")
+        return 1
+    }
+
+    let sock_res = try create_listen_socket(port)
+    let (sfd, actual_port) = match sock_res {
+        .Ok(pair) => pair
+        .Err(err) => {
+            eprint_str("error: listen socket setup failed: ${std.text.show(err)}\n")
+            return 1
+        }
+    }
+
+    let sq_cap_u64 = next_pow2_u64(num_conns.to_u64() * 2)
+    let sq_cap: u32 = if sq_cap_u64 < DEFAULT_SQ_CAP.to_u64() {
+        DEFAULT_SQ_CAP
+    } else if sq_cap_u64 > 4096 {
+        4096
+    } else {
+        sq_cap_u64.to_u32()
+    }
+    let cq_cap: u32 = if sq_cap * 2 > 16384 { 16384 } else { sq_cap * 2 }
+
+    let proactor_res = try HttpProactor.create(sfd, actual_port, num_conns, DEFAULT_BUF_SIZE, sq_cap, cq_cap)
+    let p = match proactor_res {
+        .Ok(pr) => move pr
+        .Err(err) => {
+            let _ = mallow_iouring.LinuxIoUring.close(sfd.to_i64())
+            eprint_str("error: io_uring proactor setup failed: ${std.text.show(err)}\n")
+            return 1
+        }
+    }
+    defer HttpProactor.close(move p)
+
+    p.load_www_assets(www_dir, true)
+    eprint_str(
+        "mallow-httpd (zero-C io_uring proactor, ${p.num_conns} conns, ${p.num_bufs}x${p.buf_size}B buffers) listening on http://127.0.0.1:$actual_port\n"
+    )
+
+    let run_res = try p.run_forever()
+    if run_res is .Err(err) {
+        eprint_str("error: proactor exited: ${std.text.show(err)}\n")
+        return 1
+    }
+    0
+}

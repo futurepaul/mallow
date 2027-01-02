@@ -19,7 +19,7 @@ Put the [**prebuilt v0.2.0 binary from GitHub Releases**](https://github.com/fut
 
 From a clone, [`bash scripts/install.sh`](scripts/install.sh) checks the archive’s SHA-256 and installs the binary and both skills under `~/.local`.
 
-**v0.2.0 is the latest published binary release.** [Build `main` from source](#build-from-source) for the [new features](docs/status.md#what-shipped-on-main), including AVX-512 VBMI/VBMI2, dense `match` tables, `io_uring` and copy-and-patch JIT stencils.
+**v0.2.0 is the latest published binary release.** [Build `main` from source](#build-from-source) for the [new features](docs/status.md#what-shipped-on-main), including AVX-512 VBMI/VBMI2, `io_uring`, copy-and-patch JIT stencils, and [VM dispatch and lowering contracts](#dispatch-a-vm-opcode).
 
 [Get started](#get-started) · [FAQ](docs/faq.md) · [Comparison](docs/comparison.md) · [Try to break it](#try-to-break-it)
 
@@ -158,6 +158,14 @@ Lookup tables can now use raw `\x80` through `\xFF` escapes. The [linker](docs/s
 A runtime integer [`match`](docs/verification.md#dense-integer-match) with at least four case values spanning at most 4,096 entries gets a bounds-checked jump table on x86-64 ELF and ARM64 ELF or Mach-O. Wasm32 uses `br_table` for up to 512 non-default arms. [CFG-TV catches swapped entries](compiler/src/emit/jump_table_tests.blood), and the constant-time checker rejects a secret index.
 
 With 120 arms and 4,096 uniformly distributed pseudorandom opcodes, dispatch beat an `if/else` ladder by **3.46×** on Ryzen 9 9950X3D (4.810 vs. 16.627 ns/op) and **3.08×** on Apple M4 Pro (5.185 vs. 15.956 ns/op).
+
+On `main` after v0.2.0, use `table match` to make a fallback to branches a build error. For a threaded interpreter, declare `table ops = [p0, p1];` and end each handler with `return tailcall ops[idx else def](x);`. [Closed procedure tables](docs/verification.md#closed-procedure-tables) reuse the frame on x86-64, ARM64 and Wasm32. A 64-opcode dispatch benchmark took **6.25 ns/op** on Ryzen 9 9950X3D.
+
+Run `mallow check --report-proc run vm.mlw` for a handler named `run`. The [Lowering Checker](docs/verification.md#lowering-checker) shows spills, remaining checks and jump tables. Pin a value with `pin lease` or require `no_spill` and `no_bounds_checks` for the whole procedure.
+
+- **Rare calls.** A private [`cold proc`](docs/verification.md#cold-procedures) saves more registers in the callee, so the hot loop can keep its state in registers. [VM and filter measurements](docs/comparison.md#what-that-buys-in-a-real-application) compare it with ordinary calls.
+- **Checked arithmetic.** [`add_ovf`, `sub_ovf` and `mul_ovf`](docs/verification.md#paired-arithmetic) return a wrapping result and a flag. Chain `add_carry` or `sub_borrow` across unsigned limbs.
+- **Native memory.** [Byte offsets](docs/verification.md#guarded-arenas-and-byte-offsets) let SIMD code scan a word slice without changing the ABI. A separate `guarded_u32` contract lets a VM with an MMU-protected arena omit a bounds comparison on each `u32` lookup.
 
 ### We kept your `bgrep`
 
@@ -305,18 +313,19 @@ The last four rows cover compared procedures and supported operations. A proof a
 
 ### Proof audits
 
-**[30,567 audited Lean theorems](docs/verification.md#counting-theorems)** on `main`. The 19 audits count 30,050 and four demos add 517, including Lean-generated helpers. **0 `sorry`**, 0 forbidden axioms. The [ratchet](lean/ratchet.txt) reports `bv_decide` **0/0** and `maxHeartbeats` **29/29**. Only `[propext, Classical.choice, Quot.sound]` are allowed.
+**[35,424 audited Lean theorems](docs/verification.md#counting-theorems)** on `main`. The 20 audits count 34,881 and four demos add 543, including Lean-generated helpers and overlap between audits. **0 `sorry`**, 0 forbidden axioms. The [ratchet](lean/ratchet.txt) reports `bv_decide` **0/0** and `maxHeartbeats` **29/29**. Only `[propext, Classical.choice, Quot.sound]` are allowed.
 
 | Audit | Theorems | Audit | Theorems | Audit or demo | Theorems |
 | --- | ---: | --- | ---: | --- | ---: |
-| [x86-64](lean/MallowCert/Audit.lean) | 10,899 | [PTX CFG-TV](lean/MallowCert/Ptx/CfgTvAudit.lean) | 610 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 200 |
-| [ARM64](lean/MallowCert/Arm64Audit.lean) | 6,029 | [io_uring](lean/MallowCert/Core/IoRingAudit.lean) | 472 | [Wasm oracle import](lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
-| [PTX](lean/MallowCert/PtxAudit.lean) | 2,967 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 448 | [IEEE-754](lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
-| [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,864 | [Language](lean/MallowCert/LangAudit.lean) | 377 | [Spec & BumperCars](examples/lean_spec_demo/BumperCars.lean) | 310 |
+| [x86-64](lean/MallowCert/Audit.lean) | 14,510 | [PTX CFG-TV](lean/MallowCert/Ptx/CfgTvAudit.lean) | 610 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 200 |
+| [ARM64](lean/MallowCert/Arm64Audit.lean) | 6,610 | [io_uring](lean/MallowCert/Core/IoRingAudit.lean) | 472 | [Wasm oracle import](lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
+| [PTX](lean/MallowCert/PtxAudit.lean) | 2,967 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 480 | [IEEE-754](lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
+| [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,989 | [Language](lean/MallowCert/LangAudit.lean) | 377 | [Spec & BumperCars](examples/lean_spec_demo/BumperCars.lean) | 336 |
 | [Syscall, I/O & GPU guards](lean/MallowCert/GuardAudit.lean) | 1,442 | [JIT stencils](lean/MallowCert/Core/StencilAudit.lean) | 300 | [DeterministicSim](examples/deterministic_sim/DeterministicSim.lean) | 100 |
-| [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,180 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 | [Wasm oracle](examples/wasm_oracle_demo/Equiv.lean) | 74 |
+| [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,396 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 | [Wasm oracle](examples/wasm_oracle_demo/Equiv.lean) | 74 |
 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,112 | [Metal](lean/MallowCert/Metal/Audit.lean) | 262 | [CrossTarget](examples/lean_spec_demo/CrossTarget.lean) | 33 |
-| [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 1,057 | [Integer SIMD](lean/MallowCert/Core/SimdAudit.lean) | 224 | **Total** | **30,567** |
+| [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 1,023 | [Integer SIMD](lean/MallowCert/Core/SimdAudit.lean) | 224 | [Arithmetic flags](lean/MallowCert/Core/ArithFlagsAudit.lean) | 300 |
+| **20 audits** | **34,881** | **Four demos** | **543** | **Total** | **35,424** |
 
 Run `(cd lean && lake build)` to reproduce the counts. [Three generators](docs/verification.md#blood-code-generated-from-lean) keep the compiler, seccomp filter, `io_uring` ABI and JIT stencil catalog in sync with Lean.
 
@@ -333,8 +342,8 @@ Run `(cd lean && lake build)` to reproduce the counts. [Three generators](docs/v
 
 ## Run code you don't trust
 
-- **Limit effects.** On x86-64, ARM64 and Wasm32, `--hermetic` rejects writable globals, externs, I/O and `unsafe`. It puts no limit on running time.
-- **Limit execution.** An `export bounded(fuel) proc` charges one unit per loop iteration and returns zero when fuel runs out. Lean proves termination across non-recursive internal calls on x86-64, ARM64 and Wasm32.
+- **Limit effects.** On x86-64, ARM64 and Wasm32, `--hermetic` rejects writable globals, externs, I/O, `unsafe` and `guarded_u32` arenas. It puts no limit on running time.
+- **Limit execution.** An `export bounded(fuel) proc` charges one unit per loop iteration or table tail call and returns zero when fuel runs out. Lean proves termination across acyclic calls and metered table tail-call cycles on x86-64, ARM64 and Wasm32.
 - **Isolate the process.** On x86-64 Linux, [`pkg/jit`](pkg/jit/README.md) maps trap-filled executable slots before receiving untrusted input. A [seccomp filter](lean/MallowCert/Core/SeccompBpf.lean) then blocks new `PROT_EXEC` mappings. A separate broker checks, writes and seals each ELF guest with `verify_and_publish`.
 - **Compile in the broker.** [Copy-and-patch stencils](pkg/README.md#copy-and-patch-jit) turn VM bytecode into x86-64 code in process with no C shim or CLI spawn. The [release-mode Ryzen 9 9950X3D array-sum benchmark](pkg/jit/src/stencil_jit_tests.blood) took **0.1 µs** to validate and stitch, **0.7 µs** including publication with four seals. Execution in the locked-down tab was **6.4×** as fast as the Blood interpreter.
 - **Guard sequences of calls.** The [syscall](lean/MallowCert/Core/Guard.lean), [x86-64](lean/MallowCert/X86/Guard.lean) and [GPU launch](lean/MallowCert/Core/GpuLaunchGuard.lean) proofs cover ordering across repeated calls, including lock-before-read, write/execute separation and launches tied to a certified policy. [`IoRingGuard`](docs/verification.md#linux-io_uring) checks buffer and direct descriptor lifetimes across calls.

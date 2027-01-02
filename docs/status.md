@@ -4,7 +4,17 @@
 
 ## What shipped on main
 
-**[19 Lean audits](verification.md#counting-theorems) cover 30,050 environment theorems. Four demos add 517, for 30,567 total.** The counts include Lean-generated helpers. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`**, [`bv_decide` **0/0**, `maxHeartbeats` **29/29**](../lean/ratchet.txt).
+**[20 Lean audits](verification.md#counting-theorems) cover 34,881 environment theorems. Four demos add 543, for 35,424 total.** The counts include Lean-generated helpers and overlap between audits. [`ArithFlagsAudit`](../lean/MallowCert/Core/ArithFlagsAudit.lean) accounts for 300 of the audit total. Allowed axioms are `[propext, Classical.choice, Quot.sound]`. **0 `sorry`**, [`bv_decide` **0/0**, `maxHeartbeats` **29/29**](../lean/ratchet.txt).
+
+### Hot loops and VM dispatch
+
+| On `main` since v0.2.0 | What you can check |
+| --- | --- |
+| [Lowering Checker](verification.md#lowering-checker) | Inspect `--report-proc NAME` or `--lowering-report`. Require `pin lease`, `no_spill`, `no_bounds_checks` or `table match` (`E0801`–`E0804`). Warnings `W0801`–`W0804` default on. `--lowering-root-only` filters reports and warnings. `--strict-lowering` promotes warnings and `-Wno-lowering` silences them. |
+| [Closed procedure tables](verification.md#closed-procedure-tables) | On x86-64 ELF, ARM64 ELF/Mach-O and Wasm32, dispatch to a handler or default without growing the stack. CFG-TV checks the destinations. Secret indices and mixed tail/non-tail cycles are rejected. |
+| [Paired arithmetic](verification.md#paired-arithmetic) | On the same targets, `add_ovf`, `sub_ovf`, `mul_ovf`, `add_carry` and `sub_borrow` produce a word and a flag. [Parity tests](../compiler/tests/arith_flags.py) found 0 differing bits across 88,520 results per target. |
+| [Private `cold proc`](verification.md#cold-procedures) | Native callees preserve extra integer registers and low 64-bit FP lanes. [VM and filter benchmarks](comparison.md#what-that-buys-in-a-real-application) passed `no_spill` in the hot loop. |
+| [Native slices](verification.md#guarded-arenas-and-byte-offsets) | `guarded_u32` makes the MMU reservation an explicit host assumption. Independently, SIMD loads and stores accept byte offsets into word slices on x86-64 ELF and ARM64 ELF/Mach-O. |
 
 ### AVX-512 byte operations
 
@@ -27,7 +37,7 @@
 
 | Target | Proofs on certified artifacts |
 | --- | --- |
-| x86-64 ELF, ARM64 ELF and Mach-O, Wasm32 | Canonical instruction encodings, memory safety, concurrent writers with `volatile`, [`--hermetic` and non-recursive `bounded(fuel)`](verification.md#bounded-and-hermetic-guests). A violated export [`requires`](verification.md#requires-at-the-boundary) traps before stores, calls or a normal return. |
+| x86-64 ELF, ARM64 ELF and Mach-O, Wasm32 | Canonical instruction encodings, memory safety, concurrent writers with `volatile`, [`--hermetic` and `bounded(fuel)` including table tail-call cycles](verification.md#bounded-and-hermetic-guests). A violated export [`requires`](verification.md#requires-at-the-boundary) traps before stores, calls or a normal return. |
 | Eligible `secret` exports on all three | Architectural noninterference for branches, addresses and division operands. For [Wasm32](../lean/MallowCert/Wasm/Ct.lean), use frame-free, unmetered leaves with public control flow. JIT timing and speculation are outside the model. |
 | PTX, SPIR-V, Metal and WGSL | Bounds, termination, matching barriers and [race freedom within the reported launch scope](verification.md#write-and-read-write-races). GPU hosts enforce `requires`. |
 | PTX | [`Core/RaceFree`](../lean/MallowCert/Core/RaceFree.lean) handles XOR swizzles (`sw` and `sw ^ 1`), quotient/remainder grids (`group_id.x / m` and `group_id.x % m`) with stride and overflow bounds, and [one-barrier double buffering](../benchmarks/ptx_pingpong/README.md). |
@@ -35,7 +45,7 @@
 
 ### Translation validation
 
-[`Core/CfgTv`](../lean/MallowCert/Core/CfgTv.lean) checks eligible procedures on x86-64 (`X6T1`), ARM64 (`A6T1`), Wasm32 (`W3T1`) and PTX (`PXT1`). Read `--tv-report`. Use `--require-tv-all` to reject skips.
+[`Core/CfgTv`](../lean/MallowCert/Core/CfgTv.lean) checks eligible procedures on x86-64 (`X6T1`), ARM64 (`A6T1`), Wasm32 (`W3T1`) and PTX (`PXT1`). The limits are 65,536 blocks per procedure and 32,768 operations per block. Read `--tv-report`. Use `--require-tv-all` to reject skips.
 
 - **PTX** compared **1/1 procedures** in each of 22 package kernels and [four examples](../compiler/src/emit/ptx_cfg_tv_tests.blood). It rejected safety-valid changes to arithmetic, comparisons, constants, addresses, stored values and barriers.
 - **[Integer SIMD](../lean/MallowCert/Core/Simd.lean)** runs by default wherever native CFG-TV runs. SSE, AVX2, AVX-512 and NEON share lane semantics. [x86-64](../compiler/src/emit/x86_cfg_tv_tests.blood) and [ARM64](../compiler/src/emit/arm64_cfg_tv_tests.blood) rejected **14/14** mutations with fresh safety certificates, including `vpaddb` → `vpsubb` and NEON `add` → `sub`. Measured x86-64 overhead was under a millisecond.
@@ -52,7 +62,9 @@
 
 ### Compiler and regression checks
 
-The uncached compiler suite passed **866/866** tests. Both [Mallow](../skills/mallow/check.sh) and [Benchmax](../skills/benchmax/check.sh) skill checks passed. [Smoke tests](../tests/smoke.sh) passed for 50 package kernels, seven guard suites and 40 workspace tests. The separate [ring](../pkg/iouring/build.sh) and [JIT](../pkg/jit/build.sh) suites passed 6/6 and 39/39 tests respectively on Linux x86-64 with Blood 0.0.30.
+The [expander](../compiler/src/syntax/expand.blood) resets `MAX_EXPANDED_STMTS` at each procedure (100,000 statements per procedure, 1,000,000 per module). `E0204` names the procedure that exceeded its budget. Diagnostics show a window around the caret for source lines longer than 200 characters.
+
+The uncached compiler suite passed **910/910** tests. Both [Mallow](../skills/mallow/check.sh) and [Benchmax](../skills/benchmax/check.sh) skill checks passed. [Smoke tests](../tests/smoke.sh) passed for 50 package kernels, seven guard suites and 40 workspace tests. The separate [ring](../pkg/iouring/build.sh) and [JIT](../pkg/jit/build.sh) suites passed 6/6 and 39/39 tests respectively on Linux x86-64 with Blood 0.0.30.
 
 Lean generates [ten Blood modules](verification.md#blood-code-generated-from-lean). [Check all three generators](verification.md#reproduce-it) when changing the compiler, `io_uring` ABI or JIT stencil catalog.
 

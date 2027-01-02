@@ -25,7 +25,7 @@ Mallow is structured assembly. You pick the instructions and the control flow. L
 | `requires d > 0` before `x / d` | `requires d != 0` |
 | `u64(x)`, `u8(x)` | `x as u64` |
 | `select(c, a, b)`, `min(a, b)` | `c ? a : b` |
-| `if x == 0 { … } else if x == 1 { … }` | `match x { 0 => … }` (`match` takes enums and `target`) |
+| `match x { 0 => { … } _ => { … } }` on `main` | An integer match without a default arm |
 | `type Needle = distinct u8;` then `Needle(x)`, `n.raw()` | two plain `u8` parameters that can be swapped |
 | `inline proc step(mut acc: v256, src: slice<u8>, i: u64)` | copied code |
 | `match target { x86_64 => { … } _ => { … } }` | one file per CPU |
@@ -61,6 +61,58 @@ requires src.len >= dst.len
 ```
 
 A caller that breaks `requires` stops at a trap (`ud2`) before the body runs.
+
+## Inspect a hot loop on main
+
+[Build `main`](../../README.md#build-from-source) for these additions after v0.2.0. First run `mallow check --report-proc total f.mlw`. Look for `spills=0` and `bounds_elided=1/1`. Inspect `spilled` and `unelided` when present. Use `--lowering-report` for all procedures and `--lowering-root-only` to filter reports and warnings to roots. The example returns zero on overflow.
+
+```rust mlw
+target x86_64;
+
+cold proc overflow() -> u64 {
+  return 0;
+}
+
+export proc total(xs: slice<u64>) -> u64 no_spill no_bounds_checks {
+  pin lease i: u64 = 0;
+  lease acc: u64 = 0;
+  while i < xs.len {
+    lease (sum, full) = add_ovf(acc, xs[i]);
+    if full {
+      return overflow();
+    }
+    acc = sum;
+    i += 1;
+  }
+  return acc;
+}
+```
+
+[Lowering contracts](../../docs/verification.md#lowering-checker) reject a spill of one pinned value (`E0801`), any spill (`E0802`), a remaining runtime bounds check (`E0803`), or a `table match` fallback (`E0804`). Use at least four integer cases spanning at most 4,096 entries. This one is too small.
+
+<!-- rejected: E0804 -->
+```rust mlw
+target x86_64;
+
+export proc classify(x: u32) -> u32 {
+  table match x {
+    0 => {
+      return 1;
+    }
+    _ => {
+      return 0;
+    }
+  }
+}
+```
+
+Default warnings flag loop spills (`W0801`), checks inside loops (`W0802`), branch ladders (`W0803`) and `vzeroupper` in small loop-free leaves (`W0804`). Use `--strict-lowering` in CI. `-Wno-lowering` suppresses warnings only.
+
+- **Rare path.** A private, safe `cold proc` saves extra native registers on entry. Use direct calls only. Only the low 64 bits of preserved FP registers are guaranteed.
+- **VM or parser.** Use [table tail calls](references/language.md#dispatch-through-a-procedure-table) across handlers. Declare `table ops = [p0, p1];` and `return tailcall ops[idx else def](x);` with a public unsigned index and matching signatures. Keep every edge in a cycle a table tail call.
+- **Checked arithmetic.** On x86-64, ARM64 and Wasm32, `add_ovf`, `sub_ovf` and `mul_ovf` pair a wrapping word with a `bool` for matching 32/64-bit integers. Chain unsigned limbs with `lease (lo, carry) = add_carry(a, b, false);` and feed `carry` into the next limb. `sub_borrow` takes a borrow bit the same way.
+- **Native arena.** Use `h: guarded_u32 mut slice<u64>` only for a host-reserved 32 GiB range with an inaccessible suffix. A `u32` lookup can fault there. Check `--assumptions` and the C header. `--hermetic` rejects it.
+- **Native SIMD.** `[h.ptr + pb]` takes a byte offset (`scale = 1`) into `slice<T>`, with `mut` for stores. For `u64` words use `pb = pc * 8 + d` or [advance by 32 bytes](../../tests/byte_simd/x86_64.mlw). Bound the full vector including displacement. `h.len` counts elements.
 
 ## Commands
 
@@ -100,7 +152,7 @@ See `mallow --help` for output formats and launch options. For `pack`, copy a re
 | `export proc` | Has a C symbol. Its `requires` clauses trap when broken. |
 | `proc` | Private. The compiler proves `requires` at every call. |
 | `inline proc` | A typed macro: expands at the call, has no symbol, may take `const n: u32`, `mut acc: v256`, `[T; N]` / `mut [T; N]` arrays, and a trailing `body: block(...)` parameter. |
-| `export bounded(fuel) proc` | Lean proves it halts. Costs one unit of the `fuel: u64` parameter per loop iteration and returns 0 when that runs out. Covers non-recursive internal calls on x86-64, ARM64 and Wasm32. |
+| `export bounded(fuel) proc` | Lean proves it halts. Costs one unit of the `fuel: u64` parameter per loop iteration or table tail call. Pass fuel unchanged to bounded handlers. Exhaustion returns 0 on x86-64, ARM64 and Wasm32. |
 | `secret x: u64` | In an export, Lean checks that branches, memory addresses and integer division operands stay public. On Wasm32 use unmetered leaves without stack frames. Use `select` for secret conditions. |
 | `gpu proc … workgroup(64)` | A GPU kernel. |
 | `unsafe proc` | Raw instructions, not certified. Needs `--allow-unsafe`. |

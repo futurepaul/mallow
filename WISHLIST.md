@@ -4,10 +4,16 @@ The next step for each proof is a program we can accept, a bad rewrite we can re
 
 ## Shipped
 
+The list includes [work on `main` after v0.2.0](docs/status.md#hot-loops-and-vm-dispatch).
+
+- **Lowering contracts.** [Reports and diagnostics](docs/verification.md#lowering-checker) show spills, remaining bounds checks and table fallbacks. `pin lease`, `no_spill`, `no_bounds_checks` and `table match` make them build errors.
+- **Threaded dispatch.** [Closed procedure tables](docs/verification.md#closed-procedure-tables) reuse the frame across pure tail-call cycles on x86-64, ARM64 and Wasm32. [Private cold helpers](docs/verification.md#cold-procedures) preserve more native registers on rare paths.
+- **Checked word arithmetic.** [Paired results](docs/verification.md#paired-arithmetic) expose overflow, carry and borrow on all three targets.
+- **Native slice addressing.** [Byte-indexed SIMD](docs/verification.md#guarded-arenas-and-byte-offsets) works directly on word slices. `guarded_u32` admits a separately declared MMU arena contract.
 - **Dense integer jump tables.** Runtime [`match`](docs/verification.md#dense-integer-match) uses checked dispatch on x86-64 ELF, ARM64 ELF and Mach-O, and Wasm32 (`br_table`). CFG-TV rejects swapped arms and the constant-time checker rejects secret selectors.
 - **Linux `io_uring` lifetimes.** [`Core/IoRing`](lean/MallowCert/Core/IoRing.lean) models buffers and direct descriptors. [`Core/IoRingGuard`](lean/MallowCert/Core/IoRingGuard.lean) and [`X86/IoRingGuard`](lean/MallowCert/X86/IoRingGuard.lean) prove multi-call guard safety down to the syscall bytes. [`pkg/iouring`](pkg/iouring/README.md) uses hard-linked closes after short reads.
 - **In-process VM guests.** [Copy-and-patch stencils](docs/verification.md#copy-and-patch-jit) let a Blood broker validate, stitch and publish VM bytecode to a sealed [JIT slot](pkg/jit/README.md) without spawning the CLI.
-- **Fuel across calls.** [`bounded(fuel)`](docs/verification.md#bounded-and-hermetic-guests) proves termination across non-recursive internal calls on x86-64, ARM64 and Wasm32. Each loop iteration spends one unit. Exhaustion returns zero.
+- **Fuel across calls.** [`bounded(fuel)`](docs/verification.md#bounded-and-hermetic-guests) proves termination across acyclic internal calls and table tail-call cycles on x86-64, ARM64 and Wasm32. Each loop iteration or table transfer spends one unit. Exhaustion returns zero.
 - **Guest isolation.** `--hermetic` excludes writable globals, external calls, I/O and unsafe code on x86-64, ARM64 and Wasm32. x86-64 also supports saved certificates (`--emit-cert` and `verify --cert`) and [a Linux JIT](pkg/jit/README.md) with pre-mapped executable slots, a seccomp filter that denies new executable mappings, and checked publication of multi-procedure guests.
 - **Invariant inference in Lean.** x86-64 joined ARM64, Wasm32 and PTX. [The x86 proposer](lean/MallowCert/X86/Infer.lean) replaced 2,117 lines of duplicate analysis in [`lean_cert.blood`](compiler/src/emit/lean_cert.blood). Blood still writes the wire format. The checker validates each proposed invariant.
 - **One translation validator.** [`Core/CfgTv.lean`](lean/MallowCert/Core/CfgTv.lean) compares eligible procedures against IR on x86-64, ARM64, Wasm32 and PTX (`PXT1`). PTX checks per-lane control flow, addresses, stores and barriers. Use `--require-tv-all` to reject skips. The [audit ratchet](lean/ratchet.txt) holds `bv_decide` use at zero.
@@ -37,6 +43,6 @@ The next step for each proof is a program we can accept, a bad rewrite we can re
 
 - Split [`emit/x86.blood`](compiler/src/emit/x86.blood) by pass and compare the emitted bytes across the corpus.
 - Map Lean rejections to the source instruction, the buffer and the missing bound. Make front-end and checker disagreements easy to reproduce.
-- Add vector spilling, labelled loop exits and a bound on total stack use for depth-limited recursion.
+- Add vector spilling, labelled loop exits and a bound on total stack use for depth-limited non-tail recursion.
 - Retire production uses of `--emit gas` in favor of certified objects and archives. Keep `--emit asm` as an explicitly uncertified listing.
 - Check buffer lifetimes across outstanding `kqueue` operations.

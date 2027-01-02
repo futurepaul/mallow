@@ -27,6 +27,26 @@ Read [Mallow](../mallow/SKILL.md) for syntax and ISA rules. Count dispatch, tail
 | ARM64 | NEON for 16-byte chunks. Use `shl` and `sli` for lane shifts and inserts. For a single full vector use `ldr` (`ld1` isn't supported here). |
 | Many parallel tiles already in VRAM | PTX. A single PCIe host-to-device copy can erase the win. Batch resident work. For shared memory, alternate disjoint halves by tile parity, write, call one uniform `barrier()`, then read. Reusing the same half needs a second barrier before overwrite. Check occupancy. |
 
+### Diagnose the cost before choosing a rewrite
+
+[Build `main`](../../README.md#build-from-source) for the [Lowering Checker](../../docs/verification.md#lowering-checker) and these post-v0.2.0 options. Compare reports before and after. The examples use the [interop kernel](../../examples/interop/kernel/add_bytes.mlw) as `kernel.mlw`.
+
+```sh
+mallow check --lowering-report --lowering-root-only kernel.mlw
+mallow check --report-proc add_bytes --strict-lowering kernel.mlw
+```
+
+| Signal | Experiment |
+| --- | --- |
+| Loop spills (`W0801`) | Shorten live ranges. Try `pin lease` for the cursor, `no_spill` for the whole procedure. For a rare direct helper call, compare ordinary and private `cold proc` on native targets. Measure at the real slow-path frequency. |
+| Loop checks (`W0802`) | Prove the bound before the loop and require `no_bounds_checks`. Only use `h: guarded_u32 mut slice<u64>` when the native host already protects the unused part of a 32 GiB arena. Include mapping costs and test faults in isolation. |
+| Branch ladder (`W0803`) | Try `table match` for dense arms. For a threaded VM or parser, benchmark [table tail calls](../mallow/references/language.md#dispatch-through-a-procedure-table) with `table ops = [p0, p1];` and `return tailcall ops[idx else def](x);`. Use public indices and matching signatures. Include default cases and realistic opcode frequencies. |
+| Tiny x86 leaf with `vzeroupper` (`W0804`) | Compare batching or inlining. Retain required transition instructions. |
+| Widening just to check overflow | Test `lease (r, flag) = add_ovf(a, b);`, `sub_ovf` or `mul_ovf` on matching 32/64-bit words. For unsigned limbs chain `add_carry` or `sub_borrow` with a `bool` input. Compare both outputs at the limits. |
+| Copying words to a byte buffer | Try native SIMD `[h.ptr + pb]` (`scale = 1`) on `slice<T>` or `mut slice<T>` for stores. Bound the full vector, then advance `pb += 32` for AVX2. Test every byte displacement. |
+
+Warnings default on. `-Wno-lowering` silences them. Explicit contracts still fail in dependencies even with `--lowering-root-only`.
+
 ## 3. Change one call site
 
 Keep the app, CLI and public API intact. Show the dispatcher, kernel, binding and build rule. Mark generated files separately. Build in a fresh directory and stop on any failed command. For ELF, certify and emit the C interface together. Require `--require-tv-all` for eligible x86-64, ARM64, Wasm32 and PTX kernels. Omit it only when the report explains why comparison is unsupported.
@@ -61,7 +81,7 @@ mallow verify gpu.ptx --against gpu.mlw --launch grid.ptl1
 
 ## 4. Show the proof boundary
 
-- Save stdout and stderr. Require Lean acceptance and `0 trust boundaries` from `--assumptions`. Record `tv: compared N/M procs`, names and every skip reason.
+- Save stdout and stderr. Require Lean acceptance and `0 trust boundaries` from `--assumptions` for ordinary kernels. A [guarded arena](../../docs/verification.md#guarded-arenas-and-byte-offsets) adds an explicit host assumption. Verify it against the C header and actual mapping, or keep ordinary slices. `--hermetic` forbids it. Record `tv: compared N/M procs`, names and every skip reason.
 - [Lean checks](../../docs/verification.md) memory safety and compares eligible code against IR, including native integer SIMD and supported scalar IEEE-754 operations. Test the algorithm, packed float SIMD and approximate GPU math independently. The host, linker and GPU driver remain trusted.
 - At dispatch, check live allocations, true lengths **in elements**, writable slices disjoint from all others, alignment and every `requires`. Keep buffers alive through completion. Check all CPU features (x86 CPUID and OS vector state) or GPU capability and launch limits. PTX needs 16-byte buffer alignment. Fall back before the call if any precondition fails.
 

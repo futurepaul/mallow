@@ -4,7 +4,7 @@ This is the ledger behind every safety claim in this repository. If another page
 
 This page describes [`main`](status.md#what-shipped-on-main), including work since the v0.2.0 binary release. `mallow build --deny-unsafe` runs the compiled Lean checker before writing an object, Wasm module, PTX, SPIR-V, Metal or WGSL. A rejection writes nothing. Static libraries contain checked objects.
 
-**There are three distinct claims.** Safety holds under the caller contract. [Translation validation](#translation-validation-cfg-tv-and-return-values) checks eligible code against the compiler's intermediate representation (IR). Proving that your algorithm meets an independent specification takes a [separate proof](#proving-the-answer). The [19 audits and four demos](#counting-theorems) cover **30,567 environment theorems**.
+**There are three distinct claims.** Safety holds under the caller contract. [Translation validation](#translation-validation-cfg-tv-and-return-values) checks eligible code against the compiler's intermediate representation (IR). Proving that your algorithm meets an independent specification takes a [separate proof](#proving-the-answer). The [20 audits and four demos](#counting-theorems) cover **35,424 environment theorems**.
 
 ## Target × property
 
@@ -19,12 +19,12 @@ This page describes [`main`](status.md#what-shipped-on-main), including work sin
 | Property | x86-64 ELF | ARM64 ELF / Mach-O | Wasm32 | `--emit gas` x86-64 / ARM64 |
 | --- | :---: | :---: | :---: | :---: |
 | Output matches the checked code | P (`encodeProc_sound`) | P (`arm64_encode_eq_imp_step_eq`) | P (`wasm_encode_eq_imp_step_eq`) | —² |
-| Loads and stores in bounds | P | P | R | F² |
+| Loads and stores in bounds | P¹⁶ | P¹⁶ | R | F² |
 | No writes to read-only memory | P | P | P | F² |
 | No division fault | P | P | P / R | F² |
 | Return address and saved registers | P | P | n/a | F² |
 | Stack use is bounded | P | P | R | F² |
-| Terminates | P with `bounded(fuel)` (incl. non-rec calls), else —¹⁰ | P with `bounded(fuel)` (incl. non-rec calls), else —¹⁰ | P with `bounded(fuel)` (incl. non-rec calls), else —¹⁰ | — |
+| Terminates | P with `bounded(fuel)`, else —¹⁰ | P with `bounded(fuel)`, else —¹⁰ | P with `bounded(fuel)`, else —¹⁰ | — |
 | Concurrent memory (`volatile`) | P¹³ | P¹³ | P¹³ | — |
 | Constant-time (`secret`) | P¹⁴ | P¹⁴ | P¹⁴ | — |
 | Hermetic guest (`--hermetic`) | P | P | P | — |
@@ -62,12 +62,13 @@ This page describes [`main`](status.md#what-shipped-on-main), including work sin
 7. The Blood verifier decides which globals stay in flight. Completion of the I/O is assumed. The [Linux ring guard](#linux-io_uring) has its own multi-call proof and host contract.
 8. [`MallowCert.Spec`](../lean/MallowCert/Spec.lean) relates successful steps of eligible artifacts to traces under the acceptance and entry assumptions. [You supply the functional proof](#proving-the-answer).
 9. See [`requires` at the boundary](#requires-at-the-boundary).
-10. See [bounded execution](#bounded-and-hermetic-guests). Cross-call non-recursive fuel is proved across all three CPU/Wasm targets (`bounded_module_export_terminates`, `arm64_bounded_export_terminates`, `wasm_bounded_export_terminates` + `wasm_bounded_calls_acyclic`).
+10. See [bounded execution](#bounded-and-hermetic-guests). Termination across ordinary acyclic calls and metered table tail calls is proved across all three CPU/Wasm targets (`bounded_module_export_terminates`, `arm64_bounded_export_terminates`, `wasm_bounded_export_terminates` + `wasm_bounded_calls_acyclic`).
 11. Portable GPU formats (SPIR-V, Metal, WGSL) check shift bounds and guarded integer division.
 12. The WGSL text is validated by Naga; [`pkg/paint`](../pkg/paint/README.md) also translates its certified WGSL shader via Naga→SPIR-V and verifies 0-bit-diff execution on Vulkan 1.4 (RTX 5070 Ti). Browser WebGPU runtime execution is not yet automated.
 13. Marking a slice, pool or pointer parameter `volatile` proves memory safety when another thread or process concurrently overwrites its bytes between any two loads (`export_safe_concurrent`, `arm64_export_safe_concurrent`, `wasm_export_safe_concurrent`).
 14. For eligible `secret` procedures, public inputs determine branches, memory addresses and variable-latency division operands. [Wasm restrictions](#wasm32) apply. Speculation and JIT timing are outside the model.
 15. [CFG-TV](#translation-validation-cfg-tv-and-return-values) applies to compared procedures and supported operations only. `--require-tv-all` fails on a skipped procedure. Keep parity tests for opaque results.
+16. For [`guarded_u32`](#guarded-arenas-and-byte-offsets), the bound is the reserved virtual span. The host must protect the uncommitted pages.
 
 Every cell assumes the caller passes valid, disjoint regions and the CPU has the declared features. `unsafe` code is outside every cell. "Terminates —" is literal: an infinite loop certifies on x86-64, ARM64 and Wasm32.
 
@@ -81,7 +82,7 @@ Static libraries hold the same checked object. The archive around it is not chec
 | CFG translation validation | [`cfgTv_simulation`](../lean/MallowCert/Core/CfgTv.lean) and the object theorems for [x86-64](../lean/MallowCert/X86/CfgTv.lean), [ARM64](../lean/MallowCert/Arm64/CfgTv.lean), [Wasm32](../lean/MallowCert/Wasm/CfgTvFfi.lean) and [PTX](../lean/MallowCert/Ptx/CfgTvFfi.lean) | Compared code simulates the submitted IR. PTX checks each lane's control flow, scalar values, memory effects and barriers. |
 | Trace refinement | [`Proc.sound`, `Arm64Proc.sound`, `WasmProc.sound` and `PtxProc.sound`](../lean/MallowCert/Spec.lean) | An accepted export connects the checked artifact to a trace at each finite depth. |
 | Violated `requires` | [`x86_requires_violated_traps`](../lean/MallowCert/Object.lean), [`arm64_requires_violated_traps`](../lean/MallowCert/Arm64Object.lean), [`wasm_requires_violated_traps`](../lean/MallowCert/WasmObject.lean) | A failed entry predicate traps before any store, call or normal return. |
-| Termination (`bounded(fuel)`) | `bounded_export_terminates` & `bounded_module_export_terminates` ([`Object.lean`](../lean/MallowCert/Object.lean)), `arm64_bounded_export_terminates` ([`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean)), `wasm_bounded_export_terminates` & `wasm_bounded_calls_acyclic` ([`WasmObject.lean`](../lean/MallowCert/WasmObject.lean)) | An export marked `bounded(fuel)` halts cleanly within its fuel step bound across non-recursive internal calls on x86-64, ARM64 (ELF & Mach-O), and Wasm32, with no fault or trap. |
+| Termination (`bounded(fuel)`) | `bounded_export_terminates` & `bounded_module_export_terminates` ([`Object.lean`](../lean/MallowCert/Object.lean)), `arm64_bounded_export_terminates` ([`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean)), `wasm_bounded_export_terminates` & `wasm_bounded_calls_acyclic` ([`WasmObject.lean`](../lean/MallowCert/WasmObject.lean)) | An export marked `bounded(fuel)` halts cleanly within its fuel step bound across acyclic internal calls and metered table tail-call cycles on x86-64, ARM64 (ELF & Mach-O), and Wasm32, with no fault or trap. |
 | Concurrent memory (`volatile`) | `export_safe_concurrent` ([`Object.lean`](../lean/MallowCert/Object.lean)), `arm64_export_safe_concurrent` ([`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean)), `wasm_export_safe_concurrent` ([`WasmObject.lean`](../lean/MallowCert/WasmObject.lean)) | Reads from `volatile` regions may observe arbitrary concurrent external mutations on every load without ever violating memory safety. |
 | Constant-time (`secret`) | [`x86_const_time_sound`](../lean/MallowCert/X86/CtSound.lean), [`arm64_const_time_sound`](../lean/MallowCert/Arm64/Sound.lean), [`wasm_const_time_noninterference`](../lean/MallowCert/WasmObject.lean) | Changing only secrets preserves the architectural trace. |
 | Hermetic guests | [`hermetic_policy_sound`](../lean/MallowCert/Object.lean), [`arm64_hermetic_policy_sound`](../lean/MallowCert/Arm64Object.lean), [`wasm_hermetic_policy_sound`](../lean/MallowCert/WasmObject.lean) | `--hermetic` excludes writable globals, external calls, I/O and unsafe code. |
@@ -114,22 +115,25 @@ Lean generates **ten Blood modules**. `scripts/build.sh` checks the first eight 
 
 ### Counting theorems
 
-**19 audits count 30,050 environment theorems. Four worked demos add 517, for 30,567 total.** These are the sums reported by the individual audits, including private declarations and helpers generated by Lean. The [source count](#reproduce-it) under `lean/MallowCert/` alone is **2,129 declaration lines**. Of these, 1,754 begin with `theorem ` and 375 have indentation, attributes or modifiers.
+**20 audits count 34,881 environment theorems. Four worked demos add 543, for 35,424 total.** We sum the 24 `Audited` lines from `lake build`, including private declarations and Lean-generated helpers. A theorem can contribute to more than one audit. For example, the x86-64 audit imports the arithmetic bridge and the separate arithmetic audit counts the underlying word laws.
+
+The [source count](#reproduce-it) under `lean/MallowCert/` alone is **2,386 declaration lines**. Of these, 1,954 begin with `theorem ` and 432 have indentation, attributes or modifiers.
 
 | Audit or demo | Environment theorems |
 | --- | ---: |
-| [x86-64](../lean/MallowCert/Audit.lean) | 10,899 |
-| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 6,029 |
+| [x86-64](../lean/MallowCert/Audit.lean) | 14,510 |
+| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 6,610 |
 | [PTX](../lean/MallowCert/PtxAudit.lean) | 2,967 |
-| [Wasm32](../lean/MallowCert/WasmAudit.lean) | 1,864 |
+| [Wasm32](../lean/MallowCert/WasmAudit.lean) | 1,989 |
 | [Syscall, I/O & GPU guards](../lean/MallowCert/GuardAudit.lean) | 1,442 |
-| [Shared core](../lean/MallowCert/Core/CoreAudit.lean) | 1,180 |
+| [Shared core](../lean/MallowCert/Core/CoreAudit.lean) | 1,396 |
 | [SPIR-V](../lean/MallowCert/Spirv/Audit.lean) | 1,112 |
-| [x86-64 CFG-TV](../lean/MallowCert/X86/CfgTvAudit.lean) | 1,057 |
+| [x86-64 CFG-TV](../lean/MallowCert/X86/CfgTvAudit.lean) | 1,023 |
 | [PTX CFG-TV](../lean/MallowCert/Ptx/CfgTvAudit.lean) | 610 |
+| [Wasm32 CFG-TV](../lean/MallowCert/Wasm/CfgTvAudit.lean) | 480 |
 | [io_uring](../lean/MallowCert/Core/IoRingAudit.lean) | 472 |
-| [Wasm32 CFG-TV](../lean/MallowCert/Wasm/CfgTvAudit.lean) | 448 |
 | [Language](../lean/MallowCert/LangAudit.lean) | 377 |
+| [Arithmetic flags](../lean/MallowCert/Core/ArithFlagsAudit.lean) | 300 |
 | [JIT stencils](../lean/MallowCert/Core/StencilAudit.lean) | 300 |
 | [Seccomp BPF](../lean/MallowCert/SeccompAudit.lean) | 286 |
 | [Metal](../lean/MallowCert/Metal/Audit.lean) | 262 |
@@ -137,13 +141,13 @@ Lean generates **ten Blood modules**. `scripts/build.sh` checks the first eight 
 | [WGSL](../lean/MallowCert/Wgsl/Audit.lean) | 200 |
 | [Wasm oracle import](../lean/MallowCert/Wasm/ImportAudit.lean) | 194 |
 | [IEEE-754](../lean/MallowCert/Core/Ieee754Audit.lean) | 127 |
-| **19 audits** | **30,050** |
-| [Spec & BumperCars](../examples/lean_spec_demo/BumperCars.lean) | 310 |
+| **20 audits** | **34,881** |
+| [Spec & BumperCars](../examples/lean_spec_demo/BumperCars.lean) | 336 |
 | [DeterministicSim](../examples/deterministic_sim/DeterministicSim.lean) | 100 |
 | [Wasm oracle](../examples/wasm_oracle_demo/Equiv.lean) | 74 |
 | [CrossTarget](../examples/lean_spec_demo/CrossTarget.lean) | 33 |
-| **Four demos** | **517** |
-| **Total** | **30,567** |
+| **Four demos** | **543** |
+| **Total** | **35,424** |
 
 **0 `sorry`, 0 forbidden axioms.** The audits allow only `[propext, Classical.choice, Quot.sound]`. The [ratchet](../lean/ratchet.txt) reports **0/0** `bv_decide` tactic lines and **29/29** lines containing `maxHeartbeats`.
 
@@ -163,7 +167,7 @@ Lean generates **ten Blood modules**. `scripts/build.sh` checks the first eight 
 | `pack` | Builds a multi-tier library. Lean checks every kernel in it. |
 | `check` | **The Blood front end only** |
 | `check --certify-inproc` | The front end, then the check that `build` runs. No artifact is written. |
-| `check --assumptions` | Lists every `unsafe` procedure and block, unresolved `extern proc`, I/O completion, GPU alignment preconditions, and (when combined with `--certify-inproc`) any `uncompared-tv:` procedures skipped by CFG-TV. It does not list the rest of the [launch contract](#ptx). |
+| `check --assumptions` | Lists every `unsafe` procedure and block, unresolved `extern proc`, I/O completion, [`guarded_u32` arena requirements](#guarded-arenas-and-byte-offsets), GPU alignment preconditions, and (when combined with `--certify-inproc`) any `uncompared-tv:` procedures skipped by CFG-TV. It does not list the rest of the [launch contract](#ptx). |
 | `export-lean` | Emits [specification hooks](#proving-the-answer) for x86-64 ELF, ARM64 ELF or Mach-O, Wasm32 or PTX. |
 | `import-wasm` | Embeds a closed scalar Wasm module as an executable Lean oracle. |
 | `diff-lean` | Tests against a Lean definition and shrinks counterexamples. |
@@ -200,11 +204,60 @@ Know what you are getting:
 
 Read `tv: compared N/M procs`. Use `--tv-report` to list names and reasons, `--require-tv <proc>` for selected procedures or `--require-tv-all` to fail on any skip. `check --certify-inproc --assumptions` also prints `uncompared-tv:` lines. Full coverage still leaves the choice of algorithm to you.
 
+On `main` the four emitters allow up to **65,536 blocks per procedure** and **32,768 operations per block**. Exceeding either limit skips comparison. These limits are independent of source expansion.
+
+### Lowering Checker
+
+On `main` after v0.2.0, `check` and `build` run a [compiler pass](../compiler/src/emit/lowering_check.blood) that checks how the code was lowered. Lean checks safety separately.
+
+| Contract | Hard error if |
+| --- | --- |
+| `pin lease pc: u64 = 0;` | `E0801` the allocator spills this value. The register number is up to the allocator. |
+| `no_spill` after a procedure signature | `E0802` any value spills. A stack frame and callee saves are still possible. |
+| `no_bounds_checks` after a procedure signature | `E0803` a runtime bounds `check` remains. Supply a dominating guard or a stronger precondition. |
+| `table match op { … }` | `E0804` the match cannot use a jump table. |
+
+Use `--report-proc NAME` for one procedure or `--lowering-report` for the whole build. The report includes file names, stack size, native spills, elided checks, table spans and `vzeroupper` counts.
+
+Default warnings flag an active loop variable spilling (`W0801`), a runtime check in a loop (`W0802`), an integer match with at least four cases falling back to branches (`W0803`), or `vzeroupper` in a small loop-free x86-64 leaf (`W0804`). `--strict-lowering` promotes warnings to errors. `-Wno-lowering` silences warnings. `--lowering-root-only` limits warnings and reports to roots. [Hard errors still apply in dependencies](../compiler/src/emit/lowering_check_tests.blood).
+
 ### Dense integer `match`
 
 The [lowering rule](../compiler/src/ir/lower.blood) counts explicit case values, including alternatives joined by `|`. With at least four values and an inclusive span of at most 4,096, x86-64 ELF uses relative offsets and ARM64 ELF and Mach-O use branch instructions. Wasm32 uses `br_table` for up to 512 non-default arms. Smaller case counts, larger spans and excess Wasm arms use comparisons. The required `_` arm handles holes and out-of-range values.
 
 Lean checks the dispatch bounds and destinations. CFG-TV also checks which input selects which arm. The [tests](../compiler/src/emit/jump_table_tests.blood) swap two valid destinations, rebuild the safety certificate and get a CFG-TV rejection on all four formats. They also exercise `bounded(fuel)` loops and reject a `secret` selector in constant-time code. A fixed number of instructions can still reveal the selected arm.
+
+### Closed procedure tables
+
+On `main`, declare `table ops = [p0, p1];` and dispatch with `return tailcall ops[idx else def](x);`. A [table](../skills/mallow/references/language.md#dispatch-through-a-procedure-table) holds 1 to 4,096 same-module procedures. An unsigned index outside the table selects the mandatory default. All targets, including the default, must have compatible signatures and contracts. Native arguments must fit in registers. x86-64 ELF64 and ARM64 ELF64/Mach-O64 release the frame before dispatch (`spDelta = 0` across the transfer). Wasm32 needs an engine with `return_call_indirect`.
+
+Only table tail calls may form a cycle. A cycle containing an ordinary call fails with `E0356`. [Tests](../compiler/src/emit/table_tailcall_tests.blood) exercise million-transfer cycles, show CFG-TV rejecting a changed slot or default with a fresh safety certificate, and reject secret dispatch indices on all four formats. Keep the selector public. The [Wasm constant-time restrictions](#wasm32) still apply.
+
+### Paired arithmetic
+
+On x86-64 ELF64, ARM64 ELF64/Mach-O64 and Wasm32, `lease (r, flag) = add_ovf(a, b);` returns the wrapping result and a `bool`. `add_ovf`, `sub_ovf` and `mul_ovf` take matching `i32`, `i64`, `u32` or `u64` operands. `add_carry` and `sub_borrow` take unsigned words and a third `bool` input. A true borrow means subtraction underflowed.
+
+[`Core/ArithFlags`](../lean/MallowCert/Core/ArithFlags.lean) proves the word and limb identities. [`ArithFlagsBridge`](../lean/MallowCert/ArithFlagsBridge.lean) relates them to x86 flags, ARM64 carry polarity and Wasm comparisons. [CFG-TV and constant-time checks](../compiler/src/emit/arith_flags_tests.blood) track both results. A secret flag cannot steer a branch.
+
+### Cold procedures
+
+Use a private, safe `cold proc` for a rarely called helper. Only direct internal calls qualify. The native `preserve_most` convention moves register saves to the callee. [Argument moves](../compiler/src/emit/cold_proc_tests.blood) can overwrite caller values before entry. The guarantee covers values at callee entry and return.
+
+| Target | Preserved on return |
+| --- | --- |
+| x86-64 ELF64 | RBX, RBP, R12–R15, RCX, RDX, RSI, RDI, R8–R11 and the low 64 bits of XMM1–XMM15 |
+| ARM64 ELF64/Mach-O64 | X1–X14, X19–X29, LR and D1–D31 (low 64 bits of V1–V31) |
+| Wasm32 | Ordinary virtual locals, unchanged ABI |
+
+The module checks enforce integer return contracts. [`Core/ColdFrame`](../lean/MallowCert/Core/ColdFrame.lean) proves the save/restore sequence preserves scalar payloads across the body. [`run_xmm`](../lean/MallowCert/X86/ColdSound.lean) refines x86-64 execution using the scalar-payload oracle and certified callee return and memory-effect contracts for nested calls. [`concrete_d`](../lean/MallowCert/Arm64/ColdSound.lean) replays ARM64 execution through checked targets and completed calls. Neither proof promises preservation of upper vector lanes.
+
+### Guarded arenas and byte offsets
+
+On x86-64 ELF64 and ARM64 ELF64/Mach-O64, `h: guarded_u32 mut slice<u64>` requires a contiguous virtual reservation from `h.ptr` covering at least **2³² × element size** (32 GiB for `u64`). Map the live prefix and leave the rest inaccessible (`PROT_NONE`). Keep the arena disjoint and pass the true length. Lean checks the [reserved span](../lean/MallowCert/Machine.lean). The OS and caller enforce the mapping, including a page boundary at the end of the live prefix. An access into the guard can fault.
+
+A single `h[i]` with `i: u32` needs no comparison against `h.len`, freeing its register when otherwise unused. The [x86-64 probes](../compiler/src/emit/guarded_u32_tests.blood) emit no bounds `cmp`, `jae` or `ud2`. An unrestricted `u64` index or a wider load still needs proof that the entire access fits. `--assumptions` and generated C headers state the host obligation. `--hermetic` rejects it.
+
+On the same targets, SIMD addresses such as `[h.ptr + pb]` use byte offsets (`scale = 1`) even on `slice<T>`. Lengths still count elements. For `u64` elements, [tests](../compiler/src/emit/byte_simd_tests.blood) cover `pb = pc * 8 + d` with bounded displacement and a [byte cursor](../tests/byte_simd/x86_64.mlw) advancing by `pb += 32`. Prove room for the displacement and the whole vector on every iteration. Stores require `mut slice<T>`. Ordinary slices need no MMU contract.
 
 ### Proving the answer
 
@@ -216,8 +269,8 @@ Lean checks the dispatch bounds and destinations. CFG-TV also checks which input
 
 ### Bounded and hermetic guests
 
-- **`bounded(fuel)`** works across **non-recursive internal calls on all three CPU/Wasm targets: x86-64 (`bounded_module_export_terminates`), ARM64 (`arm64_bounded_export_terminates`, ELF & Mach-O) and Wasm32 (`wasm_bounded_export_terminates` + `wasm_bounded_calls_acyclic`)**. It charges one unit of a `u64` argument for each loop iteration and returns 0 when it runs out. Cannot combine with unsafe code, I/O, `requires` or `ensures`.
-- **`--hermetic`** refuses writable globals, externs, I/O and unsafe code on x86-64, ARM64 and Wasm32. The front end and the [object checkers](#the-theorems) enforce the policy. It does not limit time.
+- **`bounded(fuel)`** covers acyclic internal calls and [table tail-call cycles](#closed-procedure-tables) on x86-64, ARM64 and Wasm32. Each loop iteration or table transfer charges one unit of `u64` fuel. Pass the unchanged fuel argument in the same position to every bounded target. Exhaustion returns zero. Unsafe code, I/O, `requires` and `ensures` are incompatible.
+- **`--hermetic`** refuses writable globals, externs, I/O, unsafe code and `guarded_u32` on x86-64, ARM64 and Wasm32. The front end and the [object checkers](#the-theorems) enforce the policy. It does not limit time.
 - **Neither is a process sandbox.** [`pkg/jit`](../pkg/jit/README.md) runs guests inside a zero-`PROT_EXEC` Linux seccomp sandbox generated from Lean (`Core/SeccompBpf.lean` → `seccomp_gen.blood`), with `INT3` (`0xCC`) trap-filled pre-mapped slots, three-slice contracts (`CallShape.ThreeSlices`) and TOCTOU-hardened atomic `verify_and_publish`.
 
 ### Copy-and-patch JIT
@@ -326,6 +379,7 @@ An `unsafe` export has no such guard. The bindings can catch the mistake earlier
 | Evidence | What it covers |
 | --- | --- |
 | [Four-target oracle](../compiler/src/ir/lang_oracle_tests.blood) | 95,232 comparisons with Lean's scalar rules: 93 integer probes × 256 input pairs × 4 targets. x86-64 runs natively, ARM64 under QEMU, Wasm32 in Node and PTX on an NVIDIA GPU. It includes no SIMD or floating-point operations. |
+| [Paired arithmetic oracle](../compiler/tests/arith_flags.py) | 88,520 results per target with 0 differing bits on x86-64, ARM64 and Wasm32, including boundary cases and four-limb carry and borrow chains. |
 | [Guard pages](../tests/csrc/masked_guard_test.c) | 520 AVX-512 masked calls at lengths 0–129 against `PROT_NONE` pages, with exact output comparison |
 | [AVX-512 VBMI/VBMI2 and opmasks](../tests/simd_vbmi_golden/run.sh) | 3,556 Zen 5 silicon cases matched [`Core/Simd`](../lean/MallowCert/Core/Simd.lean) with 0 differing bits. The suite checks the emitted mnemonics with `objdump`. |
 | [IEEE-754 golden suite](../tests/ieee754_golden/README.md) | 2,786,076 results, 0 differing bits on Ryzen x86-64, M4 Pro ARM64, Node Wasm32 and RTX 5070 Ti PTX (`.rn` and `.ftz`) |
@@ -381,15 +435,16 @@ The Blood compiler's instruction selection, register allocation, optimization, o
 ## Reproduce it
 
 ```sh
-(cd lean && lake build)                        # all 19 audits and four demos
+(cd lean && lake build)                        # all 20 audits and four demos
 (cd lean && lake exe mw-gen-iouring --check && lake exe mw-gen-stencil --check)
 ./scripts/build.sh                             # ratchet, mw-gen-blood --check, target/mallow
-grep -rh '^theorem ' lean/MallowCert | wc -l    # 1754
-grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc -l  # 2129
+grep -rh '^theorem ' lean/MallowCert | wc -l    # 1954
+grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc -l  # 2386
 target/mallow check --deny-unsafe --certify-inproc --assumptions examples/find_byte.mlw
 target/mallow build --deny-unsafe --emit elf examples/find_byte.mlw -o /tmp/find.o
 target/mallow verify /tmp/find.o --against examples/find_byte.mlw
 bash tests/smoke.sh target/mallow               # 50 top-level package kernels, 7 guard suites, 40 workspace tests
+bash tests/byte_simd/live.sh target/mallow      # native byte cursors and nested cold calls
 bash tests/simd_vbmi_golden/run.sh             # requires AVX-512 VBMI and VBMI2
 bash pkg/iouring/build.sh                      # Linux x86-64 with io_uring
 bash pkg/jit/build.sh                          # Linux x86-64 with seccomp

@@ -12,7 +12,7 @@ Keep the [Rust, C or Blood app](../examples/interop/README.md). Pick the instruc
 
 No. The [v0.2.0 downloads](https://github.com/futurepaul/mallow/releases/tag/v0.2.0) include the compiled Lean checker. It runs inside `mallow`. Your kernel doesn't link it.
 
-Linux needs glibc 2.36 or newer and `libgmp.so.10`. The macOS 15+ archive [includes GMP](../THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases). [Building from source](../README.md#build-from-source) or working on proofs takes Lean 4.37.0. These docs track [`main`](status.md#what-shipped-on-main). Build it for VBMI/VBMI2, dense integer `match`, `io_uring` guards and copy-and-patch stencils.
+Linux needs glibc 2.36 or newer and `libgmp.so.10`. The macOS 15+ archive [includes GMP](../THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases). [Building from source](../README.md#build-from-source) or working on proofs takes Lean 4.37.0. These docs track [`main`](status.md#what-shipped-on-main). Build it for VBMI/VBMI2, dense integer `match`, `io_uring` guards, copy-and-patch stencils and the [new VM and lowering features](status.md#hot-loops-and-vm-dispatch).
 
 ## What's in the trusted computing base (TCB)? What if the compiler or Lean has a bug?
 
@@ -22,7 +22,7 @@ You trust the front end and policy serializer, Lean's kernel, compiler and runti
 
 [CFG-TV](../lean/MallowCert/Core/CfgTv.lean) separately compares eligible x86-64, ARM64, Wasm32 and PTX procedures with the compiler's IR. You trust the IR serializer. Read `--tv-report` and use `--require-tv-all` to fail on a skip.
 
-The [19 audits and four demos](../README.md#proof-audits) cover **30,050 + 517 = 30,567 environment theorems**, including Lean-generated helpers. **0 `sorry`**, [**0 `bv_decide`**](../lean/ratchet.txt). Allowed axioms are `[propext, Classical.choice, Quot.sound]`.
+The [20 audits and four demos](../README.md#proof-audits) cover **34,881 + 543 = 35,424 environment theorems**, including Lean-generated helpers. **0 `sorry`**, [**0 `bv_decide`**](../lean/ratchet.txt). Allowed axioms are `[propext, Classical.choice, Quot.sound]`.
 
 ## Does Lean prove my loop computes the right answer?
 
@@ -32,9 +32,15 @@ CFG-TV checks [native integer SIMD](../lean/MallowCert/Core/Simd.lean) by defaul
 
 To prove the algorithm, run `mallow export-lean` for eligible x86-64, ARM64, Wasm32 or PTX code. Prove its trace matches [your spec](../examples/lean_spec_demo/CrossTarget.lean) or use `mallow import-wasm` to [turn your pure fallback's Wasm bytes into the spec](../examples/wasm_oracle_demo/README.md). The [Euler demo](../examples/deterministic_sim/README.md) proves 0 ULP across all four targets for separately rounded `f32` steps with gradual underflow and no NaN intermediates or results.
 
+## How can I tell whether my loop spills?
+
+On `main` after v0.2.0, run `mallow check --report-proc NAME file.mlw`. Inspect `loop_spills` and the named values. Try a private [`cold proc`](verification.md#cold-procedures) if a rarely taken call forces saves on the hot path. With [lowering contracts](verification.md#lowering-checker), `pin lease` rejects a spill of one value and `no_spill` rejects any spill in the procedure. Time both versions.
+
+Use `no_bounds_checks` to catch remaining runtime bounds checks and `table match` to require a jump table. To branch on arithmetic overflow, `lease (r, overflow) = add_ovf(a, b);` gives you [both results](verification.md#paired-arithmetic).
+
 ## Can I limit a guest's effects and running time?
 
-On x86-64, ARM64 and Wasm32, `--hermetic` rejects writable globals, externs, I/O and `unsafe`. Add `bounded(fuel)` for termination across non-recursive internal calls. [Process isolation](verification.md#bounded-and-hermetic-guests) is a separate job.
+On x86-64, ARM64 and Wasm32, `--hermetic` rejects writable globals, externs, I/O, `unsafe` and `guarded_u32`. Add `bounded(fuel)` for termination across ordinary acyclic calls and [closed table tail-call cycles](verification.md#closed-procedure-tables). Each loop iteration or table transfer spends one unit. [Process isolation](verification.md#bounded-and-hermetic-guests) is a separate job.
 
 On Linux x86-64, a [`pkg/jit`](../pkg/README.md#copy-and-patch-jit) broker can compile VM bytecode after the tab has lost permission to create executable mappings. The tab runs the code from an existing slot. The broker still has to validate the program and seal the slot before announcing it.
 
@@ -57,6 +63,8 @@ In [llama.mallow](https://github.com/futurepaul/llama.mallow), a tensor-core att
 ## What does the caller still have to uphold?
 
 Keep the buffers live through completion. Pass true lengths **in elements**. Keep each writable slice disjoint from every other argument. Check the declared CPU features before dispatch.
+
+On native targets, [SIMD byte offsets](verification.md#guarded-arenas-and-byte-offsets) still need space for the full vector. A `guarded_u32` slice adds a separate obligation. For `u64`, reserve 32 GiB and protect everything beyond the live prefix. A bad index can fault. Read `--assumptions` and the generated C header before calling.
 
 A violated `requires` on a safe x86-64, ARM64 or Wasm32 export [traps before any store, call or normal return](verification.md#requires-at-the-boundary). On the GPU, [meet every `requires`](verification.md#requires-at-the-boundary), including scalar clauses. Order separate dispatches. Align every PTX buffer to 16 bytes. `--assumptions` flags vector accesses with `requires_align16`. It omits scalar clauses.
 

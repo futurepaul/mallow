@@ -1,0 +1,463 @@
+namespace mallow_jit
+
+/// The `CallShape` shared by every Copy-and-Patch VM program compiled from
+/// `vm_stencil_catalog()`: `(locals: mut slice<u64>, heap: mut slice<u64>, ctrl: mut slice<u64>) -> u64`.
+pub fn vm_call_shape() -> CallShape {
+    let u64_rw = SliceParam { elem_bytes: 8, writable: true }
+    .ThreeSlices(u64_rw, u64_rw, u64_rw)
+}
+
+/// One bytecode instruction selecting a stencil from the catalog plus its
+/// scalar immediate operand and/or branch target instruction index.
+@derive(Copy, Eq, Show)
+pub struct StencilInst {
+    pub stencil_id: u64
+    pub imm_val: i64 = 0
+    pub target_idx: u64 = 0
+}
+
+pub fn StencilInst.prologue(default_fuel: i64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_PROLOGUE, imm_val: default_fuel, target_idx: 0 }
+}
+
+pub fn StencilInst.load_const(val: i64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_LOAD_CONST, imm_val: val, target_idx: 0 }
+}
+
+pub fn StencilInst.load_local(slot: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_LOAD_LOCAL, imm_val: slot.to_i64(), target_idx: 0 }
+}
+
+pub fn StencilInst.store_local(slot: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_STORE_LOCAL, imm_val: slot.to_i64(), target_idx: 0 }
+}
+
+pub fn StencilInst.add_i64(slot: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_ADD_I64, imm_val: slot.to_i64(), target_idx: 0 }
+}
+
+pub fn StencilInst.sub_i64(slot: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_SUB_I64, imm_val: slot.to_i64(), target_idx: 0 }
+}
+
+pub fn StencilInst.mul_i64(slot: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_MUL_I64, imm_val: slot.to_i64(), target_idx: 0 }
+}
+
+pub fn StencilInst.xor_i64(slot: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_XOR_I64, imm_val: slot.to_i64(), target_idx: 0 }
+}
+
+pub fn StencilInst.add_imm(delta: i64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_ADD_IMM, imm_val: delta, target_idx: 0 }
+}
+
+pub fn StencilInst.cmp_lt_jmp(slot: u64, target_idx: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_CMP_LT_JMP, imm_val: slot.to_i64(), target_idx }
+}
+
+pub fn StencilInst.jmp_back_fuel(charge: i64, target_idx: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_JMP_BACK_FUEL, imm_val: charge, target_idx }
+}
+
+pub fn StencilInst.load_heap() -> StencilInst {
+    StencilInst { stencil_id: STENCIL_LOAD_HEAP, imm_val: 0, target_idx: 0 }
+}
+
+pub fn StencilInst.store_heap(slot: u64) -> StencilInst {
+    StencilInst { stencil_id: STENCIL_STORE_HEAP, imm_val: slot.to_i64(), target_idx: 0 }
+}
+
+pub fn StencilInst.ret_acc() -> StencilInst {
+    StencilInst { stencil_id: STENCIL_RET_ACC, imm_val: 0, target_idx: 0 }
+}
+
+/// Validation failure returned by `check_and_stitch` before any slot is touched.
+/// Mirrors `MallowCert.Core.Stencil.StitchError`.
+@derive(Copy, Eq, Show)
+pub enum StitchError {
+    InvalidCatalog
+    EmptyProgram
+    BadEntry
+    UnknownStencil { pc: u64, id: u64 }
+    SlotOverflow { total_bytes: u64, slot_cap: u64 }
+    MissingTerminator
+    ImmOutOfRange { pc: u64, hole_idx: u64, val: i64, min_val: i64, max_val: i64 }
+    BadBranchTarget { pc: u64, target_idx: u64, prog_len: u64 }
+    UnmeteredBackwardBranch { pc: u64, target_idx: u64 }
+    Rel32OutOfRange { pc: u64, disp: i64 }
+    StackViolation { pc: u64 }
+    TamperedCatalog { stencil_id: u64 }
+}
+
+/// Validated, Copy-and-Patch stitched machine code ready for `SlotPool.publish_stitched`.
+/// Only `check_and_stitch` / `StencilCompiler.compile` constructs one.
+@derive(Eq, Show)
+pub struct StitchedProgram {
+    priv code: Vec<u8>
+    pub starts: Vec<u64>
+    pub total_bytes: u64
+    pub shape: CallShape
+}
+
+/// View the stitched x86-64 machine code bytes.
+pub fn StitchedProgram.bytes(prog: StitchedProgram) -> [u8] { prog.code }
+
+/// Check whether `j` lies inside any declared patch hole of `holes`.
+pub fn in_any_hole(holes: [PatchHole], j: u64) -> bool {
+    for h in holes {
+        if j >= h.offset && j - h.offset < h.width { return true }
+    }
+    false
+}
+
+priv fn holes_disjoint(a: PatchHole, b: PatchHole) -> bool {
+    a.offset + a.width <= b.offset || b.offset + b.width <= a.offset
+}
+
+priv fn hole_valid(code_size: u64, h: PatchHole) -> bool {
+    if h.width != h.kind.expected_width() { return false }
+    if h.offset < 1 || h.offset > code_size || h.width > code_size - h.offset { return false }
+    if h.min_val > h.max_val { return false }
+    match h.kind {
+        .Imm32 | .Rel32Target => h.min_val >= STENCIL_I32_MIN && h.max_val <= STENCIL_I32_MAX
+        .Imm64 => h.min_val >= STENCIL_I64_MIN && h.max_val <= STENCIL_I64_MAX
+    }
+}
+
+priv fn stencil_valid(expected_id: u64, s: StencilDef) -> bool {
+    if s.id != expected_id || s.bytes.is_empty() || !s.reads_mem_bounded { return false }
+    if s.is_entry && s.is_terminator { return false }
+    for h in s.holes {
+        if !hole_valid(s.bytes.len(), h) { return false }
+    }
+    for i in 0..s.holes.len() {
+        for j in (i + 1)..s.holes.len() {
+            if !holes_disjoint(s.holes[i], s.holes[j]) { return false }
+        }
+    }
+    if s.charges_fuel {
+        let has_positive_fuel = false
+        for h in s.holes {
+            if h.kind == .Imm32 && h.min_val >= 1 { has_positive_fuel = true }
+        }
+        if !has_positive_fuel { return false }
+    }
+    true
+}
+
+/// Validate a stencil catalog against every build-time invariant proved in
+/// `MallowCert.Core.Stencil.catalogValid`.
+pub fn catalog_valid(catalog: [StencilDef]) -> bool {
+    for i in 0..catalog.len() {
+        if !stencil_valid(i, catalog[i]) { return false }
+    }
+    true
+}
+
+/// Verify that `candidate` matches the Lean-certified `certified` catalog in
+/// every hole definition, safety flag, and non-hole immutable opcode/guard byte.
+/// Rejects forged non-hole bytes even if structural invariants still hold.
+pub fn verify_catalog_against_certified(candidate: [StencilDef], certified: [StencilDef]) -> Option<u64> {
+    if candidate.len() != certified.len() { return .Some(0) }
+    for i in 0..certified.len() {
+        let a = candidate[i]
+        let b = certified[i]
+        if a.id != b.id || a.bytes.len() != b.bytes.len() || a.holes != b.holes
+            || a.stack_delta != b.stack_delta || a.max_stack_need != b.max_stack_need
+            || a.is_entry != b.is_entry || a.is_terminator != b.is_terminator
+            || a.reads_mem_bounded != b.reads_mem_bounded || a.charges_fuel != b.charges_fuel {
+            return .Some(i)
+        }
+        for j in 0..b.bytes.len() {
+            if !in_any_hole(b.holes, j) && a.bytes[j] != b.bytes[j] { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Verify that every non-hole byte of `prog` is bit-identical to the certified
+/// stencil template bytes in `catalog` (mirroring `stitch_preserves_immutable_bytes`).
+pub fn verify_stitched_immutable(catalog: [StencilDef], ops: [StencilInst], prog: StitchedProgram) -> bool {
+    if prog.starts.len() != ops.len() || prog.code.len() != prog.total_bytes { return false }
+    for pc in 0..ops.len() {
+        let id = ops[pc].stencil_id
+        if id >= catalog.len() { return false }
+        let s = catalog[id]
+        let start = prog.starts[pc]
+        if start > prog.code.len() || s.bytes.len() > prog.code.len() - start { return false }
+        for j in 0..s.bytes.len() {
+            if !in_any_hole(s.holes, j) && prog.code[start + j] != s.bytes[j] { return false }
+        }
+    }
+    true
+}
+
+priv fn has_entry_stencil(catalog: [StencilDef]) -> bool {
+    for s in catalog {
+        if s.is_entry { return true }
+    }
+    false
+}
+
+priv fn put_i32_le(mut buf: [u8], off: u64, val: i64) {
+    let u = val.to_u64()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}
+
+priv fn put_i64_le(mut buf: [u8], off: u64, val: i64) {
+    let u = val.to_u64()
+    for i in 0u64..8 { buf[off + i] = ((u >> (8 * i)) & 0xff).to_u8() }
+}
+
+priv fn check_stack_cfg(catalog: [StencilDef], ops: [StencilInst], max_stack_slots: u64) -> Option<u64> {
+    let depths: Vec<i64> = []
+    let cur: i64 = 0
+    for inst in ops {
+        depths.push(cur)
+        cur += catalog[inst.stencil_id].stack_delta
+    }
+    let cap_i64 = max_stack_slots.to_i64()
+    for pc in 0..ops.len() {
+        let inst = ops[pc]
+        let s = catalog[inst.stencil_id]
+        let d = depths[pc]
+        let next_d = d + s.stack_delta
+        if d < 0 || d > cap_i64 || d < s.max_stack_need.to_i64() || next_d < 0 || next_d > cap_i64 {
+            return .Some(pc)
+        }
+        if !s.is_terminator {
+            if pc + 1 >= ops.len() || depths[pc + 1] != next_d { return .Some(pc) }
+        }
+        for h in s.holes {
+            if h.kind == .Rel32Target {
+                if inst.target_idx >= ops.len() || depths[inst.target_idx] != next_d { return .Some(pc) }
+            }
+        }
+    }
+    .None
+}
+
+// Fast validated stitcher assuming `catalog_valid(catalog)` already holds.
+priv fn check_and_stitch_validated(catalog: [StencilDef], ops: [StencilInst], slot_cap: u64, max_stack_slots: u64)
+    -> StitchedProgram fails { StitchError } {
+    if ops.is_empty() { fail .EmptyProgram }
+    let prog_len = ops.len()
+    let needs_entry = has_entry_stencil(catalog)
+
+    // Pass 1: validate IDs, entry/terminator structure, compute starts & total length.
+    let starts: Vec<u64> = []
+    let total_bytes: u64 = 0
+    for pc in 0..prog_len {
+        let id = ops[pc].stencil_id
+        if id >= catalog.len() { fail .UnknownStencil { pc, id } }
+        let s = catalog[id]
+        starts.push(total_bytes)
+        let sz = s.bytes.len()
+        if sz > std.u64.MAX - total_bytes { fail .SlotOverflow { total_bytes: std.u64.MAX, slot_cap } }
+        total_bytes += sz
+    }
+
+    if needs_entry {
+        if !catalog[ops[0].stencil_id].is_entry { fail .BadEntry }
+        for pc in 1..prog_len {
+            if catalog[ops[pc].stencil_id].is_entry { fail .BadEntry }
+        }
+    }
+    if !catalog[ops[prog_len - 1].stencil_id].is_terminator { fail .MissingTerminator }
+    if total_bytes > slot_cap { fail .SlotOverflow { total_bytes, slot_cap } }
+
+    // Pass 2: validate every hole, copy template bytes, and patch ONLY declared holes.
+    let code: Vec<u8> = Vec.filled(total_bytes, STENCIL_INT3)
+    for pc in 0..prog_len {
+        let inst = ops[pc]
+        let s = catalog[inst.stencil_id]
+        let start = starts[pc]
+        for j in 0..s.bytes.len() { code[start + j] = s.bytes[j] }
+
+        for hi in 0..s.holes.len() {
+            let h = s.holes[hi]
+            match h.kind {
+                .Imm32 => {
+                    if inst.imm_val < h.min_val || inst.imm_val > h.max_val {
+                        fail .ImmOutOfRange { pc, hole_idx: hi, val: inst.imm_val, min_val: h.min_val, max_val: h.max_val }
+                    }
+                    put_i32_le(mut code, start + h.offset, inst.imm_val)
+                }
+                .Imm64 => {
+                    if inst.imm_val < h.min_val || inst.imm_val > h.max_val {
+                        fail .ImmOutOfRange { pc, hole_idx: hi, val: inst.imm_val, min_val: h.min_val, max_val: h.max_val }
+                    }
+                    put_i64_le(mut code, start + h.offset, inst.imm_val)
+                }
+                .Rel32Target => {
+                    if inst.target_idx >= prog_len {
+                        fail .BadBranchTarget { pc, target_idx: inst.target_idx, prog_len }
+                    }
+                    if catalog[ops[inst.target_idx].stencil_id].is_entry {
+                        fail .BadBranchTarget { pc, target_idx: inst.target_idx, prog_len }
+                    }
+                    if !s.charges_fuel && inst.target_idx <= pc {
+                        fail .UnmeteredBackwardBranch { pc, target_idx: inst.target_idx }
+                    }
+                    let tgt_start = starts[inst.target_idx].to_i64()
+                    let next_rip = (start + h.offset + 4).to_i64()
+                    let disp = tgt_start - next_rip
+                    if disp < h.min_val || disp > h.max_val { fail .Rel32OutOfRange { pc, disp } }
+                    put_i32_le(mut code, start + h.offset, disp)
+                }
+            }
+        }
+    }
+
+    // Pass 3: abstract operand-stack CFG check across all fallthrough & branch edges.
+    if check_stack_cfg(catalog, ops, max_stack_slots) is .Some(bad_pc) {
+        fail .StackViolation { pc: bad_pc }
+    }
+
+    StitchedProgram { code, starts, total_bytes, shape: vm_call_shape() }
+}
+
+/// Validate `catalog` and `ops`, then Copy-and-Patch stitch `ops` into x86-64
+/// machine code guaranteed to satisfy every theorem in `MallowCert.Core.Stencil`.
+pub fn check_and_stitch(catalog: [StencilDef], ops: [StencilInst], slot_cap: u64, max_stack_slots: u64)
+    -> StitchedProgram fails { StitchError } {
+    if !catalog_valid(catalog) { fail .InvalidCatalog }
+    check_and_stitch_validated(catalog, ops, slot_cap, max_stack_slots)?
+}
+
+/// Validate `candidate` against the Lean-certified `vm_stencil_catalog()` (so
+/// forged non-hole opcode/guard bytes are caught), then stitch `ops`.
+pub fn check_and_stitch_certified(candidate: [StencilDef], ops: [StencilInst], slot_cap: u64)
+    -> StitchedProgram fails { StitchError } {
+    let certified = vm_stencil_catalog()
+    if verify_catalog_against_certified(candidate, certified) is .Some(stencil_id) {
+        fail .TamperedCatalog { stencil_id }
+    }
+    check_and_stitch(candidate, ops, slot_cap, STENCIL_MAX_STACK_SLOTS)?
+}
+
+/// Convenience one-shot compile using the Lean-verified `vm_stencil_catalog()`.
+pub fn compile_vm_program(ops: [StencilInst], slot_cap: u64) -> StitchedProgram fails { StitchError } {
+    check_and_stitch(vm_stencil_catalog(), ops, slot_cap, STENCIL_MAX_STACK_SLOTS)?
+}
+
+/// Reusable in-process Copy-and-Patch JIT compiler holding the pre-validated
+/// Lean-certified stencil catalog for microsecond-latency compilation without
+/// spawning any external compiler process.
+pub struct StencilCompiler {
+    priv catalog: Vec<StencilDef>
+    priv slot_cap: u64
+    priv max_stack_slots: u64
+}
+
+/// Construct a compiler backed by the Lean-verified `vm_stencil_catalog()`.
+pub fn StencilCompiler.new(slot_cap: u64) -> StencilCompiler {
+    let catalog = vm_stencil_catalog()
+    assert catalog_valid(catalog)
+    StencilCompiler { catalog, slot_cap, max_stack_slots: STENCIL_MAX_STACK_SLOTS }
+}
+
+/// Compile and validate `ops` in-process in microseconds (zero CLI spawn).
+pub fn StencilCompiler.compile(compiler: StencilCompiler, ops: [StencilInst]) -> StitchedProgram fails { StitchError } {
+    check_and_stitch_validated(compiler.catalog, ops, compiler.slot_cap, compiler.max_stack_slots)?
+}
+
+/// Compile, validate, write into an `INT3`-pre-filled slot, and seal with all
+/// four memfd seals in one in-process call.
+pub fn StencilCompiler.compile_and_publish(compiler: StencilCompiler, mut pool: SlotPool, slot: u64, ops: [StencilInst])
+    -> ReadySlot needs { Linux } fails { JitError } {
+    check_empty(pool, slot)?
+    let cap = std.num.min(compiler.slot_cap, pool.slot_capacity())
+    let prog = match try check_and_stitch_validated(compiler.catalog, ops, cap, compiler.max_stack_slots) {
+        .Ok(p) => p
+        .Err(err) => fail .StencilRejected { err }
+    }
+    pool.publish_stitched(slot, prog)?
+}
+
+/// Pure-Blood reference bytecode interpreter matching the exact semantics of
+/// `pkg/jit/stencils/vm_stencils.mlw` (wrapping 64-bit arithmetic, dynamic
+/// bounds checks on `locals` and `heap`, and backward-edge fuel metering).
+@overflow(wrap)
+pub fn interpret_vm_program(ops: [StencilInst], mut locals: [u64], mut heap: [u64], ctrl: [u64]) -> u64 {
+    if ops.is_empty() || ops[0].stencil_id != STENCIL_PROLOGUE { return 0 }
+    let fuel: u64 = if ctrl.is_empty() { ops[0].imm_val.to_u64() } else { ctrl[0] }
+    let acc: u64 = 0
+    let pc: u64 = 1
+    while pc < ops.len() {
+        let inst = ops[pc]
+        match inst.stencil_id {
+            STENCIL_LOAD_CONST => {
+                acc = inst.imm_val.to_u64()
+                pc += 1
+            }
+            STENCIL_LOAD_LOCAL => {
+                let slot = inst.imm_val.to_u64()
+                acc = if slot < locals.len() { locals[slot] } else { 0 }
+                pc += 1
+            }
+            STENCIL_STORE_LOCAL => {
+                let slot = inst.imm_val.to_u64()
+                if slot < locals.len() { locals[slot] = acc }
+                pc += 1
+            }
+            STENCIL_ADD_I64 => {
+                let slot = inst.imm_val.to_u64()
+                if slot < locals.len() { acc += locals[slot] }
+                pc += 1
+            }
+            STENCIL_SUB_I64 => {
+                let slot = inst.imm_val.to_u64()
+                if slot < locals.len() { acc -= locals[slot] }
+                pc += 1
+            }
+            STENCIL_MUL_I64 => {
+                let slot = inst.imm_val.to_u64()
+                if slot < locals.len() { acc *= locals[slot] }
+                pc += 1
+            }
+            STENCIL_XOR_I64 => {
+                let slot = inst.imm_val.to_u64()
+                if slot < locals.len() { acc ^= locals[slot] }
+                pc += 1
+            }
+            STENCIL_ADD_IMM => {
+                acc += inst.imm_val.to_u64()
+                pc += 1
+            }
+            STENCIL_CMP_LT_JMP => {
+                let slot = inst.imm_val.to_u64()
+                if slot < locals.len() && acc < locals[slot] {
+                    pc = inst.target_idx
+                } else {
+                    pc += 1
+                }
+            }
+            STENCIL_JMP_BACK_FUEL => {
+                let charge = inst.imm_val.to_u64()
+                if fuel < charge { return acc }
+                fuel -= charge
+                pc = inst.target_idx
+            }
+            STENCIL_LOAD_HEAP => {
+                acc = if acc < heap.len() { heap[acc] } else { 0 }
+                pc += 1
+            }
+            STENCIL_STORE_HEAP => {
+                let slot = inst.imm_val.to_u64()
+                if slot < locals.len() {
+                    let idx = locals[slot]
+                    if idx < heap.len() { heap[idx] = acc }
+                }
+                pc += 1
+            }
+            STENCIL_RET_ACC => return acc
+            _ => return 0
+        }
+    }
+    acc
+}

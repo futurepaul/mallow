@@ -1,0 +1,156 @@
+target x86_64;
+
+// Lean-certified x86-64 Copy-and-Patch VM stencil library for pkg/jit.
+//
+// Each exported procedure defines one compact register/accumulator bytecode
+// stencil in 100% safe hermetic Mallow (zero `unsafe`, 100% bounds-checked).
+// All body stencils share a fixed SysV64 pinned-register VM ABI enforced by
+// the live-out continuation sinks `cont_next` and `cont_branch`:
+//   rdi = acc (u64 accumulator)
+//   rsi = fuel (u64 remaining backward-branch fuel)
+//   rdx = locals.ptr (mut slice<u64>)
+//   rcx = locals.len (u64)
+//   r8  = heap.ptr (mut slice<u64>)
+//   r9  = heap.len (u64)
+//
+// `st_prologue` bridges `CallShape.ThreeSlices(locals, heap, ctrl)` into this
+// pinned register ABI, pushing `rbx` once on entry and loading initial fuel
+// from `ctrl[0]` (or a patched default imm32 if `ctrl.len == 0`).
+// Placeholder immediates (`1000` / `0x1122334455667788` / `1000000`) force
+// full 4-byte imm32 or 8-byte imm64 operand encodings in the certified object.
+
+proc cont_next(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  if fuel == 0 {
+    return acc;
+  }
+  if 0 < locals.len && 0 < heap.len {
+    return acc + fuel + locals[0] + heap[0];
+  }
+  return acc + fuel;
+}
+
+proc cont_branch(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  if fuel == 0 {
+    return acc ^ 1;
+  }
+  if 0 < locals.len && 0 < heap.len {
+    return (acc ^ fuel) + locals[0] + heap[0];
+  }
+  return acc ^ fuel;
+}
+
+// 0: PROLOGUE — entry bridge from CallShape.ThreeSlices(locals, heap, ctrl).
+export proc st_prologue(locals: mut slice<u64>, heap: mut slice<u64>, ctrl: mut slice<u64>) -> u64 {
+  lease fuel: u64 = 1000000;
+  if 0 < ctrl.len {
+    fuel = ctrl[0];
+  }
+  return cont_next(0, fuel, locals, heap);
+}
+
+// 1: LOAD_CONST — acc := imm64.
+export proc st_load_const(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  lease a: u64 = 1234605616436508552;
+  return cont_next(a, fuel, locals, heap);
+}
+
+// 2: LOAD_LOCAL — acc := if slot < locals.len { locals[slot] } else { 0 }.
+export proc st_load_local(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  lease a: u64 = 0;
+  if 1000 < locals.len {
+    a = locals[1000];
+  }
+  return cont_next(a, fuel, locals, heap);
+}
+
+// 3: STORE_LOCAL — if slot < locals.len { locals[slot] = acc }.
+export proc st_store_local(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  if 1000 < locals.len {
+    locals[1000] = acc;
+  }
+  return cont_next(acc, fuel, locals, heap);
+}
+
+// 4: ADD_I64 — if slot < locals.len { acc = acc + locals[slot] }.
+export proc st_add_i64(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  lease a: u64 = acc;
+  if 1000 < locals.len {
+    a = acc + locals[1000];
+  }
+  return cont_next(a, fuel, locals, heap);
+}
+
+// 5: SUB_I64 — if slot < locals.len { acc = acc - locals[slot] }.
+export proc st_sub_i64(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  lease a: u64 = acc;
+  if 1000 < locals.len {
+    a = acc - locals[1000];
+  }
+  return cont_next(a, fuel, locals, heap);
+}
+
+// 6: MUL_I64 — if slot < locals.len { acc = acc * locals[slot] }.
+export proc st_mul_i64(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  lease a: u64 = acc;
+  if 1000 < locals.len {
+    a = acc * locals[1000];
+  }
+  return cont_next(a, fuel, locals, heap);
+}
+
+// 7: XOR_I64 — if slot < locals.len { acc = acc ^ locals[slot] }.
+export proc st_xor_i64(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  lease a: u64 = acc;
+  if 1000 < locals.len {
+    a = acc ^ locals[1000];
+  }
+  return cont_next(a, fuel, locals, heap);
+}
+
+// 8: ADD_IMM — acc = acc + imm32 (sign-extended).
+export proc st_add_imm(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  return cont_next(acc + 1000, fuel, locals, heap);
+}
+
+// 9: CMP_LT_JMP — if slot < locals.len && acc < locals[slot] { goto target }.
+export proc st_cmp_lt_jmp(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  if 1000 < locals.len {
+    if acc < locals[1000] {
+      return cont_branch(acc, fuel, locals, heap);
+    }
+  }
+  return cont_next(acc, fuel, locals, heap);
+}
+
+// 10: JMP_BACK_FUEL — if fuel < charge { return acc } else { fuel -= charge; goto target }.
+export proc st_jmp_back_fuel(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  if fuel < 1000 {
+    return acc;
+  }
+  return cont_branch(acc, fuel - 1000, locals, heap);
+}
+
+// 11: LOAD_HEAP — acc := if acc < heap.len { heap[acc] } else { 0 }.
+export proc st_load_heap(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  lease a: u64 = 0;
+  if acc < heap.len {
+    a = heap[acc];
+  }
+  return cont_next(a, fuel, locals, heap);
+}
+
+// 12: STORE_HEAP — if slot < locals.len && locals[slot] < heap.len { heap[locals[slot]] = acc }.
+export proc st_store_heap(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  if 1000 < locals.len {
+    lease idx: u64 = locals[1000];
+    if idx < heap.len {
+      heap[idx] = acc;
+    }
+  }
+  return cont_next(acc, fuel, locals, heap);
+}
+
+// 13: RET_ACC — return acc (terminator).
+export proc st_ret_acc(acc: u64, fuel: u64, locals: mut slice<u64>, heap: mut slice<u64>) -> u64 {
+  return acc;
+}

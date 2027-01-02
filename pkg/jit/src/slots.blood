@@ -78,6 +78,9 @@ pub fn SlotPool.free_slot(pool: SlotPool) -> Option<u64> {
     .None
 }
 
+/// The byte capacity of each slot in this pool.
+pub fn SlotPool.slot_capacity(pool: SlotPool) -> u64 { pool.slot_bytes }
+
 priv fn check_empty(pool: SlotPool, slot: u64) fails { JitError } {
     if slot >= pool.count { fail .NoSuchSlot { slot } }
     if pool.used[slot] { fail .SlotUsed { slot } }
@@ -130,6 +133,50 @@ pub fn SlotPool.publish(mut pool: SlotPool, slot: u64, code: VerifiedText) -> Re
     check_empty(pool, slot)?
     fill_and_seal(mut pool, slot, code.text)?
     ReadySlot { slot, entry_offset: code.entry_offset, shape: code.shape }
+}
+
+/// Publish a Lean-verified Copy-and-Patch stitched program into an empty slot
+/// and lock the slot with all four memfd seals (`F_SEAL_WRITE | F_SEAL_SHRINK |
+/// F_SEAL_GROW | F_SEAL_SEAL`). Trailing bytes remain `INT3` (`0xcc`).
+///
+/// Requires zero CLI process spawns and zero `PROT_EXEC` in the tab.
+pub fn SlotPool.publish_stitched(mut pool: SlotPool, slot: u64, prog: StitchedProgram) -> ReadySlot
+    needs { Linux } fails { JitError } {
+    check_empty(pool, slot)?
+    fill_and_seal(mut pool, slot, prog.code)?
+    ReadySlot { slot, entry_offset: 0, shape: prog.shape }
+}
+
+/// Validate, Copy-and-Patch stitch, write into an `INT3`-pre-filled slot, and
+/// seal all four memfd seals in one in-process call — zero CLI spawn and zero
+/// `PROT_EXEC` in the tab. If validation fails, the slot stays unused and full
+/// of `INT3` traps.
+pub fn SlotPool.compile_and_publish_stitched(mut pool: SlotPool, slot: u64, ops: [StencilInst]) -> ReadySlot
+    needs { Linux } fails { JitError } {
+    check_empty(pool, slot)?
+    let prog = match try compile_vm_program(ops, pool.slot_bytes) {
+        .Ok(p) => p
+        .Err(err) => fail .StencilRejected { err }
+    }
+    fill_and_seal(mut pool, slot, prog.code)?
+    ReadySlot { slot, entry_offset: 0, shape: prog.shape }
+}
+
+/// In-process publication source: either a full Lean-certified ELF object or a
+/// microsecond Copy-and-Patch stitched bytecode program.
+pub enum InProcGuest {
+    Elf { elf: Vec<u8>, cert: Vec<u8>, shape: CallShape, symbol: str }
+    Stitched(StitchedProgram)
+}
+
+/// Unified in-process publisher for hosts that mix full Lean-certified ELF
+/// guests and Copy-and-Patch stitched bytecode in the same `SlotPool`.
+pub fn SlotPool.publish_inproc(mut pool: SlotPool, slot: u64, guest: InProcGuest) -> ReadySlot
+    needs { LeanCert, Linux } fails { JitError } {
+    match guest {
+        .Elf { elf, cert, shape, symbol } => pool.verify_and_publish(slot, elf, cert, shape, symbol)?
+        .Stitched(prog) => pool.publish_stitched(slot, prog)?
+    }
 }
 
 /// Close the writable descriptors. Tabs keep the slots they have mapped.

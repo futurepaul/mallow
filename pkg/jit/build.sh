@@ -31,6 +31,10 @@ object=$work/$name.o
 
 "$MALLOW" fmt --check "$source"
 for guest in guest/*.mlw; do "$MALLOW" fmt --check "$guest"; done
+for stencil in stencils/*.mlw; do
+    "$MALLOW" fmt --check "$stencil"
+    "$MALLOW" check --deny-unsafe --certify-inproc --hermetic "$stencil"
+done
 "$MALLOW" check --assumptions "$source"
 "$MALLOW" build --emit elf --allow-unsafe -o "$object" "$source"
 if readelf -rW "$object" | grep -q R_X86_64; then echo "$source must not need relocations" >&2; exit 1; fi

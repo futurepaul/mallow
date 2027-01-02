@@ -1,0 +1,807 @@
+namespace mallow_jit
+
+// ---- Bytecode program builders for Copy-and-Patch JIT tests & benchmarks ----
+
+// Matches Lean `MallowCert.Core.Stencil.goldenSumHeapProg` instruction-for-instruction:
+// locals[0] = i, locals[1] = n, locals[2] = sum -> returns sum(heap[0..n]).
+priv fn prog_sum_heap(default_fuel: i64) -> Vec<StencilInst> {
+    [
+        StencilInst.prologue(default_fuel),
+        StencilInst.load_local(0),
+        StencilInst.cmp_lt_jmp(1, 5),
+        StencilInst.load_local(2),
+        StencilInst.ret_acc(),
+        StencilInst.load_heap(),
+        StencilInst.add_i64(2),
+        StencilInst.store_local(2),
+        StencilInst.load_local(0),
+        StencilInst.add_imm(1),
+        StencilInst.store_local(0),
+        StencilInst.jmp_back_fuel(1, 1),
+    ]
+}
+
+// Sum integers 0 .. locals[1]-1 into locals[2] using locals[0] as counter.
+priv fn prog_sum_range(default_fuel: i64) -> Vec<StencilInst> {
+    [
+        StencilInst.prologue(default_fuel),
+        StencilInst.load_const(0),
+        StencilInst.store_local(0),
+        StencilInst.store_local(2),
+        StencilInst.load_local(0),
+        StencilInst.cmp_lt_jmp(1, 8),
+        StencilInst.load_local(2),
+        StencilInst.ret_acc(),
+        StencilInst.add_i64(2),
+        StencilInst.store_local(2),
+        StencilInst.load_local(0),
+        StencilInst.add_imm(1),
+        StencilInst.store_local(0),
+        StencilInst.jmp_back_fuel(1, 4),
+    ]
+}
+
+// Iterative Fibonacci: locals[0] = n, returns fib(n) (wrapping u64).
+priv fn prog_fibonacci(default_fuel: i64) -> Vec<StencilInst> {
+    [
+        StencilInst.prologue(default_fuel),
+        StencilInst.load_const(0),
+        StencilInst.store_local(1), // a = 0
+        StencilInst.store_local(4), // i = 0
+        StencilInst.load_const(1),
+        StencilInst.store_local(2), // b = 1
+        StencilInst.load_local(4), // pc 6: header
+        StencilInst.cmp_lt_jmp(0, 10),
+        StencilInst.load_local(1),
+        StencilInst.ret_acc(),
+        StencilInst.load_local(1), // pc 10: body
+        StencilInst.add_i64(2),
+        StencilInst.store_local(3), // tmp = a + b
+        StencilInst.load_local(2),
+        StencilInst.store_local(1), // a = b
+        StencilInst.load_local(3),
+        StencilInst.store_local(2), // b = tmp
+        StencilInst.load_local(4),
+        StencilInst.add_imm(1),
+        StencilInst.store_local(4), // i += 1
+        StencilInst.jmp_back_fuel(1, 6),
+    ]
+}
+
+// In-place heap scan & transform:
+// locals[0] = i = 0, locals[1] = n, locals[2] = key, locals[3] = mul, locals[4] = checksum = 0
+// For i in 0..n: v = (heap[i] ^ key) * mul + i; heap[i] = v; checksum ^= v.
+priv fn prog_heap_transform(default_fuel: i64) -> Vec<StencilInst> {
+    [
+        StencilInst.prologue(default_fuel),
+        StencilInst.load_const(0),
+        StencilInst.store_local(0), // i = 0
+        StencilInst.store_local(4), // checksum = 0
+        StencilInst.load_local(0), // pc 4: header
+        StencilInst.cmp_lt_jmp(1, 8),
+        StencilInst.load_local(4),
+        StencilInst.ret_acc(),
+        StencilInst.load_heap(), // pc 8: acc = heap[i]
+        StencilInst.xor_i64(2), // acc ^= key
+        StencilInst.mul_i64(3), // acc *= mul
+        StencilInst.add_i64(0), // acc += i
+        StencilInst.store_heap(0), // heap[i] = acc
+        StencilInst.xor_i64(4), // acc ^= checksum
+        StencilInst.store_local(4), // checksum = acc
+        StencilInst.load_local(0),
+        StencilInst.add_imm(1),
+        StencilInst.store_local(0), // i += 1
+        StencilInst.jmp_back_fuel(1, 4),
+    ]
+}
+
+// Deliberate infinite loop guarded by JMP_BACK_FUEL: adds `step` each iteration
+// until fuel is exhausted, then exits cleanly returning `acc`.
+priv fn prog_fuel_loop(default_fuel: i64, step: i64, charge: i64) -> Vec<StencilInst> {
+    [
+        StencilInst.prologue(default_fuel),
+        StencilInst.load_const(0),
+        StencilInst.jmp_back_fuel(charge, 3),
+        StencilInst.add_imm(step),
+        StencilInst.jmp_back_fuel(charge, 3),
+    ]
+}
+
+// Exercises SUB_I64, negative ADD_IMM, 64-bit LOAD_CONST, MUL_I64, XOR_I64, and bounds checks.
+priv fn prog_arith_mix(default_fuel: i64, c64: i64, delta: i64) -> Vec<StencilInst> {
+    [
+        StencilInst.prologue(default_fuel),
+        StencilInst.load_const(c64),
+        StencilInst.store_local(5),
+        StencilInst.load_local(0),
+        StencilInst.add_i64(1),
+        StencilInst.sub_i64(2),
+        StencilInst.mul_i64(3),
+        StencilInst.xor_i64(5),
+        StencilInst.add_imm(delta),
+        StencilInst.store_local(6),
+        StencilInst.load_local(6),
+        StencilInst.ret_acc(),
+    ]
+}
+
+// ---- 1. Lean-to-Blood byte-for-byte parity ----
+
+test "the Lean-generated stencil catalog reproduces Lean's stitched golden bytes" {
+    let cat = vm_stencil_catalog()
+    assert cat.len() == STENCIL_COUNT
+    assert catalog_valid(cat)
+    let ops = prog_sum_heap(1000000)
+    let stitched = compile_vm_program(ops, 4096)?
+    assert stitched.total_bytes == 278
+    assert stitched.bytes() == golden_sum_heap_expected_bytes()
+    assert stitched.starts == golden_sum_heap_expected_starts()
+    assert verify_stitched_immutable(cat, ops, stitched)
+}
+
+// ---- 2. Provenance against Lean-certified Mallow ELF (`stencils/vm_stencils.mlw`) ----
+
+priv fn find_elf_symbol(elf: [u8], symbol: str) -> CodeRange fails { JitError } {
+    let table = std.bytes.load_u64_le(elf, 40)
+    let count = std.bytes.load_u16_le(elf, 60).to_u64()
+    let text_idx: u64 = 0
+    let sym_idx: u64 = 0
+    for i in 0..count {
+        let s = read_section(elf, table, i)?
+        if s.flags & 4 != 0 && s.kind == 1 { text_idx = i }
+        if s.kind == 2 { sym_idx = i }
+    }
+    let code = read_section(elf, table, text_idx)?
+    let symtab = read_section(elf, table, sym_idx)?
+    let names = read_section(elf, table, symtab.link.to_u64())?
+    for i in 0..symtab.size / 24 {
+        let at = symtab.start + i * 24
+        let name = std.bytes.load_u32_le(elf, at).to_u64()
+        if !name_is(elf[names.start..names.start + names.size], name, symbol) { continue }
+        let offset = std.bytes.load_u64_le(elf, at + 8)
+        let size = std.bytes.load_u64_le(elf, at + 16)
+        return CodeRange { start: code.start + offset, size, entry_offset: offset }
+    }
+    fail .BadObject { reason: "symbol not found" }
+}
+
+priv fn bytes_contains_subslice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() > haystack.len() { return false }
+    for i in 0..(haystack.len() - needle.len() + 1) {
+        if haystack[i..i + needle.len()] == needle { return true }
+    }
+    false
+}
+
+@timeout(ms: 60000)
+test "vm_stencil_catalog bytes match Lean-certified Mallow ELF output of stencils/vm_stencils.mlw" {
+    provide { std.sys.Host } {
+        let mallow = std.sys.Env.var("MALLOW") ?? "../../target/mallow"
+        let tmp = std.r#test.TempDir.with_prefix("mallow_stencil_cert_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Canonical format + full Lean in-proc hermetic certification check.
+        let fmt_cmd = std.sys.command(mallow)
+        fmt_cmd.args = ["fmt", "--check", "stencils/vm_stencils.mlw"]
+        let _ = std.sys.Process.run(fmt_cmd)?
+
+        let cert_cmd = std.sys.command(mallow)
+        cert_cmd.args = ["check", "--deny-unsafe", "--certify-inproc", "--hermetic", "stencils/vm_stencils.mlw"]
+        let _ = std.sys.Process.run(cert_cmd)?
+
+        // 2. Emit Lean-certified ELF64 and verify every stencil's machine bytes against it.
+        let obj = tmp.join("vm_stencils.o")?
+        let build_cmd = std.sys.command(mallow)
+        build_cmd.args = ["build", "--deny-unsafe", "--hermetic", "--emit", "elf", "-o", obj.clone(), "stencils/vm_stencils.mlw"]
+        let _ = std.sys.Process.run(build_cmd)?
+        let elf = std.sys.Fs.read(obj)?
+        let cat = vm_stencil_catalog()
+
+        let verbatim_names: [str; 12] = [
+            "st_prologue", "st_load_const", "st_load_local", "st_store_local",
+            "st_add_i64", "st_sub_i64", "st_mul_i64", "st_xor_i64",
+            "st_add_imm", "st_cmp_lt_jmp", "st_load_heap", "st_store_heap",
+        ]
+        let verbatim_ids: [u64; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12]
+        for k in 0..verbatim_names.len() {
+            let sym = find_elf_symbol(elf, verbatim_names[k])?
+            let proc_bytes = elf[sym.start..sym.start + sym.size]
+            assert bytes_contains_subslice(proc_bytes, cat[verbatim_ids[k]].bytes)
+        }
+
+        // JMP_BACK_FUEL: verify cmp rsi, 1000 and sub rsi, 1000 and mov rax, rdi match st_jmp_back_fuel.
+        let jmp_sym = find_elf_symbol(elf, "st_jmp_back_fuel")?
+        let jmp_elf = elf[jmp_sym.start..jmp_sym.start + jmp_sym.size]
+        let jmp_st = cat[STENCIL_JMP_BACK_FUEL].bytes
+        assert bytes_contains_subslice(jmp_elf, jmp_st[0..7]) // cmp rsi, 1000
+        assert bytes_contains_subslice(jmp_elf, jmp_st[13..20]) // sub rsi, 1000
+        assert bytes_contains_subslice(jmp_elf, jmp_st[25..28]) // mov rax, rdi
+
+        // RET_ACC: verify mov rax, rdi + pop rbx + ret match st_ret_acc + st_prologue epilogue.
+        let ret_sym = find_elf_symbol(elf, "st_ret_acc")?
+        let ret_elf = elf[ret_sym.start..ret_sym.start + ret_sym.size]
+        let ret_st = cat[STENCIL_RET_ACC].bytes
+        assert ret_elf[0..3] == ret_st[0..3] && ret_st[3] == 0x5b && ret_st[4] == 0xc3
+    }
+}
+
+// ---- 3. End-to-end locked-down zero-PROT_EXEC seccomp tab ----
+
+@budget(max_heap_allocs: 0)
+priv fn run_stencil_tab(sock: i64, broker: i64, pool: SlotPool, filter: [u8],
+    mut locals: [u64], mut heap: [u64], mut ctrl: [u64]) needs { Linux } fails { JitError } {
+    pool.drop_inherited()?
+    let _ = check_sys("close", Linux.close(broker))?
+    let slots = CodeSlots.recv(sock)?
+    defer slots.unmap()
+    enter_sandbox(filter)?
+
+    // Prove PROT_EXEC is permanently refused by the kernel inside this tab.
+    let exec_probe = Linux.mmap(4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1)
+    let probe_msg = Message {}
+    probe_msg.words[0] = exec_probe.to_u64()
+    probe_msg.send(sock)?
+
+    // Receive and execute 6 slots: 5 Copy-and-Patch stitched bytecode programs + 1 Lean-certified ELF guest!
+    let r_sum_range = ReadySlot.recv(sock)?
+    let r_sum_heap = ReadySlot.recv(sock)?
+    let r_fib = ReadySlot.recv(sock)?
+    let r_xform = ReadySlot.recv(sock)?
+    let r_fuel = ReadySlot.recv(sock)?
+    let r_elf = ReadySlot.recv(sock)?
+
+    // 1. Sum range 0..1000 and 0..0
+    let reply1 = Message {}
+    locals[1] = 1000
+    ctrl[0] = 10000
+    reply1.words[0] = slots.call_three_slices(r_sum_range,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap), SliceArg.write_u64(mut ctrl))?
+    locals[1] = 0
+    reply1.words[1] = slots.call_three_slices(r_sum_range,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap), SliceArg.write_u64(mut ctrl))?
+
+    // 2. Heap array sum (in-bounds 256 elements + OOB scan of 270 elements!)
+    for i in 0u64..256 { heap[i] = (i + 1) * 3 }
+    locals[0] = 0
+    locals[1] = 256
+    locals[2] = 0
+    ctrl[0] = 10000
+    reply1.words[2] = slots.call_three_slices(r_sum_heap,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap[0..256]), SliceArg.write_u64(mut ctrl))?
+    locals[0] = 0
+    locals[1] = 270 // 14 OOB reads safely yield 0!
+    locals[2] = 0
+    reply1.words[3] = slots.call_three_slices(r_sum_heap,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap[0..256]), SliceArg.write_u64(mut ctrl))?
+
+    // 3. Fibonacci(0), Fibonacci(10), Fibonacci(30), Fibonacci(50)
+    locals[0] = 0
+    reply1.words[4] = slots.call_three_slices(r_fib,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap), SliceArg.write_u64(mut ctrl))?
+    locals[0] = 10
+    reply1.words[5] = slots.call_three_slices(r_fib,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap), SliceArg.write_u64(mut ctrl))?
+    locals[0] = 30
+    reply1.words[6] = slots.call_three_slices(r_fib,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap), SliceArg.write_u64(mut ctrl))?
+    locals[0] = 50
+    reply1.words[7] = slots.call_three_slices(r_fib,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap), SliceArg.write_u64(mut ctrl))?
+    reply1.send(sock)?
+
+    // 4. Heap array transform + bounds checks + fuel exhaustion + mixed Lean ELF guest
+    let reply2 = Message {}
+    for i in 0u64..128 { heap[i] = i * 17 + 5 }
+    locals[1] = 128
+    locals[2] = 0x55aa33cc
+    locals[3] = 2654435761
+    ctrl[0] = 10000
+    reply2.words[0] = slots.call_three_slices(r_xform,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap[0..128]), SliceArg.write_u64(mut ctrl))?
+    reply2.words[1] = heap[0]
+    reply2.words[2] = heap[127]
+
+    // Fuel exhaustion: infinite loop terminates cleanly after 250 steps (and after 0 steps!).
+    ctrl[0] = 250
+    reply2.words[3] = slots.call_three_slices(r_fuel,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap), SliceArg.write_u64(mut ctrl))?
+    ctrl[0] = 0
+    reply2.words[4] = slots.call_three_slices(r_fuel,
+        SliceArg.write_u64(mut locals), SliceArg.write_u64(mut heap), SliceArg.write_u64(mut ctrl))?
+
+    // Full Lean-certified ELF guest (`mix`) running in the exact same zero-PROT_EXEC SlotPool!
+    let mix_code = slots.take(r_elf)?
+    defer mix_code.unmap()
+    reply2.words[5] = mix_code.call_u64_u64(0x123456789abcdef0, 0x0fedcba987654321)
+    reply2.send(sock)?
+}
+
+@timeout(ms: 60000)
+test "a locked-down zero-PROT_EXEC tab runs Copy-and-Patch JIT bytecode and ELF guests in one SlotPool" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let filter = build_zero_exec_filter(TAB_SYSCALLS)
+        let pool = SlotPool.create(8, 65536)?
+        defer SlotPool.close(move pool)
+        let compiler = StencilCompiler.new(65536)
+        let mix_guest = compile_guest("mix", .U64U64)?
+
+        let locals: Vec<u64> = Vec.filled(64, 0u64)
+        let heap: Vec<u64> = Vec.filled(512, 0u64)
+        let ctrl: Vec<u64> = Vec.filled(4, 0u64)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try run_stencil_tab(tab, broker, pool, filter, mut locals, mut heap, mut ctrl)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        pool.send(broker)?
+
+        // Confirm tab is locked down under zero-PROT_EXEC seccomp.
+        let probe = Message.recv(broker)?
+        assert probe.words[0] == (0 - EPERM).to_u64()
+
+        // Publish 5 Copy-and-Patch JIT programs (ZERO CLI spawn!) + 1 Lean-certified ELF via publish_inproc!
+        let ops_sum_range = prog_sum_range(100000)
+        let ops_sum_heap = prog_sum_heap(100000)
+        let ops_fib = prog_fibonacci(100000)
+        let ops_xform = prog_heap_transform(100000)
+        let ops_fuel = prog_fuel_loop(100000, 7, 1)
+
+        compiler.compile_and_publish(mut pool, 0, ops_sum_range)?.send(broker)?
+        pool.compile_and_publish_stitched(1, ops_sum_heap)?.send(broker)?
+        pool.publish_inproc(2, .Stitched(compiler.compile(ops_fib)?))?.send(broker)?
+        compiler.compile_and_publish(mut pool, 3, ops_xform)?.send(broker)?
+        compiler.compile_and_publish(mut pool, 4, ops_fuel)?.send(broker)?
+        pool.publish_inproc(5, .Elf {
+            elf: mix_guest.elf.clone(), cert: mix_guest.cert.clone(), shape: .U64U64, symbol: "mix"
+        })?.send(broker)?
+
+        let reply1 = Message.recv(broker)?
+        let reply2 = Message.recv(broker)?
+        assert wait_child(pid)? == 0
+
+        // Verify every published slot is sealed with all 4 seals and trailing bytes are INT3.
+        for s in 0u64..6 {
+            assert Linux.fcntl(pool.fds[s], F_GET_SEALS, 0).to_u64() & ALL_SEALS == ALL_SEALS
+            let img = slot_contents(pool, s)?
+            assert img.len() == 65536 && img[65535] == STENCIL_INT3
+        }
+        // Unused slots 6..7 remain untouched and full of INT3 traps.
+        assert is_untouched(pool, 6)? && is_untouched(pool, 7)?
+
+        // Verify exact mathematical answers against pure-Blood oracle!
+        assert reply1.words[0] == 499500
+        assert reply1.words[1] == 0
+        let want_hsum = 3 * 256 * 257 / 2
+        assert reply1.words[2] == want_hsum
+        assert reply1.words[3] == want_hsum // 14 OOB reads safely returned 0
+        assert reply1.words[4] == 0
+        assert reply1.words[5] == 55
+        assert reply1.words[6] == 832040
+        assert reply1.words[7] == 12586269025
+
+        // Verify heap transform bit-for-bit against pure-Blood interpreter.
+        let ref_locals: Vec<u64> = Vec.filled(64, 0u64)
+        let ref_heap: Vec<u64> = Vec.filled(128, 0u64)
+        for i in 0u64..128 { ref_heap[i] = i * 17 + 5 }
+        ref_locals[1] = 128
+        ref_locals[2] = 0x55aa33cc
+        ref_locals[3] = 2654435761
+        let want_cksum = interpret_vm_program(ops_xform, mut ref_locals, mut ref_heap, [10000])
+        assert reply2.words[0] == want_cksum
+        assert reply2.words[1] == ref_heap[0]
+        assert reply2.words[2] == ref_heap[127]
+
+        // Verify fuel exhaustion on infinite loop matches interpreter!
+        let ref_l2: Vec<u64> = Vec.filled(64, 0u64)
+        let ref_h2: Vec<u64> = Vec.filled(4, 0u64)
+        let want_fuel_250 = interpret_vm_program(ops_fuel, mut ref_l2, mut ref_h2, [250])
+        let want_fuel_0 = interpret_vm_program(ops_fuel, mut ref_l2, mut ref_h2, [0])
+        assert want_fuel_250 == 1750 // 250 loop body adds (fuel 250..1 -> 250 iterations, exits cleanly at 0!)
+        assert reply2.words[3] == want_fuel_250
+        assert reply2.words[4] == want_fuel_0 && want_fuel_0 == 0
+        assert reply2.words[5] == want_mix(0x123456789abcdef0, 0x0fedcba987654321)
+    }
+}
+
+// ---- 4. Comprehensive negative rejection tests ----
+
+test "tampered bytecode, bad holes, bad targets, overflow, and forged opcodes are rejected before publishing" {
+    provide { std.sys.Host, Linux } {
+        let pool = SlotPool.create(2, 4096)?
+        defer SlotPool.close(move pool)
+        let compiler = StencilCompiler.new(4096)
+        assert is_untouched(pool, 0)? && is_untouched(pool, 1)?
+
+        // 1. Empty program
+        assert (try pool.compile_and_publish_stitched(0, [])) == .Err(.StencilRejected { err: .EmptyProgram })
+
+        // 2. Missing prologue / duplicate prologue
+        assert (try pool.compile_and_publish_stitched(0, [StencilInst.ret_acc()]))
+            == .Err(.StencilRejected { err: .BadEntry })
+        assert (try pool.compile_and_publish_stitched(0, [
+            StencilInst.prologue(10), StencilInst.prologue(10), StencilInst.ret_acc()
+        ])) == .Err(.StencilRejected { err: .BadEntry })
+
+        // 3. Missing terminator
+        assert (try pool.compile_and_publish_stitched(0, [
+            StencilInst.prologue(10), StencilInst.load_const(42)
+        ])) == .Err(.StencilRejected { err: .MissingTerminator })
+
+        // 4. Unknown stencil ID
+        assert (try pool.compile_and_publish_stitched(0, [
+            StencilInst.prologue(10), StencilInst { stencil_id: 99 }, StencilInst.ret_acc()
+        ])) == .Err(.StencilRejected { err: .UnknownStencil { pc: 1, id: 99 } })
+
+        // 5. OOB local slot index across every local-accessing stencil (negative and >= MAX_LOCALS)
+        let local_ops: [u64; 8] = [
+            STENCIL_LOAD_LOCAL, STENCIL_STORE_LOCAL, STENCIL_ADD_I64, STENCIL_SUB_I64,
+            STENCIL_MUL_I64, STENCIL_XOR_I64, STENCIL_CMP_LT_JMP, STENCIL_STORE_HEAP,
+        ]
+        for op_id in local_ops {
+            for bad_slot in [-1i64, STENCIL_MAX_LOCALS.to_i64(), 1000, STENCIL_I32_MAX] {
+                let ops = [
+                    StencilInst.prologue(10),
+                    StencilInst { stencil_id: op_id, imm_val: bad_slot, target_idx: 2 },
+                    StencilInst.ret_acc(),
+                ]
+                assert (try pool.compile_and_publish_stitched(0, ops)) is .Err(.StencilRejected { err: .ImmOutOfRange { .. } })
+            }
+        }
+
+        // 6. OOB fuel charge (0, negative, > MAX_FUEL_CHARGE) and OOB prologue fuel (0, -1) and OOB add_imm
+        for bad_fuel in [-5i64, 0, STENCIL_MAX_FUEL_CHARGE.to_i64() + 1] {
+            assert (try pool.compile_and_publish_stitched(0, [
+                StencilInst.prologue(10),
+                StencilInst.jmp_back_fuel(bad_fuel, 1),
+            ])) is .Err(.StencilRejected { err: .ImmOutOfRange { .. } })
+        }
+        assert (try pool.compile_and_publish_stitched(0, [StencilInst.prologue(0), StencilInst.ret_acc()]))
+            is .Err(.StencilRejected { err: .ImmOutOfRange { .. } })
+        assert (try pool.compile_and_publish_stitched(0, [
+            StencilInst.prologue(10),
+            StencilInst.add_imm(STENCIL_I32_MAX + 1),
+            StencilInst.ret_acc(),
+        ])) is .Err(.StencilRejected { err: .ImmOutOfRange { .. } })
+
+        // 7. Invalid branch target (>= ops.len, targeting prologue 0) and unmetered backward branch
+        assert (try pool.compile_and_publish_stitched(0, [
+            StencilInst.prologue(10),
+            StencilInst.cmp_lt_jmp(0, 9),
+            StencilInst.ret_acc(),
+        ])) == .Err(.StencilRejected { err: .BadBranchTarget { pc: 1, target_idx: 9, prog_len: 3 } })
+        assert (try pool.compile_and_publish_stitched(0, [
+            StencilInst.prologue(10),
+            StencilInst.jmp_back_fuel(1, 0),
+        ])) == .Err(.StencilRejected { err: .BadBranchTarget { pc: 1, target_idx: 0, prog_len: 2 } })
+        assert (try pool.compile_and_publish_stitched(0, [
+            StencilInst.prologue(10),
+            StencilInst.cmp_lt_jmp(0, 1),
+            StencilInst.ret_acc(),
+        ])) == .Err(.StencilRejected { err: .UnmeteredBackwardBranch { pc: 1, target_idx: 1 } })
+
+        // 8. Slot overflow (exceeds 4096-byte slot capacity)
+        let huge: Vec<StencilInst> = [StencilInst.prologue(100)]
+        for _ in 0..200 { huge.push(StencilInst.add_i64(0)) } // 200 * 26 = 5200 > 4096
+        huge.push(StencilInst.ret_acc())
+        assert (try pool.compile_and_publish_stitched(0, huge))
+            is .Err(.StencilRejected { err: .SlotOverflow { .. } })
+
+        // Every single rejected publish left slot 0 untouched and full of INT3!
+        assert is_untouched(pool, 0)? && pool.free_slot() == .Some(0)
+
+        // 9. Tampered catalog: forged non-hole opcode/guard byte rejected across ALL 14 stencils!
+        let ops_ok = prog_sum_heap(100)
+        let base_cat = vm_stencil_catalog()
+        for sid in 0..base_cat.len() {
+            let s = base_cat[sid]
+            for j in 0..s.bytes.len() {
+                if !in_any_hole(s.holes, j) {
+                    let forged = vm_stencil_catalog()
+                    forged[sid].bytes[j] ^= 0x01
+                    assert (try check_and_stitch_certified(forged, ops_ok, 4096))
+                        == .Err(.TamperedCatalog { stencil_id: sid })
+                    break
+                }
+            }
+        }
+        // Forging a syscall (`0x0f 0x05`) into a non-hole byte of RET_ACC is caught!
+        let syscall_cat = vm_stencil_catalog()
+        syscall_cat[STENCIL_RET_ACC].bytes[0] = 0x0f
+        syscall_cat[STENCIL_RET_ACC].bytes[1] = 0x05
+        assert (try check_and_stitch_certified(syscall_cat, ops_ok, 4096))
+            == .Err(.TamperedCatalog { stencil_id: STENCIL_RET_ACC })
+
+        // 10. Structurally invalid catalogs (overlapping holes, hole at offset 0, hole past end, zero-min fuel)
+        let overlap_cat = vm_stencil_catalog()
+        overlap_cat[STENCIL_ADD_I64].holes[1].offset = overlap_cat[STENCIL_ADD_I64].holes[0].offset + 2
+        assert !catalog_valid(overlap_cat)
+        assert (try check_and_stitch(overlap_cat, ops_ok, 4096, 64)) == .Err(.InvalidCatalog)
+
+        let off0_cat = vm_stencil_catalog()
+        off0_cat[STENCIL_ADD_IMM].holes[0].offset = 0
+        assert !catalog_valid(off0_cat)
+        assert (try check_and_stitch(off0_cat, ops_ok, 4096, 64)) == .Err(.InvalidCatalog)
+
+        let oob_hole_cat = vm_stencil_catalog()
+        oob_hole_cat[STENCIL_ADD_IMM].holes[0].offset = 5
+        assert !catalog_valid(oob_hole_cat)
+        assert (try check_and_stitch(oob_hole_cat, ops_ok, 4096, 64)) == .Err(.InvalidCatalog)
+
+        let zero_fuel_cat = vm_stencil_catalog()
+        zero_fuel_cat[STENCIL_JMP_BACK_FUEL].holes[0].min_val = 0
+        zero_fuel_cat[STENCIL_JMP_BACK_FUEL].holes[1].min_val = 0
+        assert !catalog_valid(zero_fuel_cat)
+        assert (try check_and_stitch(zero_fuel_cat, ops_ok, 4096, 64)) == .Err(.InvalidCatalog)
+
+        // 11. Abstract operand-stack underflow, overflow, and CFG join mismatch rejected!
+        let stack_cat: Vec<StencilDef> = [
+            StencilDef {
+                id: 0, name: "PUSH", bytes: [0x90], holes: [],
+                stack_delta: 1, max_stack_need: 0, is_entry: false, is_terminator: false,
+                reads_mem_bounded: true, charges_fuel: false
+            },
+            StencilDef {
+                id: 1, name: "ADD", bytes: [0x90], holes: [],
+                stack_delta: -1, max_stack_need: 2, is_entry: false, is_terminator: false,
+                reads_mem_bounded: true, charges_fuel: false
+            },
+            StencilDef {
+                id: 2, name: "HALT", bytes: [0xc3], holes: [],
+                stack_delta: 0, max_stack_need: 1, is_entry: false, is_terminator: true,
+                reads_mem_bounded: true, charges_fuel: false
+            },
+            StencilDef {
+                id: 3, name: "BR", bytes: [0xe9, 0, 0, 0, 0],
+                holes: [PatchHole { offset: 1, width: 4, kind: .Rel32Target, min_val: STENCIL_I32_MIN, max_val: STENCIL_I32_MAX, arg_slot: 1 }],
+                stack_delta: 0, max_stack_need: 0, is_entry: false, is_terminator: false,
+                reads_mem_bounded: true, charges_fuel: false
+            },
+        ]
+        assert catalog_valid(stack_cat)
+        assert (try check_and_stitch(stack_cat, [
+            StencilInst { stencil_id: 0 }, StencilInst { stencil_id: 0 },
+            StencilInst { stencil_id: 1 }, StencilInst { stencil_id: 2 }
+        ], 4096, 4)).is_ok()
+        // Underflow at ADD (depth=1 < need=2)
+        assert (try check_and_stitch(stack_cat, [
+            StencilInst { stencil_id: 0 }, StencilInst { stencil_id: 1 }, StencilInst { stencil_id: 2 }
+        ], 4096, 4)) == .Err(.StackViolation { pc: 1 })
+        // Overflow past max_stack_slots=2
+        assert (try check_and_stitch(stack_cat, [
+            StencilInst { stencil_id: 0 }, StencilInst { stencil_id: 0 },
+            StencilInst { stencil_id: 0 }, StencilInst { stencil_id: 2 }
+        ], 4096, 2)) == .Err(.StackViolation { pc: 2 })
+        // CFG branch target depth mismatch (BR at depth 0 jumps to HALT at depth 1)
+        assert (try check_and_stitch(stack_cat, [
+            StencilInst { stencil_id: 3, target_idx: 2 },
+            StencilInst { stencil_id: 0 },
+            StencilInst { stencil_id: 2 }
+        ], 4096, 4)) == .Err(.StackViolation { pc: 0 })
+
+        // 12. Valid publish still succeeds on slot 0, and reusing slot 0 or OOB slot fails cleanly.
+        let ready = compiler.compile_and_publish(mut pool, 0, ops_ok)?
+        assert ready == ReadySlot { slot: 0, entry_offset: 0, shape: vm_call_shape() }
+        assert (try compiler.compile_and_publish(mut pool, 0, ops_ok)) == .Err(.SlotUsed { slot: 0 })
+        assert (try compiler.compile_and_publish(mut pool, 2, ops_ok)) == .Err(.NoSuchSlot { slot: 2 })
+    }
+}
+
+// ---- 5. Bit-exact parity between pure-Blood interpreter and Copy-and-Patch JIT ----
+
+priv fn run_jit_in_slot(pool_slot: StitchedProgram, mut locals: [u64], mut heap: [u64], mut ctrl: [u64])
+    -> u64 needs { Linux } fails { JitError } {
+    let fd = check_sys("memfd_create", Linux.memfd_create(c"stencil_parity", MFD_CLOEXEC | MFD_ALLOW_SEALING))?.to_i64()
+    defer Linux.close(fd)
+    let page = pool_slot.bytes().to_vec()
+    page.resize_u8(4096, STENCIL_INT3)
+    write_and_seal(fd, page)?
+    let base = check_sys("mmap", Linux.mmap(4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd))?
+    defer Linux.munmap(base, 4096)
+    let code = MappedCode { base, size: 4096, entry: base, shape: vm_call_shape() }
+    let ans = code.call_three_slices(
+        SliceArg.write_u64(mut locals),
+        SliceArg.write_u64(mut heap),
+        SliceArg.write_u64(mut ctrl))
+    // Keep MappedCode clean without double-unmap; `defer Linux.munmap` unmaps `base`.
+    let MappedCode { .. } = move code
+    ans
+}
+
+priv fn assert_parity(ops: [StencilInst], init_locals: [u64], init_heap: [u64], init_ctrl: [u64])
+    needs { Linux } fails { JitError } {
+    let stitched = match try compile_vm_program(ops, 4096) {
+        .Ok(p) => p
+        .Err(err) => fail .StencilRejected { err }
+    }
+    assert verify_stitched_immutable(vm_stencil_catalog(), ops, stitched)
+
+    let jl = init_locals.to_vec()
+    let jh = init_heap.to_vec()
+    let jc = init_ctrl.to_vec()
+    let jit_ans = run_jit_in_slot(stitched, mut jl, mut jh, mut jc)?
+
+    let il = init_locals.to_vec()
+    let ih = init_heap.to_vec()
+    let interp_ans = interpret_vm_program(ops, mut il, mut ih, init_ctrl)
+
+    assert jit_ans == interp_ans
+    assert jl == il
+    assert jh == ih
+}
+
+@timeout(ms: 60000)
+test "Copy-and-Patch JIT matches pure-Blood interpreter bit-for-bit across 24 programs and edge inputs" {
+    provide { Linux } {
+        // 1-4. Arithmetic mix with 64-bit constants, negative deltas, wrapping overflow, and short locals!
+        assert_parity(prog_arith_mix(100, 0x123456789abcdef0, 42), [10, 20, 5, 7, 0, 0, 0, 0], [0], [100])?
+        assert_parity(prog_arith_mix(100, STENCIL_I64_MIN, -1000000), [std.u64.MAX, 1, 2, 3, 0, 0, 0, 0], [0], [100])?
+        assert_parity(prog_arith_mix(100, STENCIL_I64_MAX, STENCIL_I32_MIN), [0, 0, 1, std.u64.MAX, 0, 0, 0, 0], [0], [100])?
+        assert_parity(prog_arith_mix(100, -1, 1), [99, 11], [], [])? // short locals (len 2) + empty heap + empty ctrl!
+
+        // 5-9. Sum range: 0, 1, 17, 500, and fuel exhaustion mid-loop!
+        let sr = prog_sum_range(50)
+        for n in [0u64, 1, 17, 500] {
+            assert_parity(sr, [0, n, 0, 0], [0], [1000])?
+        }
+        assert_parity(sr, [0, 500, 0, 0], [0], [])? // empty ctrl uses PROLOGUE default fuel = 50!
+
+        // 10-14. Heap sum: empty heap, exact heap, OOB reads, fuel cutoffs (0, 1, 5)!
+        let sh = prog_sum_heap(1000)
+        assert_parity(sh, [0, 5, 0, 0], [], [100])?
+        assert_parity(sh, [0, 8, 0, 0], [10, 20, 30, 40, 50, 60, 70, 80], [100])?
+        assert_parity(sh, [0, 12, 0, 0], [10, 20, 30, 40], [100])? // OOB heap reads
+        assert_parity(sh, [0, 8, 0, 0], [1, 2, 3, 4, 5, 6, 7, 8], [0])?
+        assert_parity(sh, [0, 8, 0, 0], [1, 2, 3, 4, 5, 6, 7, 8], [3])?
+
+        // 15-18. Fibonacci: 0, 1, 2, 40, and truncated fuel!
+        let fib = prog_fibonacci(1000)
+        for (n, fuel) in [(0u64, 10u64), (1, 10), (2, 10), (40, 100), (40, 7)] {
+            assert_parity(fib, [n, 0, 0, 0, 0, 0], [0], [fuel])?
+        }
+
+        // 19-22. Heap transform with wrapping 64-bit mul + OOB store_heap guards!
+        let xf = prog_heap_transform(1000)
+        assert_parity(xf, [0, 16, 0xdeadbeef, 6364136223846793005, 0],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], [100])?
+        assert_parity(xf, [0, 20, 0x1234, 99, 0], [7, 8, 9], [100])? // OOB store_heap & load_heap!
+        assert_parity(xf, [0, 4, 0, 1, 0], [], [100])? // empty heap!
+        assert_parity(xf, [0], [1, 2, 3], [100])? // tiny locals (len 1)!
+
+        // 23-24. Fuel-metered infinite loops with non-unit fuel charges (3 and 7) and empty ctrl!
+        assert_parity(prog_fuel_loop(20, 13, 3), [0], [0], [])?
+        assert_parity(prog_fuel_loop(100, -5, 7), [0], [0], [50])?
+    }
+}
+
+// ---- 6. Measured microsecond compile/publish latency & zero-PROT_EXEC speedup benchmark ----
+
+@budget(max_heap_allocs: 0)
+priv fn run_bench_tab(sock: i64, broker: i64, pool: SlotPool, filter: [u8],
+    mut locals: [u64], mut heap: [u64], mut ctrl: [u64], rounds: u64) needs { Linux } fails { JitError } {
+    pool.drop_inherited()?
+    let _ = check_sys("close", Linux.close(broker))?
+    let slots = CodeSlots.recv(sock)?
+    defer slots.unmap()
+    enter_sandbox(filter)?
+
+    let ready = ReadySlot.recv(sock)?
+    let code = slots.take(ready)?
+    defer code.unmap()
+
+    // Signal ready to start timed execution loop inside the zero-PROT_EXEC sandbox.
+    let ack = Message {}
+    ack.send(sock)?
+    let _ = Message.recv(sock)?
+
+    let total: u64 = 0
+    for _ in 0..rounds {
+        locals[0] = 0
+        locals[1] = heap.len()
+        locals[2] = 0
+        ctrl[0] = heap.len() + 16
+        total += code.call_three_slices(
+            SliceArg.write_u64(mut locals),
+            SliceArg.write_u64(mut heap),
+            SliceArg.write_u64(mut ctrl))
+    }
+    let done = Message {}
+    done.words[0] = total
+    done.send(sock)?
+}
+
+@timeout(ms: 60000)
+test "benchmark Copy-and-Patch compile/publish latency (us) and zero-PROT_EXEC execution speedup" {
+    provide { std.sys.Host, Linux } {
+        let ops = prog_sum_heap(100000)
+        let compiler = StencilCompiler.new(65536)
+
+        // Warmup
+        let _ = compiler.compile(ops)?
+
+        // (a1) Pure Copy-and-Patch compile + validate + stitch latency over 1000 runs.
+        // Vary the prologue default-fuel immediate each run and fold patched bytes so -O3 cannot hoist.
+        let compile_runs: u64 = 1000
+        let t_compile = std.time.Timer.start()
+        let total_code_bytes: u64 = 0
+        let byte_sink: u64 = 0
+        for r in 0..compile_runs {
+            ops[0].imm_val = (100000 + r).to_i64()
+            let stitched = compiler.compile(ops)?
+            total_code_bytes += stitched.total_bytes
+            byte_sink ^= stitched.bytes()[2].to_u64() ^ stitched.bytes()[stitched.total_bytes - 1].to_u64()
+        }
+        let compile_ns = t_compile.elapsed_ns()
+        assert total_code_bytes == 278 * compile_runs && byte_sink != std.u64.MAX
+        ops[0].imm_val = 100000
+
+        // (a2) End-to-end compile + validate + stitch + pwrite64 + 4-seal publish into 4 KiB SlotPool slots.
+        let pub_slots: u64 = 64
+        let pub_pool = SlotPool.create(pub_slots, 4096)?
+        defer SlotPool.close(move pub_pool)
+        let t_pub = std.time.Timer.start()
+        for s in 0..pub_slots {
+            ops[0].imm_val = (100000 + s).to_i64()
+            let ready = compiler.compile_and_publish(mut pub_pool, s, ops)?
+            assert ready.slot == s
+        }
+        let pub_ns = t_pub.elapsed_ns()
+        ops[0].imm_val = 100000
+
+        // (b) Tight array-sum loop speedup: pure-Blood interpreter vs Copy-and-Patch JIT in zero-PROT_EXEC tab!
+        let n_elems: u64 = 4096
+        let rounds: u64 = 200 // 819,200 loop iterations
+        let locals: Vec<u64> = Vec.filled(16, 0u64)
+        let heap: Vec<u64> = Vec.filled(n_elems, 0u64)
+        for i in 0..n_elems { heap[i] = (i * 1315423911 + 17) & 0xffff }
+        let ctrl: Vec<u64> = [n_elems + 16]
+
+        // Interpreter timing
+        let interp_locals = locals.clone()
+        let interp_heap = heap.clone()
+        let t_interp = std.time.Timer.start()
+        let interp_total: u64 = 0
+        for _ in 0..rounds {
+            interp_locals[0] = 0
+            interp_locals[1] = n_elems
+            interp_locals[2] = 0
+            interp_total += interpret_vm_program(ops, mut interp_locals, mut interp_heap, ctrl)
+        }
+        let interp_ns = t_interp.elapsed_ns()
+
+        // Live zero-PROT_EXEC seccomp tab timing
+        let filter = build_zero_exec_filter(TAB_SYSCALLS)
+        let bench_pool = SlotPool.create(1, 65536)?
+        defer SlotPool.close(move bench_pool)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try run_bench_tab(tab, broker, bench_pool, filter, mut locals, mut heap, mut ctrl, rounds)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        bench_pool.send(broker)?
+        compiler.compile_and_publish(mut bench_pool, 0, ops)?.send(broker)?
+        let _ = Message.recv(broker)? // tab is locked down and ready
+
+        let go = Message {}
+        let t_jit = std.time.Timer.start()
+        go.send(broker)?
+        let jit_reply = Message.recv(broker)?
+        let jit_ns = t_jit.elapsed_ns()
+        assert wait_child(pid)? == 0
+
+        assert jit_reply.words[0] == interp_total && interp_total > 0
+
+        let compile_us_x10 = (compile_ns * 10) / (compile_runs * 1000)
+        let pub_us_x10 = (pub_ns * 10) / (pub_slots * 1000)
+        let jit_us = jit_ns / 1000
+        let interp_us = interp_ns / 1000
+        let speedup_x10 = if jit_ns == 0 { 0 } else { (interp_ns * 10) / jit_ns }
+        std.sys.Stdio.eprintln("[stencil-jit bench] compile=${compile_us_x10 / 10}.${compile_us_x10 % 10}us compile+publish(4-seals)=${pub_us_x10 / 10}.${pub_us_x10 % 10}us interp=${interp_us}us jit(zero-PROT_EXEC)=${jit_us}us speedup=${speedup_x10 / 10}.${speedup_x10 % 10}x (819200 iters, exact sum=$interp_total)")
+        assert speedup_x10 >= 15 // Copy-and-Patch JIT must comfortably beat interpreter
+    }
+}

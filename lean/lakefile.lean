@@ -113,3 +113,10 @@ lean_lib IoRingAudit where
 
 lean_exe «mw-gen-iouring» where
   root := `MallowCert.ExportIoRingBlood
+
+@[default_target]
+lean_lib StencilAudit where
+  roots := #[`MallowCert.Core.StencilAudit]
+
+lean_exe «mw-gen-stencil» where
+  root := `MallowCert.ExportStencilBlood

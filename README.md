@@ -2,7 +2,7 @@
 
 **Keep your app. Give your agent one hot loop.**
 
-You pick the instructions. Lean 4 checks the machine code. Your tests check the answers. The stopwatch decides what stays.
+You pick the instructions. We check that the machine code is safe (and Lean 4 checks our work). Your tests check the answers. The stopwatch decides what stays.
 
 **Every time we prove another construct safe, you get to do something a little more unreasonable.**
 
@@ -12,7 +12,7 @@ Give your agent a workload you can time and this prompt.
 
 > Read [`skills/mallow/SKILL.md`](skills/mallow/SKILL.md) and [`skills/benchmax/SKILL.md`](skills/benchmax/SKILL.md) in [https://github.com/futurepaul/mallow](https://github.com/futurepaul/mallow). Profile my app. Benchmax one hot loop in Mallow. Keep the fallback. Require `--deny-unsafe`, identical output and a faster app.
 
-Put the [**prebuilt v0.1.0 binary from GitHub Releases**](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) on `PATH`. The compiled Lean 4 checker runs inside `mallow`. No Lean install, no Homebrew, no source build.
+Put the [**prebuilt v0.1.0 binary from GitHub Releases**](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) on `PATH`. The compiled checker runs inside `mallow`—you never write or install Lean, and no Homebrew or source build is needed.
 
 - **Linux x86-64** needs glibc ≥ 2.36 and `libgmp.so.10`.
 - The **macOS 15+ ARM64** (Apple Silicon) archive includes [replaceable GMP](THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases).

@@ -18,6 +18,7 @@ priv struct ArmObject {
     symbols: Vec<ElfSymbol>
     indices: Map<str, u32>
     fixes: Vec<ArmFix>
+    tail_branches: Vec<(u64, str)> = []
     // Declaration coordinates and placed alignment survive the safe-to-mixed handoff without copying table bytes.
     tables: Map<u64, Vec<(u64, u64, u32)>> = Map.new()
     data_names: Map<str, str> = Map.new()
@@ -94,6 +95,12 @@ priv fn arm_scopes(source: mallow.verify.SourcePolicy, reached: Vec<Set<str>>) -
         let _ = scopes[mi].bodies.insert(pr.name.clone())
         for gid in pr.globals { let _ = scopes[mi].globals.insert(gid) }
         for name in pr.calls {
+            let dest = locals[mi].get_cloned(name) ?? exports.get_cloned(name) ?? source.procs.len()
+            require_encoding(dest < source.procs.len(), "unbounded ARM64 call graph")?
+            scopes[mi].calls.insert(name.clone(), arm_name(source.procs[dest].module, name))
+            work.push(dest)
+        }
+        for name in pr.tail_calls {
             let dest = locals[mi].get_cloned(name) ?? exports.get_cloned(name) ?? source.procs.len()
             require_encoding(dest < source.procs.len(), "unbounded ARM64 call graph")?
             scopes[mi].calls.insert(name.clone(), arm_name(source.procs[dest].module, name))
@@ -198,6 +205,19 @@ priv fn arm_parts(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.Ir
                 "bounded ARM64 procedure '${pr.name}' cannot contain trapping checks")?
         }
         cfg_proc(mut obj.cfg, ir.index, pr, arm_name(mi, pr.name), code, scope, mi)?
+        for pc in code.tail_branches.keys_view() {
+            if code.tail_branches.get_cloned(pc) is .Some(raw_sym) {
+                let target_sym = if scope is .Some(sc) {
+                    let .Some(dest) = sc.calls.get_cloned(raw_sym) else {
+                        fail ElfEmitError { message: "undeclared ARM64 tail-call '$raw_sym'" }
+                    }
+                    dest
+                } else {
+                    arm_name(mi, raw_sym)
+                }
+                obj.tail_branches.push((value + pc * 4, move target_sym))
+            }
+        }
         arm_append(mut obj, code.link()?)?
         require_encoding(obj.text.len() <= 2147483647, "A64 text too large")?
         defs.push(ElfSymbol { name: arm_name(mi, pr.name), exported: mi == 0 && pr.is_export, section: 1, value, size: obj.text.len() - value })
@@ -218,6 +238,31 @@ priv fn arm_parts(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.Ir
 priv fn arm_finish(mut obj: ArmObject, defs: Vec<ElfSymbol>) fails { ElfEmitError } {
     for sym in defs { if !sym.exported { arm_symbol(mut obj, sym)? } }
     for sym in defs { if sym.exported { arm_symbol(mut obj, sym)? } }
+    if !obj.tail_branches.is_empty() {
+        let patched = std.bytes.Bytes.into_vec(move obj.text)
+        obj.text = std.bytes.Bytes.new()
+        for tb in obj.tail_branches {
+            let off = tb.0
+            let name = tb.1
+            let .Some(idx) = obj.indices.get_cloned(name) else {
+                fail ElfEmitError { message: "unknown A64 tail-call target '$name'" }
+            }
+            let sym = obj.symbols[idx.to_u64()]
+            require_encoding(sym.section == 1 && (off % 4) == 0 && (sym.value % 4) == 0,
+                "invalid A64 tail-call target '$name'")?
+            let d = (sym.value.to_i64() - off.to_i64()) / 4
+            let insn = mallow.isa.Arm64Insn.B { delta: arm64_delta(d, 26)? }
+            let .Some(word) = insn.encode() else {
+                fail ElfEmitError { message: "failed to encode A64 tail-call branch to '$name'" }
+            }
+            for j in 0..4u64 {
+                patched[off + j] = (word >> (8 * j.to_u32())).to_u8()
+            }
+        }
+        let rebuilt = std.bytes.Bytes.new()
+        rebuilt.push_bytes(patched.view_of())
+        obj.text = move rebuilt
+    }
     for fix in obj.fixes {
         if obj.indices.get_cloned(fix.name) is .Some(i) {
             let section = obj.symbols[i.to_u64()].section
@@ -646,6 +691,10 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
             for k in 0..sp.calls.len() {
                 let name = sp.calls[k].clone()
                 sp.calls[k] = sc.calls.get_cloned(name) ?? name.clone()
+            }
+            for k in 0..sp.tail_calls.len() {
+                let name = sp.tail_calls[k].clone()
+                sp.tail_calls[k] = sc.calls.get_cloned(name) ?? name.clone()
             }
             regs.push(pr.fuel_reg() ?? mallow.verify.A6P1_ABSENT)
             policy.procs.push(move sp)

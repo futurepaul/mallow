@@ -870,6 +870,7 @@ priv fn validate_workspace_contracts(
 
     let total_nodes = node_keys.len()
     let adj: Vec<Vec<u64>> = Vec.filled(total_nodes, [])
+    let tail_adj: Vec<Vec<u64>> = Vec.filled(total_nodes, [])
     let has_ext_call: Vec<bool> = Vec.filled(total_nodes, false)
 
     for mi in 0..n_mods {
@@ -890,12 +891,21 @@ priv fn validate_workspace_contracts(
                     } else if !is_math_intrinsic(callee) {
                         has_ext_call[src_nid] = true
                     }
+                } else if op is .TailCallTable { default_proc, targets, .. } {
+                    if local_lookup[mi].get_cloned(default_proc) is .Some(dst_nid) && !tail_adj[src_nid].contains(dst_nid) {
+                        tail_adj[src_nid].push(dst_nid)
+                    }
+                    for tgt in targets {
+                        if local_lookup[mi].get_cloned(tgt) is .Some(dst_nid) && !tail_adj[src_nid].contains(dst_nid) {
+                            tail_adj[src_nid].push(dst_nid)
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 4. Cross-module 3-color DFS cycle check (`E0356`) + callee-first topological order
+    // 4. Cross-module 3-color DFS cycle check (`E0356`) on non-tail edges + mixed-cycle check
     let color: Vec<u8> = Vec.filled(total_nodes, 0u8)
     let order: Vec<u64> = []
     let found_cycle = false
@@ -913,36 +923,65 @@ priv fn validate_workspace_contracts(
             }
         }
     }
+    if !found_cycle {
+        for u in 0..total_nodes {
+            if found_cycle { break }
+            for v in adj[u] {
+                if graph_reaches(total_nodes, adj, tail_adj, v, u) {
+                    found_cycle = true
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0356",
+                        node_spans[u],
+                        "cross-module call graph cycle involving '${node_names[u]}' is forbidden",
+                        "Mallow forbids cycles containing non-tail calls to guarantee static stack bounds"
+                    ))
+                    break
+                }
+            }
+        }
+    }
     if found_cycle {
         return 0
     }
 
-    // 5. Exact bottom-up workspace `max_stack_bytes` across safe procs
+    // 5. Exact workspace `max_stack_bytes` across safe procs via monotone fixed-point
     let total_stack: Vec<u32> = Vec.filled(total_nodes, 0u32)
-    let max_stack: u32 = 0
-    for u in order {
+    for u in 0..total_nodes {
         let ret_cost: u32 = match node_target[u] {
             .X86_64 => 8
             .Arm64 => 16
             .Wasm32 | .Ptx | .Spirv | .Metal | .Wgsl => 0
         }
-        let loc = node_local_stack[u]
-        let worst = loc
-        for v in adj[u] {
-            let needed = loc + ret_cost + total_stack[v]
-            if needed > worst {
-                worst = needed
+        total_stack[u] = if has_ext_call[u] { node_local_stack[u] + ret_cost } else { node_local_stack[u] }
+    }
+    for _ in 0..(total_nodes + 1) {
+        let changed = false
+        for u in 0..total_nodes {
+            let ret_cost: u32 = match node_target[u] {
+                .X86_64 => 8
+                .Arm64 => 16
+                .Wasm32 | .Ptx | .Spirv | .Metal | .Wgsl => 0
+            }
+            let loc = node_local_stack[u]
+            let worst = total_stack[u]
+            for v in adj[u] {
+                let needed = loc + ret_cost + total_stack[v]
+                if needed > worst { worst = needed }
+            }
+            for v in tail_adj[u] {
+                if total_stack[v] > worst { worst = total_stack[v] }
+            }
+            if worst > total_stack[u] {
+                total_stack[u] = worst
+                changed = true
             }
         }
-        if has_ext_call[u] {
-            let needed = loc + ret_cost
-            if needed > worst {
-                worst = needed
-            }
-        }
-        total_stack[u] = worst
-        if node_is_safe[u] && worst > max_stack {
-            max_stack = worst
+        if !changed { break }
+    }
+    let max_stack: u32 = 0
+    for u in 0..total_nodes {
+        if node_is_safe[u] && total_stack[u] > max_stack {
+            max_stack = total_stack[u]
         }
     }
     max_stack
@@ -1726,6 +1765,9 @@ priv fn shift_stmt(st: mallow.syntax.Stmt, e_off: u32, s_off: u32, t_off: u32) -
             var: var.clone(), start: shift_eid(start, e_off), end: shift_eid(end, e_off), inclusive, body: shift_sids(body, s_off)
         }
         .Return { value } => .Return { value: shift_opt_eid(value, e_off) }
+        .TailCallTable { table, index, default_proc, args } => .TailCallTable {
+            table: table.clone(), index: shift_eid(index, e_off), default_proc: default_proc.clone(), args: shift_eids(args, e_off)
+        }
         .ComptimeIf { cond, then_body, else_body } => .ComptimeIf {
             cond: shift_eid(cond, e_off), then_body: shift_sids(then_body, s_off), else_body: shift_sids(else_body, s_off)
         }

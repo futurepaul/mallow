@@ -36,6 +36,8 @@ priv struct WasmProcCtx {
     roots: Map<u32, u32>
     locals: Vec<WasmLocalSlot>
     extra_locals: Vec<mallow.isa.WasmValType>
+    tail_bases: Map<(str, str), u32>
+    tail_index: u32
     pc_local: u32
     fp_local: u32
     fuel: Option<u32>
@@ -99,6 +101,8 @@ priv struct WasmData {
 /// `calls[m]` resolves a callee name used inside module `m`; `data_ids[m]`
 /// maps that module's global ids to `data`.
 priv struct WasmLink {
+    table: Vec<u32> = []
+    bases: Vec<Map<(str, str), u32>> = []
     funcs: Vec<WasmFunc>
     calls: Vec<Map<str, u32>>
     data: Vec<WasmData>
@@ -146,8 +150,15 @@ priv fn wasm_link(modules: Vec<mallow.ir.IrModule>) -> Result<WasmLink, str> {
     let i: u64 = 0
     while i < funcs.len() {
         let mi = funcs[i].module
-        for op in funcs[i].pr.ops.clone() {
-            let .Call { callee, .. } = op else { continue }
+        let callees: Vec<str> = []
+        for op in funcs[i].pr.ops {
+            if op is .Call { callee, .. } { callees.push(callee.clone()) }
+            if op is .TailCallTable { default_proc, targets, .. } {
+                callees.push(default_proc.clone())
+                for name in targets { callees.push(name.clone()) }
+            }
+        }
+        for callee in callees {
             if calls[mi].contains(callee) { continue }
             let key = if locals[mi].get_cloned(callee) is .Some(pi) {
                 (mi, pi)
@@ -164,6 +175,41 @@ priv fn wasm_link(modules: Vec<mallow.ir.IrModule>) -> Result<WasmLink, str> {
         i += 1
     }
     .Ok(WasmLink { funcs, calls, data: [], data_ids: [] })
+}
+
+// A slice is the resolved target vector followed by its default. Distinct
+// source modules may reuse names, so deduplicate only after resolving IDs.
+priv fn wasm_place_tables(mut link: WasmLink) -> Result<(), str> {
+    link.bases = Vec.filled(link.calls.len(), Map.new())
+    let slices: Vec<(Vec<u32>, u32)> = []
+    for f in link.funcs {
+        let mi = f.module
+        for op in f.pr.ops {
+            let .TailCallTable { table, default_proc, targets, .. } = op else { continue }
+            let key = (table.clone(), default_proc.clone())
+            if link.bases[mi].contains(key) { continue }
+            let ids: Vec<u32> = []
+            let names = targets.clone()
+            names.push(default_proc.clone())
+            for name in names {
+                let .Some(id) = link.calls[mi].get_cloned(name) else {
+                    return .Err("unresolved wasm32 table target '$name'")
+                }
+                ids.push(id)
+            }
+            let base = link.table.len().to_u32()
+            for pair in slices {
+                if pair.0 == ids { base = pair.1; break }
+            }
+            if base.to_u64() == link.table.len() {
+                if link.table.len() + ids.len() > 16384 { return .Err("wasm32 table exceeds 16384 entries") }
+                for id in ids { link.table.push(id) }
+                slices.push((move ids, base))
+            }
+            link.bases[mi].insert(move key, base)
+        }
+    }
+    .Ok(())
 }
 
 priv struct WasmPlannedData {
@@ -278,6 +324,8 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
         .Err(reason) => return .Err(reason)
     }
 
+    if wasm_place_tables(mut link) is .Err(reason) { return .Err(reason) }
+
     // Place `.rodata`/`.bss` tables in linear memory starting at address 1024 (16B aligned).
     // Reserve at least the first 64 KiB page (or past all static data) as shadow-stack floor (`stack_limit`).
     let source = mallow.verify.extract_source_policy(modules[0])
@@ -362,6 +410,13 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
         if protected_count != secret.len() { return .Err("unknown wasm32 secret export") }
         if used != shared.len() { return .Err("unknown wasm32 volatile export") }
     }
+    let entries: Vec<u8> = []
+    if !link.table.is_empty() {
+        write_uleb128(mut entries, link.table.len().to_u32())
+        for id in link.table { write_uleb128(mut entries, id) }
+        policy[mallow.verify.WASM_POLICY_MAGIC.len()] |= mallow.verify.WASM_POLICY_TABLE
+        policy.append_copy(entries)
+    }
     let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
 
     // Section 1: Type section
@@ -379,6 +434,12 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
         write_uleb128(mut func_sec, i.to_u32())
     }
     write_wasm_section(mut out, mallow.isa.WASM_SECTION_FUNCTION, func_sec)
+
+    if !link.table.is_empty() {
+        let table_sec: Vec<u8> = [1, mallow.isa.WASM_FUNCREF, 1]
+        for _ in 0..2u64 { write_uleb128(mut table_sec, link.table.len().to_u32()) }
+        write_wasm_section(mut out, mallow.isa.WASM_SECTION_TABLE, table_sec)
+    }
 
     // Section 5: Memory section (1 linear memory, min 16 pages = 1 MiB)
     let mem_sec: Vec<u8> = []
@@ -419,6 +480,12 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
     }
     write_wasm_section(mut out, mallow.isa.WASM_SECTION_EXPORT, exp_sec)
 
+    if !link.table.is_empty() {
+        let element: Vec<u8> = [1, 0, mallow.isa.WASM_I32_CONST, 0, mallow.isa.WASM_END]
+        element.append_move(move entries)
+        write_wasm_section(mut out, mallow.isa.WASM_SECTION_ELEMENT, element)
+    }
+
     // Section 10: Code section
     let elisions: Vec<Map<str, Set<u64>>> = []
     let global_addrs: Vec<Map<u32, u32>> = []
@@ -439,7 +506,7 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
         let pr = f.pr
         let mi = f.module
         let elided = elisions[mi].get_cloned(pr.name) ?? Set.new()
-        let body = match emit_wasm_proc_body(modules[mi].index, pr, link.calls[mi], global_addrs[mi],
+        let body = match emit_wasm_proc_body(modules[mi].index, pr, link.calls[mi], link.bases[mi], global_addrs[mi],
             stack_limit, elided, mi, helpers[mi].contains(pr.name), mut cfg) {
             .Ok(bytes) => bytes
             .Err(reason) => return .Err("wasm32 emit (${pr.name}): $reason")
@@ -475,6 +542,7 @@ priv fn emit_wasm_proc_body(
     idx: mallow.ir.ModuleIndex,
     pr: mallow.ir.IrProc,
     proc_indices: Map<str, u32>,
+    tail_bases: Map<(str, str), u32>,
     global_addrs: Map<u32, u32>,
     stack_limit: u32,
     elided: Set<u64>,
@@ -540,6 +608,13 @@ priv fn emit_wasm_proc_body(
         || pr.ops.any({ op => op is .IoSubmit { .. } | .IoReclaim { .. } })) {
         return .Err("bounded requires safe procedures without I/O, requires or ensures")
     }
+    // The meter must stay immediately below fp. Argument values already
+    // occupy typed SSA locals, including the immutable handle pairs.
+    let tail_index = next_local
+    if pr.fuel_reg().is_some() && pr.ops.any({ op => op is .TailCallTable { .. } }) {
+        extra_locals.push(.I32)
+        next_local += 1
+    }
     if pr.fuel_reg().is_some() {
         fuel = .Some(next_local)
         next_local += 1
@@ -587,6 +662,8 @@ priv fn emit_wasm_proc_body(
         stack_limit
         locals
         extra_locals
+        tail_bases: tail_bases.clone()
+        tail_index
         pc_local
         fp_local
         fuel
@@ -1149,15 +1226,7 @@ priv fn emit_wasm_bounded(mut ctx: WasmProcCtx, elided: Set<u64>) {
             if !loops { break }
             let .Some(counter) = ctx.fuel else { ctx.error = "bounded helper contains a loop"; return }
             ctx.body.push(mallow.isa.WASM_LOOP); ctx.body.push(mallow.isa.WASM_EMPTY_BLOCK)
-            wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, counter)
-            ctx.body.push(mallow.isa.WASM_I64_EQZ)
-            ctx.body.push(mallow.isa.WASM_IF); ctx.body.push(mallow.isa.WASM_EMPTY_BLOCK)
-            wasm_zero_return(mut ctx, true)
-            ctx.body.push(mallow.isa.WASM_END)
-            wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, counter)
-            wasm_word_const(mut ctx, true, 1)
-            ctx.body.push(mallow.isa.WASM_I64_SUB)
-            wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, counter)
+            wasm_debit(mut ctx, counter)
         }
         for bi in order {
             if !repeat_pass && mallow.ir.wasm_iteration(ctx.pr.blocks[bi].label) { continue }
@@ -1243,15 +1312,7 @@ priv fn emit_wasm_block_edges(mut ctx: WasmProcCtx, bi: u64, repeat_pass: bool =
             ctx.body.push(mallow.isa.WASM_BLOCK)
             ctx.body.push(mallow.isa.WASM_EMPTY_BLOCK)
         }
-        // Push clamped i32 matching Wasm/CfgTv.lean:switchPlan:
-        // select(i32.wrap_i64(idx), i32.const N, i64.lt_u(idx, i64.const N))
-        emit_wasm_get_as(mut ctx, iv, .I64, false)
-        ctx.body.push(mallow.isa.WASM_I32_WRAP_I64)
-        write_i32_const(mut ctx.body, n.to_i32())
-        emit_wasm_get_as(mut ctx, iv, .I64, false)
-        wasm_word_const(mut ctx, true, n)
-        ctx.body.push(mallow.isa.WASM_I64_LT_U)
-        ctx.body.push(mallow.isa.WASM_SELECT)
+        wasm_clamp_index(mut ctx, iv, n)
         ctx.body.push(mallow.isa.WASM_BR_TABLE)
         write_uleb128(mut ctx.body, n.to_u32())
         for d in slot_depths { write_uleb128(mut ctx.body, d) }
@@ -1431,6 +1492,66 @@ priv fn emit_wasm_bswap(mut ctx: WasmProcCtx, src: u32, dst: WasmLocalSlot, bits
     }
     wasm_word_const(mut ctx, wide, if wide { 32 } else { 16 })
     ctx.body.push(if wide { mallow.isa.WASM_I64_ROTL } else { mallow.isa.WASM_I32_ROTL }) // rotl by half the width
+}
+
+priv fn wasm_debit(mut ctx: WasmProcCtx, counter: u32) {
+    wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, counter)
+    ctx.body.push(mallow.isa.WASM_I64_EQZ)
+    ctx.body.push(mallow.isa.WASM_IF); ctx.body.push(mallow.isa.WASM_EMPTY_BLOCK)
+    wasm_zero_return(mut ctx, true)
+    ctx.body.push(mallow.isa.WASM_END)
+    wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, counter)
+    wasm_word_const(mut ctx, true, 1)
+    ctx.body.push(mallow.isa.WASM_I64_SUB)
+    wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, counter)
+}
+
+priv fn wasm_clamp_index(mut ctx: WasmProcCtx, iv: u32, n: u64) {
+    // Push clamped i32 matching Wasm/CfgTv.lean:switchPlan:
+    // select(i32.wrap_i64(idx), i32.const N, i64.lt_u(idx, i64.const N))
+    emit_wasm_get_as(mut ctx, iv, .I64, false)
+    ctx.body.push(mallow.isa.WASM_I32_WRAP_I64)
+    write_i32_const(mut ctx.body, n.to_i32())
+    emit_wasm_get_as(mut ctx, iv, .I64, false)
+    wasm_word_const(mut ctx, true, n)
+    ctx.body.push(mallow.isa.WASM_I64_LT_U)
+    ctx.body.push(mallow.isa.WASM_SELECT)
+}
+
+priv fn wasm_tail_call(mut ctx: WasmProcCtx, table: str, def: str, index: u32, n: u64, args: Vec<mallow.ir.ValId>) {
+    let .Some(base) = ctx.tail_bases.get_cloned((table.clone(), def.clone())) else {
+        ctx.error = "unresolved wasm32 table '$table'"; return
+    }
+    let .Some(proto) = ctx.proc_indices.get_cloned(def) else {
+        ctx.error = "unresolved wasm32 default '$def'"; return
+    }
+    let inputs: Vec<u32> = []
+    for a in args {
+        let slot = ctx.locals[(ctx.roots.get_cloned(a.idx) ?? a.idx).to_u64()]
+        inputs.push(slot.idx)
+        if slot.aux_idx is .Some(aux) { inputs.push(aux) }
+    }
+    if ctx.fuel.is_none() {
+        for local in inputs { wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, local) }
+    }
+    wasm_clamp_index(mut ctx, index, n)
+    if base != 0 {
+        write_i32_const(mut ctx.body, base.to_i32())
+        ctx.body.push(mallow.isa.WASM_I32_ADD)
+    }
+    if ctx.fuel is .Some(counter) {
+        let .Some(param) = ctx.pr.fuel_reg() else { ctx.error = "missing fuel parameter"; return }
+        if param.to_u64() >= inputs.len() { ctx.error = "invalid tailcall fuel position"; return }
+        inputs[param.to_u64()] = counter
+        wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, ctx.tail_index)
+        wasm_debit(mut ctx, counter)
+        for local in inputs { wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, local) }
+        wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, ctx.tail_index)
+    }
+    wasm_release_frame(mut ctx)
+    ctx.body.push(mallow.isa.WASM_RETURN_CALL_INDIRECT)
+    write_uleb128(mut ctx.body, proto)
+    ctx.body.push(0)
 }
 
 priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
@@ -1907,6 +2028,9 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
             ctx.body.push(mallow.isa.WASM_I32_ADD)
             if field_offset > 0 { write_i32_const(mut ctx.body, field_offset.to_i32()); ctx.body.push(mallow.isa.WASM_I32_ADD) }
             emit_wasm_store(mut ctx, val.idx, fsz)
+        }
+        .TailCallTable { table, index, default_proc, targets, args } => {
+            wasm_tail_call(mut ctx, table, default_proc, index.idx, targets.len(), args)
         }
         .Call { dst, callee, args } => {
             if mallow.ir.float_builtin(callee) && !ctx.index.proc_by_name.contains(callee) && args.len() == 1 {

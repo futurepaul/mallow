@@ -45,22 +45,6 @@ private def edge (n blocks : Nat) : WireDecode Edge := do
   for _ in [:(← count)] do moves := (← idField n,← idField n) :: moves
   return ⟨dest,moves.reverse⟩
 
-private def exitField (n blocks : Nat) : WireDecode Exit := do
-  match ← WireReader.byte with
-  | exitVoid => return .ret none
-  | exitValue => return .ret (some (← idField n))
-  | exitBr => return .br (← edge n blocks)
-  | exitCondBr => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
-  | exitUnreachable => return .unreachable
-  | exitSwitch =>
-    let idx ← idField n
-    let defEdge ← edge n blocks
-    let k ← count 4096
-    let mut cs := []
-    for _ in [:k] do cs := (← edge n blocks) :: cs
-    return .switch idx defEdge cs.reverse
-  | _ => failure
-
 abbrev U := IrOp Op
 
 private def readType : WireDecode UInt8 := do
@@ -377,32 +361,65 @@ private def convertEdge (ts : Array UInt8) (base : Nat) (e : Edge) : Option (Lis
       moves := (d,temp) :: moves
   return (ops,{e with moves := moves.reverse})
 
-private def finish (ts : Array UInt8) (rt : UInt8) (e : Exit) : Option (List U × Exit) := do
-  let n := ts.size
-  match e with
-  | .ret (some x) =>
+private def readExit (ts : Array UInt8) (rt : UInt8) (n blocks : Nat) : WireDecode (List U × Exit) := do
+  match ← WireReader.byte with
+  | exitVoid =>
+    guard (rt == wasmTyVoid)
+    return ([], .ret none)
+  | exitValue =>
     guard (rt != wasmTyVoid)
-    return (asType ts x (n+2) rt ++ narrow rt (n+2) n,.ret (some (n+2)))
-  | .ret none => guard (rt == wasmTyVoid); return ([],e)
-  | .br edge =>
-    let (ops,j) ← convertEdge ts (n+5) edge
-    return (ops,.br j)
-  | .condBr x a b =>
-    let (left,y) ← convertEdge ts (n+5) a
-    let (right,z) ← convertEdge ts (2*n+5) b
-    return (truthOp ts (n+2) x :: left ++ right,.condBr (n+2) y z)
-  | .switch x d cs =>
-    let (defOps,d') ← convertEdge ts (n+5) d
-    let mut ops := asWord ts x (n+2) .w64 ++ defOps
+    let x ← idField n
+    return (asType ts x (n+2) rt ++ narrow rt (n+2) n, .ret (some (n+2)))
+  | exitBr =>
+    let some (ops, j) := convertEdge ts (n+5) (← edge n blocks) | failure
+    return (ops, .br j)
+  | exitCondBr =>
+    let x ← idField n
+    let a ← edge n blocks
+    let b ← edge n blocks
+    let some (left, y) := convertEdge ts (n+5) a | failure
+    let some (right, z) := convertEdge ts (2*n+5) b | failure
+    return (truthOp ts (n+2) x :: left ++ right, .condBr (n+2) y z)
+  | exitUnreachable => return ([], .unreachable)
+  | exitSwitch =>
+    let idx ← idField n
+    let defEdge ← edge n blocks
+    let k ← count 4096
+    let mut cs := []
+    for _ in [:k] do cs := (← edge n blocks) :: cs
+    let some (defOps, d') := convertEdge ts (n+5) defEdge | failure
+    let mut ops := asWord ts idx (n+2) .w64 ++ defOps
     let mut cs' := []
     let mut i := 0
-    for c in cs do
-      let (cOps,c') ← convertEdge ts ((i+2)*n+5) c
+    for c in cs.reverse do
+      let some (cOps, c') := convertEdge ts ((i+2)*n+5) c | failure
       ops := ops ++ cOps
       cs' := c' :: cs'
       i := i + 1
-    return (ops,.switch (n+2) d' cs'.reverse)
-  | .unreachable => return ([],e)
+    return (ops, .switch (n+2) d' cs'.reverse)
+  | exitTailCallTable =>
+    let idx ← idField n
+    let defCallee ← u32
+    let k ← count 4096
+    let mut targets := []
+    for _ in [:k] do targets := toString (← u32).toNat :: targets
+    let args ← ids n
+    let types ← args.mapM fun _ => readType
+    let (ints, floats) := args.splitAt (types.countP fun t => !floating t)
+    let mut scalars := ints
+    let mut payloads := floats
+    let mut setup := #[]
+    let mut actuals := []
+    for op in asWord ts idx (n+2) .w64 do setup := setup.push op
+    for t in types, i in [:types.length] do
+      guard (t != wasmTyVoid)
+      let some a := (if floating t then payloads else scalars).head? | failure
+      if floating t then payloads := payloads.tail else scalars := scalars.tail
+      let x := n+5+i
+      for op in asType ts a x t ++ narrow t x n do setup := setup.push op
+      actuals := x :: actuals
+    return (setup.toList, .tailCallTable (n+2) (toString defCallee.toNat) targets.reverse actuals.reverse)
+  | _ => failure
 
 private def dependencies : U → Option Nat × List Nat
   | .record d _ => (none,[d])
@@ -489,6 +506,9 @@ private def imports (ir : Proc) : Option (Array (Std.HashSet Nat)) := do
     | .ret (some x) => todo := todo.push (bi,x)
     | .condBr x .. => todo := todo.push (bi,x)
     | .switch x .. => todo := todo.push (bi,x)
+    | .tailCallTable x _ _ xs =>
+      todo := todo.push (bi, x)
+      for a in xs do todo := todo.push (bi, a)
     | _ => pure ()
     for e in edges b.exit do pred := pred.modify e.target ((bi,e) :: ·)
   -- Bound total work even for adversarial graphs. Exhaustion rejects the
@@ -597,7 +617,7 @@ private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract
             ops := [.const n 0]
             sizes := {}
             budget := 0
-    let some (endOps,tail) := finish ts rt (← exitField n nb) | failure
+    let (endOps,tail) ← readExit ts rt n nb
     let piece := Block.mk (if first then ps else []) (ops.reverse ++ endOps) tail
     if first then blocks := blocks.push piece else extra := extra.push (start,piece)
   guard (blocks.size + extra.size ≤ 8192)

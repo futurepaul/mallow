@@ -479,6 +479,13 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
   | .callSafe name _ _ false _ =>
     guard (req.2 ≤ 256)
     return .effect (.call name) (← (passed req.2 0).mapM a.read) (pc+1) (afterCall a req.1)
+  | .tailCallTable idx scratch base d ts _ _ =>
+    guard (idx != .rsp && scratch != .rsp && base != .rsp &&
+      idx != scratch && idx != base && scratch != base &&
+      0 < ts.size && ts.size ≤ 4096 && req.2 ≤ 6)
+    let x ← a.reg idx
+    let xs ← (passed req.2 0).mapM a.read
+    return .tailCallTable x d ts.toList xs
   | .adjRsp _ | .stackStore _ _ true => return next a.reset
   | .stackStore s off false =>
     guard (0 ≤ off ∧ off % 8 = 0 ∧ off < 8 * (incoming : Int))
@@ -511,7 +518,7 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
 def silent : Insn → Prop
   | .vecLoad _ m | .vecStore _ m => m.stack
   | .ucomis .. | .gprToVec .. | .vecToGpr .. | .kmovFromGpr .. | .kmovToGpr .. | .maskedMove .. => False
-  | .loadMem .. | .movzxMem .. | .movsxMem .. | .storeReg .. | .lea .. | .callSafe .. | .ret => False
+  | .loadMem .. | .movzxMem .. | .movsxMem .. | .storeReg .. | .lea .. | .callSafe .. | .tailCallTable .. | .ret => False
   | _ => True
 
 def atAddress (s : MachineState) (m : MemOp) (base idx : Word) (scale offset : Nat) :=
@@ -543,6 +550,8 @@ def observe (s : MachineState) (i : Insn) (e : Event) (args : List Word) : Prop 
       readBits w (s.regs.get src) = readBits w x
   | .callSafe name _ _ false _, .call f, xs =>
     name = f ∧ xs.length ≤ 256 ∧ xs = (passed xs.length 0).map (value s)
+  | .tailCallTable idx _ _ d ts _ _, .tailCall f, xs =>
+    f = ts[(s.regs.get idx).toNat]?.getD d ∧ xs.length ≤ 6 ∧ xs = (passed xs.length 0).map (value s)
   | .lea .w64 _ m, .reloc sym false, [] =>
     ∃ gid, m.global = some gid ∧ sym = toString gid ∧ m.index = none ∧ m.disp = 0
   | _,_,_ => False
@@ -555,7 +564,7 @@ def response (_ : MachineState) (i : Insn) (t : MachineState) : Word :=
 
 def transitions (prog : Array Insn) (rid : Nat) (s : MachineState) (i : Insn) (t : MachineState) :=
   prog[s.pc]? = some i ∧ i.stackSafe = true ∧ s.mem.spDelta ≤ 0 ∧ t.mem.spDelta ≤ 0 ∧
-    stepConcrete prog s rid = (match i with | .ret => .halted | _ => .next t)
+    stepConcrete prog s rid = (match i with | .ret | .tailCallTable .. => .halted | _ => .next t)
 
 def model (prog : Array Insn) (rid : Nat) : MachineModel Op Reg MachineState Sym Insn where
   lang := ⟨eval,source,branchPlan,address,Plan.switch⟩
@@ -581,8 +590,9 @@ theorem transitions_of_safe {i : Insn} (safe : runsSafely prog rid 2 s)
     (fetch : prog[s.pc]? = some i) (stack : i.stackSafe = true) (next : i ≠ .ret)
     (run : stepConcrete prog s rid = .next t) : transitions prog rid s i t := by
   rw [runsSafely,run] at safe
-  exact ⟨fetch,stack,safe.1.2,(show runsSafely prog rid 1 t from safe.2).1.2,
-    by rw [run]; split <;> grind⟩
+  refine ⟨fetch,stack,safe.1.2,(show runsSafely prog rid 1 t from safe.2).1.2,?_⟩
+  rw [run]
+  cases i <;> first | rfl | exact absurd rfl next | (simp [stepConcrete, fetch, stack] at run; split at run <;> contradiction)
 
 theorem seed_ok {hs} (h : Placed (model prog rid) v hs s) : Agrees v r (seed hs) s := by
   have found (loc : H) {x : E}
@@ -779,6 +789,17 @@ theorem lift_ok {i req tr pc}
   all_goals try solve | simp [lift] at ok
   all_goals dsimp only at run
   case ret => simp [lift] at ok; subst tr; rfl
+  case tailCallTable idx scratch base d ts io args =>
+    simp [lift, guard, Option.bind_eq_some_iff] at ok
+    obtain ⟨⟨_, hn⟩, x, hx, xs, hxs, rfl⟩ := ok
+    have hlen : xs.length = req.2 := by
+      have hl := congrArg List.length (h.args hxs)
+      simp at hl
+      exact hl
+    simp only [Accurate, model, observe]
+    refine ⟨?_, by rw [List.length_map, hlen]; exact hn.2.2.2.2.2.2.2, ?_⟩
+    · rw [h.reg hx, Array.getElem?_toList]
+    · simp [h.args hxs]
   case callSafe name io args tail bound =>
     cases tail <;> simp [lift,guard,Option.bind_eq_some_iff] at ok
     obtain ⟨hn,xs,hx,rfl⟩ := ok

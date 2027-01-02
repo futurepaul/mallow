@@ -225,6 +225,8 @@ inductive MachInsn where
   | stackZero (bytes : UInt32)
   | adjRsp (delta : Int64)
   | callSafe (callee : UInt32) (io : Bool) (args : Array CallArg) (tailCall : Bool)
+  | tailCallTable (idx scratch base : Reg) (defaultCallee : UInt32) (targets : Array UInt32)
+      (io : Bool) (args : Array CallArg)
   | assertOrder (lhs rhs : Reg) (strict : Bool)
   | ioSubmit (reg : Reg)
   | ioReclaim (reg : Reg)
@@ -526,6 +528,7 @@ def machInsnWire := wireType% MachInsn word [
   0x0081:ioSubmit(reg),
   0x0082:ioReclaim(reg),
   0x0083:assertOrder(lhs, rhs, strict),
+  0x0084:tailCallTable(idx, scratch, base, defaultCallee, targets, io, args),
   0x0090:vecLoad(op, aligned, dst, mem),
   0x0091:vecStore(op, aligned, src, mem),
   0x0092:gprToVec(op, dst, src, w),
@@ -623,7 +626,7 @@ end Mach
 /-- Projection for well-formed instructions. The safety semantics quantifies
     over vector results, but PTEST must also invalidate the modeled flags.
     MWC1 supplies the resolved name. Structural checks ignore the name. -/
-def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
+def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") (names : Array String := #[]) : Insn :=
   match ins with
   | .nop | .fence _ | .prefetcht0 _ => .nop
   | .trap => .trap
@@ -682,6 +685,9 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
   | .stackZero n => .stackZero n.toNat
   | .adjRsp d => .adjRsp d.toInt
   | .callSafe _ io args tail => .callSafe calleeName io (args.toList.map CallArg.toCheck) tail
+  | .tailCallTable idx scratch base d ts io args =>
+    .tailCallTable idx scratch base (names.getD d.toNat "")
+      (ts.map fun id => names.getD id.toNat "") io (args.toList.map CallArg.toCheck)
   | .assertOrder x y strict =>
     let l := FactReg.mk .w64 x
     let r := FactReg.mk .w64 y
@@ -901,6 +907,13 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
   | .stackZero n => n > 0 && n ≤ 4096 && n % 8 == 0
   | .adjRsp d => Mach.dispOK d && d != -2147483648 && d % 8 == 0
   | .callSafe _ _ args _ => args.size ≤ 6 && args.all CallArg.valid
+  | .tailCallTable idx scratch base _ ts _ args =>
+    idx != .rsp && scratch != .rsp && base != .rsp &&
+    idx != scratch && idx != base && scratch != base &&
+    (scratch == .rax || scratch == .r10 || scratch == .r11) &&
+    (base == .rax || base == .r10 || base == .r11) &&
+    ts.size > 0 && ts.size ≤ 4096 &&
+    args.size ≤ 6 && args.all CallArg.valid
   | .vecLoad op a d m => m.addr.valid && (d.w == .w512 || d.vex || op.evexOK) && op.valid a d.w m.bytes
   | .vecStore op a s m => m.addr.valid && (s.w == .w512 || s.vex || op == .vmovups || op == .vmovaps) && op.valid a s.w m.bytes
   | .gprToVec op d _ w => d.vex && d.w == .w128 && match op with

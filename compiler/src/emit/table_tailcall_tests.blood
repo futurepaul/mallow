@@ -1,0 +1,251 @@
+namespace mallow.emit
+
+priv fn tail_pick() -> str {
+    """
+    target x86_64, arm64, wasm32;
+    table handlers = [op0, op1, op2, op3, op4];
+    export proc pick(i: u64, x: u64) -> u64 {
+        return tailcall handlers[i else op0](x);
+    }
+    proc op0(x: u64) -> u64 { return x + len(handlers); }
+    proc op1(x: u64) -> u64 { return x + 1; }
+    proc op2(x: u64) -> u64 { return x + 2; }
+    proc op3(x: u64) -> u64 { return x + 3; }
+    proc op4(x: u64) -> u64 { return x + 4; }
+    """
+}
+
+priv fn tail_vm(meter: bool) -> str {
+    let mode = if meter { "bounded(fuel) " } else { "" }
+    let param = if meter { "fuel: u64, " } else { "" }
+    let fuel = if meter { "fuel, " } else { "" }
+    """
+    target x86_64, arm64, wasm32;
+    table ops = [ping, pong];
+    export ${mode}proc ping(${param}n: u64, acc: u64) -> u64 {
+        if n == 0 { return acc; }
+        return tailcall ops[1 else pong](${fuel}n - 1, acc + 10);
+    }
+    ${mode}proc pong(${param}n: u64, acc: u64) -> u64 {
+        if n == 0 { return acc; }
+        return tailcall ops[0 else ping](${fuel}n - 1, acc + 1);
+    }
+    """
+}
+
+test "table tailcall syntax, constant length and IR dispatch include the default" {
+    let .Ok(src) = mallow.syntax.format_source(tail_pick()) else { assert false; return }
+    assert mallow.syntax.format_source(src) is .Ok(again) && again == src
+    assert src.contains("table handlers = [op0, op1, op2, op3, op4];")
+    assert src.contains("return tailcall handlers[i else op0](x);")
+    let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert c.diags.is_empty()
+    assert c.ir.procs[0].ops.any({ op => op is .TailCallTable { targets, .. } && targets.len() == 5 })
+    for i in [0u64, 1, 2, 3, 4, 5, 0x100000001, std.u64.MAX] {
+        let got = mallow.ir.eval_proc(c.ir, "pick", [.Int(i), .Int(42)], 100)
+        let want = if i > 0 && i < 5 { 42 + i } else { 47u64 }
+        assert got is .Ok(r) && r.value == mallow.ir.InterpVal.Int(want)
+    }
+    let bounded = mallow.ir.compile_to_ir(tail_vm(true), .Some(.Wasm32))
+    assert bounded.diags.is_empty()
+    for fuel in [0u64, 399, 400] {
+        let got = mallow.ir.eval_proc(bounded.ir, "ping", [.Int(fuel), .Int(400), .Int(5)], 10000)
+        assert got is .Ok(r) && r.value == mallow.ir.InterpVal.Int(if fuel < 400 { 0 } else { 2205 })
+    }
+}
+
+test "table tailcall rejects mixed recursion, mismatched ABI, unsafe targets and fuel substitution" {
+    let mixed = mallow.ir.compile_to_ir("""
+        target x86_64;
+        table t = [outer];
+        export proc outer(x: u64) -> u64 { return inner(x) + 1; }
+        proc inner(x: u64) -> u64 { return tailcall t[x else outer](x); }
+        """, .None)
+    assert mixed.diags.is_empty()
+    assert mallow.verify.analyze_callgraph(mixed.ir, 0).diags.any({ d => d.code == "E0356" })
+    for arch in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
+        for bad in [
+            tail_pick().replace("op4(x: u64)", "op4(x: u32)"),
+            tail_pick().replace("proc op3", "unsafe proc op3"),
+            tail_pick().replace("op0, op1", "op1, op1").replace("proc op0", "unsafe proc op0"),
+            tail_pick().replace("[op0, op1, op2, op3, op4]", "[]")
+        ] {
+            assert mallow.ir.compile_to_ir(bad, .Some(arch)).diags.any({ d => d.code == "E0302" })
+        }
+        let bad = tail_vm(true).replace("](fuel, n", "](n, n")
+        assert mallow.ir.compile_to_ir(bad, .Some(arch)).diags.any({ d => d.code == "E0370" })
+    }
+}
+
+@timeout(ms: 120000)
+test "table tailcall cycles reuse frames and debit fuel on x86, ARM64 and V8" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_tail_vm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for meter in [false, true] {
+            // A leaked shadow frame would exhaust memory long before a million calls.
+            let src = if meter {
+                tail_vm(true).replace("if n == 0 { return acc; }", "slot saved: u64 = acc; if n == 0 { return saved; }")
+            } else { tail_vm(false) }
+            let driver = if meter { """
+                extern U ping(U,U,U);
+                int check(void) {
+                    if (ping(0,0,7) != 7 || ping(0,1,5) != 0) return 1;
+                    if (ping(999999,1000000,5) != 0) return 2;
+                    return ping(1000000,1000000,5) != 5500005;
+                }
+                """ } else { """
+                extern U ping(U,U);
+                int check(void) { return ping(1000000,5) != 5500005; }
+                """ }
+            let c = "typedef unsigned long long U;\n$driver"
+            let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+            assert x.diags.is_empty()
+            let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+            let xr = certify_with_policy(x.ir, xm, mallow.verify.public_policy_wire(x.ir))?
+            if !meter { assert xr.cfg.checked_procs == 2 }
+            run_object(emit_x86_elf64(xm)?, "$c\nint main(void){return check();}\n")?
+            let arm = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+            assert arm.diags.is_empty()
+            let _ = arm_run_certified_ir(dir, arm.ir, c)?
+            let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+            assert w.diags.is_empty()
+            let .Ok(a) = emit_wasm_artifact(w.ir) else { assert false; return }
+            wasm_cfg_check("tail", a)
+            if !meter { assert a.cfg.checked_procs == 2 }
+            assert decode_wasm_summary(a.wasm).section_ids == [1u8, 3, 4, 5, 6, 7, 9, 10]
+            std.sys.Fs.write("$dir/vm.wasm", a.wasm)?
+            let node = std.sys.command("node")
+            node.args = ["-e", """
+                const b = require('fs').readFileSync(process.argv[1]);
+                const assert = require('assert/strict');
+                const {ping} = new WebAssembly.Instance(new WebAssembly.Module(b)).exports;
+                if (ping.length === 3) {
+                    assert.equal(ping(0n,0n,7n),7n);
+                    assert.equal(ping(999999n,1000000n,5n),0n);
+                    assert.equal(ping(1000000n,1000000n,5n),5500005n);
+                } else assert.equal(ping(1000000n,5n),5500005n);
+                """, "$dir/vm.wasm"]
+            let _ = std.sys.Process.run(node)?
+        }
+    }
+}
+
+// Rebuild the mutated artifact and its safety certificate together. Only
+// the original CFG witness is retained for the negative comparison.
+test "table tailcall CFG-TV rejects changed slots and defaults with fresh safety certificates" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = tail_pick()
+        let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert x.diags.is_empty()
+        let pol = mallow.verify.public_policy_wire(x.ir)
+        let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+        let xr = certify_with_policy(x.ir, xm, pol)?
+        assert xr.cfg.checked_procs == 6
+        let arm = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        let .Ok(wa) = emit_wasm_artifact(w.ir) else { assert false; return }
+        wasm_cfg_check("pick", wa)
+        assert wa.cfg.checked_procs == 6
+        for bad in [src.replace("op3, op4", "op4, op3"), src.replace("else op0", "else op1")] {
+            let xb = mallow.ir.compile_to_ir(bad, .Some(.X86_64))
+            let mb = lower_to_x86(xb.ir, mallow.verify.analyze_callgraph(xb.ir, 0))?
+            let elf = emit_x86_elf64(mb)?
+            let wire = serialize_lean_cert(xb.ir, mb, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(pol, wire.cert_wire, elf) is .Ok
+            assert mallow.verify.check_x86_cfg_tv_inproc(xr.cfg.wire(), pol, wire.cert_wire, elf) is .Rejected
+            let ab = mallow.ir.compile_to_ir(bad, .Some(.Arm64))
+            for fmt in [Arm64Format.Elf64, .MachO64] {
+                let (p, cert, obj, cfg) = arm64_cfg_artifact([arm.ir.clone()], fmt)?
+                check_arm64_artifact(p, cert, obj, cfg)?
+                assert cfg.checked_procs == 6
+                let (bp, bc, bo, _) = arm64_cfg_artifact([ab.ir.clone()], fmt)?
+                assert bo != obj
+                assert mallow.verify.check_arm64_object_inproc(bp, bc, bo) is .Ok
+                assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), bp, bc, bo) is .Rejected
+            }
+            let wb = mallow.ir.compile_to_ir(bad, .Some(.Wasm32))
+            let .Ok(a) = emit_wasm_artifact(wb.ir) else { assert false; return }
+            assert a.wasm != wa.wasm
+            assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+            assert mallow.verify.check_wasm_cfg_tv_inproc(wa.cfg.wire(), a.policy, a.cert, a.wasm) is .Rejected
+        }
+    }
+}
+
+test "table tailcall rejects secret dispatch on all four artifacts" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = tail_pick().replace("pick(i:", "pick(secret i:")
+        let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert x.diags.is_empty()
+        let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+        let wire = serialize_lean_cert(x.ir, xm, .Inproc)?
+        let xr = mallow.verify.check_object_wire_inproc(mallow.verify.public_policy_wire(x.ir), wire.cert_wire, emit_x86_elf64(xm)?)
+        assert xr is .Rejected && mallow.verify.mach_check_error(xr).contains("constant-time")
+        let arm = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert arm.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (p, c, obj, _) = arm64_cfg_artifact([arm.ir.clone()], fmt)?
+            let ar = mallow.verify.check_arm64_object_inproc(p, c, obj)
+            assert ar is .Rejected && mallow.verify.mach_check_error(ar).contains("constant-time")
+        }
+        let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert w.diags.is_empty()
+        let .Ok(a) = emit_wasm_artifact(w.ir) else { assert false; return }
+        let wr = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+        assert wr is .Rejected && mallow.verify.mach_check_error(wr).contains("constant-time")
+    }
+}
+
+
+test "table tailcall preserves all six argument words through a permutation and a wide default index" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64, arm64, wasm32;
+            table full = [take, other];
+            export proc rotate(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64) -> u64 {
+                return tailcall full[a else fallback](b,c,d,e,f,a);
+            }
+            proc take(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64) -> u64 { return a+10*b+100*c+1000*d+10000*e+100000*f; }
+            proc other(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64) -> u64 { return e; }
+            proc fallback(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64) -> u64 { return f; }
+            """
+        let driver = """
+            typedef unsigned long long U;
+            extern U rotate(U,U,U,U,U,U);
+            int check(void) {
+                if (rotate(0,1,2,3,4,5) != 54321 || rotate(1,1,2,3,4,5) != 5) return 1;
+                if (rotate(2,1,2,3,4,5) != 2 || rotate(0x100000001ULL,1,2,3,4,5) != 0x100000001ULL) return 2;
+                return rotate(~0ULL,1,2,3,4,5) != ~0ULL;
+            }
+            """
+        let tmp = std.r#test.TempDir.with_prefix("mw_tail_words_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert x.diags.is_empty()
+        let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+        let xr = certify_with_policy(x.ir, xm, mallow.verify.public_policy_wire(x.ir))?
+        assert xr.cfg.checked_procs == 4
+        run_object(emit_x86_elf64(xm)?, "$driver\nint main(void){return check();}\n")?
+        let arm = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert arm.diags.is_empty()
+        let _ = arm_run_certified_ir(dir, arm.ir, driver)?
+        let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert w.diags.is_empty()
+        let .Ok(a) = emit_wasm_artifact(w.ir) else { assert false; return }
+        wasm_cfg_check("rotate", a)
+        assert a.cfg.checked_procs == 4
+        std.sys.Fs.write("$dir/full.wasm", a.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const b = require('fs').readFileSync(process.argv[1]);
+            const {rotate} = new WebAssembly.Instance(new WebAssembly.Module(b)).exports;
+            const assert = require('assert/strict');
+            for (const [x,y] of [[0n,54321n],[1n,5n],[2n,2n],[0x100000001n,0x100000001n],[-1n,-1n]])
+                assert.equal(rotate(x,1n,2n,3n,4n,5n),y);
+            """, "$dir/full.wasm"]
+        let _ = std.sys.Process.run(node)?
+    }
+}

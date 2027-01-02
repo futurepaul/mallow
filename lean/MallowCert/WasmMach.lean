@@ -130,6 +130,7 @@ inductive WasmInsn where
   | views (len : Nat)
   | mem (op : MemOp) (offset : Nat) (bound : Option (Region × Nat))
   | enter (size floor : Nat) | zeroFrame (size : Nat) | leave (size : Nat)
+  | returnCallIndirect (typeIdx : Nat)
   deriving Repr, DecidableEq, BEq
 
 structure Signature where
@@ -153,6 +154,7 @@ structure WasmModule where
   funcs : List Func
   exports : List (String × Nat)
   segments : List Segment
+  table : List Nat := []
   deriving Repr, DecidableEq, BEq
 
 structure Contract where
@@ -167,6 +169,7 @@ structure Policy where
   pages : Nat := 16
   floor : Nat := 65536
   segments : List Segment := []
+  table : List Nat := []
   deriving Repr, DecidableEq, BEq
 
 /-- Scratch locals follow the frame pointer. No vector local is needed
@@ -193,13 +196,16 @@ abbrev Bytes := List UInt8
 
 def Section.type : UInt8 := 0x01
 def Section.function : UInt8 := 0x03
+def Section.table : UInt8 := 0x04
 def Section.memory : UInt8 := 0x05
 def Section.global : UInt8 := 0x06
 def Section.export : UInt8 := 0x07
+def Section.element : UInt8 := 0x09
 def Section.code : UInt8 := 0x0a
 def Section.data : UInt8 := 0x0b
 
 def funcType : UInt8 := 0x60
+def funcref : UInt8 := 0x70
 def emptyBlock : UInt8 := 0x40
 
 def WasmValType.encoding : WasmValType → UInt8
@@ -221,6 +227,7 @@ def Op.brIf : UInt8 := 0x0d
 def Op.brTable : UInt8 := 0x0e
 def Op.ret : UInt8 := 0x0f
 def Op.call : UInt8 := 0x10
+def Op.returnCallIndirect : UInt8 := 0x13
 def Op.drop : UInt8 := 0x1a
 def Op.select : UInt8 := 0x1b
 def Op.localGet : UInt8 := 0x20

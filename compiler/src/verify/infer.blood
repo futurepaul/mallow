@@ -122,19 +122,47 @@ priv struct ExternEffects {
     accesses: Set<u32> = Set.new()
 }
 
-// Callee-first order includes indirect accesses through a global address
-// (e.g. a slice load or passing the address to another procedure).
-priv fn collect_global_accesses(pr: mallow.ir.IrProc, accesses: Map<str, Set<u32>>) -> Set<u32> {
-    let result: Set<u32> = Set.new()
-    for op in pr.ops {
-        if op is .LoadGlobal { gid, .. } | .LoadGlobalField { gid, .. }
-            | .StoreGlobal { gid, .. } | .StoreGlobalField { gid, .. } | .GlobalAddr { gid, .. } {
-            let _ = result.insert(gid)
-        } else if op is .Call { callee, .. } && accesses.get_view(callee) is .Some(child) {
-            for gid in child.items_view() { let _ = result.insert(gid) }
+// Compute transitive global accesses across both ordinary calls and cyclic table tailcalls.
+priv fn compute_module_global_accesses(ir: mallow.ir.IrModule, mut accesses: Map<str, Set<u32>>) {
+    let n = ir.procs.len()
+    for pr in ir.procs {
+        let direct: Set<u32> = Set.new()
+        for op in pr.ops {
+            if op is .LoadGlobal { gid, .. } | .LoadGlobalField { gid, .. }
+                | .StoreGlobal { gid, .. } | .StoreGlobalField { gid, .. } | .GlobalAddr { gid, .. } {
+                let _ = direct.insert(gid)
+            }
         }
+        if !direct.is_empty() { accesses.insert(pr.name.clone(), move direct) }
     }
-    result
+    for _ in 0..(n + 1) {
+        let changed = false
+        for pr in ir.procs {
+            let cur = accesses.get_cloned(pr.name) ?? Set.new()
+            let before = cur.len()
+            for op in pr.ops {
+                if op is .Call { callee, .. } {
+                    if accesses.get_view(callee) is .Some(child) {
+                        for gid in child.items_view() { let _ = cur.insert(gid) }
+                    }
+                } else if op is .TailCallTable { default_proc, targets, .. } {
+                    if accesses.get_view(default_proc) is .Some(child) {
+                        for gid in child.items_view() { let _ = cur.insert(gid) }
+                    }
+                    for tgt in targets {
+                        if accesses.get_view(tgt) is .Some(child) {
+                            for gid in child.items_view() { let _ = cur.insert(gid) }
+                        }
+                    }
+                }
+            }
+            if cur.len() > before {
+                accesses.insert(pr.name.clone(), move cur)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
 }
 
 priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<str, ExternEffects>) -> ModuleVerifyReport {
@@ -174,6 +202,7 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
             })
         }
     }
+    compute_module_global_accesses(ir, mut global_accesses)
     let reports: Vec<ProcVerifyReport> = []
     let total_checks: u32 = 0
     let elided_checks: u32 = 0
@@ -204,8 +233,7 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
         if pr.target is .X86_64 || (pr.target is .Arm64 && pr.vals.any({ v => v.ty is .Prim(.V128) })) {
             check_vector_registers(ir.index, pr, mut all_diags)
         }
-        let accesses = collect_global_accesses(pr, global_accesses)
-        if !accesses.is_empty() { global_accesses.insert(pr.name.clone(), accesses.clone()) }
+        let accesses = global_accesses.get_cloned(pr.name) ?? Set.new()
         let inferred = infer_proc_invs(ir.index, pr, summaries, cfg)
         let rep = if !inferred.diags.is_empty() {
             ProcVerifyReport {

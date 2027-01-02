@@ -69,6 +69,18 @@ priv fn encode_cert_module_wire(
                 let name = pr.callee_symbols[callee.to_u64()]
                 let .Some(id) = ids.get_cloned(name) else { fail CertError { message: "unknown symbol '$name'" } }
                 mallow.isa.encode_mach_insn(mut out, .CallSafe { callee: id, io, args: args.clone(), tail_call })
+            } else if ins is .TailCallTable { idx, scratch, base, default_callee, targets, io, args } {
+                let dname = pr.callee_symbols[default_callee.to_u64()]
+                let .Some(did) = ids.get_cloned(dname) else { fail CertError { message: "unknown symbol '$dname'" } }
+                let mapped: Vec<u32> = Vec.with_capacity(targets.len())
+                for t in targets {
+                    let tname = pr.callee_symbols[t.to_u64()]
+                    let .Some(tid) = ids.get_cloned(tname) else { fail CertError { message: "unknown symbol '$tname'" } }
+                    mapped.push(tid)
+                }
+                mallow.isa.encode_mach_insn(mut out, .TailCallTable {
+                    idx, scratch, base, default_callee: did, targets: move mapped, io, args: args.clone()
+                })
             } else {
                 mallow.isa.encode_mach_insn(mut out, ins)
             }

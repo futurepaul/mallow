@@ -316,6 +316,15 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
                   if r.isCallerSaved then st.writeFresh r Interval.full Tnum.unknown .scalar false
                   else st) { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io argChecks, pending := callPending abs io argChecks }
               checkNext (pc + 1) (returnPost abs clobberPost bound) fallRen
+        | .tailCallTable idx scratch base _ targets _ argChecks =>
+            idx != .rsp && scratch != .rsp && base != .rsp &&
+            idx != scratch && idx != base && scratch != base &&
+            (scratch == .rax || scratch == .r10 || scratch == .r11) &&
+            (base == .rax || base == .r10 || base == .r11) &&
+            !targets.isEmpty && targets.size ≤ 4096 &&
+            abs.regCaps idx == .scalar &&
+            abs.spDelta == 0 && Reg.saved.all (fun r => abs.regVals r == r.toNat) &&
+            argChecks.all (checkCallArg cert.maxRid abs)
         | .ioSubmit r =>
             let ridOpt : Option RegionId :=
               match abs.regCaps r with
@@ -498,7 +507,7 @@ private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) 
   | .ioReclaim r => do
       let rid ← owned r
       keep { abs with liveRegs := rid :: abs.liveRegs, pending := abs.pending.filter (· != rid) }
-  | .setcc .. | .jmp _ | .jmpTable .. | .trap | .ret | .unsafeOp => none
+  | .setcc .. | .jmp _ | .jmpTable .. | .tailCallTable .. | .trap | .ret | .unsafeOp => none
 
 /-- Advance one instruction while retaining the register cache. -/
 def Expanded.fallStep (prev : Expanded) (globals : List GlobalSpec) (ins : Insn) : Option Expanded :=
@@ -574,7 +583,7 @@ def Insn.stepFamily : Insn → StepFamily
   | .shlx .. | .sarx .. => .scalar
   | .ucomis .. | .vecPure | .gprToVec .. | .vecLoad .. | .vecPtest ..
   | .vecToGpr .. | .vecStore .. | .bzhi .. | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove ..
-  | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret
+  | .callSafe .. | .tailCallTable .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret
   | .unsafeOp => .effects
 
 def StepRule (ins : Insn) : Prop :=
@@ -606,6 +615,10 @@ theorem finishNext {prog : Array Insn} {cert : Certificate} : ∀ {s' : MachineS
     initialization are the first two instructions. Only the final pop before
     RET may restore RBP. Calls are handled separately by the module rule.
     stackZero contains a hidden loop outside the single-instruction model. -/
+def isTailCallTable : Insn → Bool
+  | .tailCallTable .. => true
+  | _ => false
+
 def fuelRegular : Insn → Bool
   | .movReg _ d _ | .movImm _ d _ | .movzxReg _ _ d _ | .movzxMem _ d _
   | .movsxReg _ _ d _ | .movsxMem _ d _ | .cmovReg _ _ d _ | .loadMem _ d _
@@ -620,14 +633,14 @@ def fuelRegular : Insn → Bool
   | .testReg .. | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackStore ..
   | .arrStore .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest ..
   | .gprToVec .. | .kmovFromGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .adjRsp .. | .ret => true
-  | .callSafe .. | .trap | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .assertFact ..
+  | .callSafe .. | .tailCallTable .. | .trap | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .assertFact ..
   | .stackZero .. | .setcc .. => false
 
 def fuelSucc (pc : Nat) : Insn → List Nat
   | .jmp t => [t]
   | .jcc _ t => [t, pc+1]
   | .jmpTable _ _ _ d ts => d :: ts.toList
-  | .ret => []
+  | .ret | .tailCallTable .. => []
   | _ => [pc+1]
 
 def fuelSub := Insn.aluImm .sub .w64 .rbp 1
@@ -674,6 +687,7 @@ def fuelGuard (prog : Array Insn) (pc : Nat) : Bool :=
 
 def fuelCall : Insn → Bool
   | .callSafe _ false _ false _ => true
+  | .tailCallTable _ _ _ _ _ false _ => true
   | _ => false
 
 def checkFuelAt (src : Reg) (prog : Array Insn) (ranks : Array Nat)
@@ -684,10 +698,15 @@ def checkFuelAt (src : Reg) (prog : Array Insn) (ranks : Array Nat)
      else if pc == 1 then decide (ins = .movReg .w64 .rbp src)
      else if ins = fuelSub then
        decide (0 < (a.getInterval (a.regVals .rbp)).lo.toNat) && fuelGuard prog pc
-     else if ins = .stackLoad .rbp 0 true then decide (prog[pc+1]? = some .ret)
+     else if ins = .stackLoad .rbp 0 true then
+       match prog[pc+1]? with
+       | some .ret => true
+       | some (.tailCallTable ..) => calls && checkSlack a (a.regVals src) (a.regVals .rbp) 1
+       | _ => false
      else fuelRegular ins || (calls && fuelCall ins)) &&
     (fuelSucc pc ins).all fun t =>
-      decide ((pc < 2 ∨ 2 ≤ t) ∧ (ins = fuelSub ∨ rank pc < rank t))
+      decide ((pc < 2 ∨ 2 ≤ t) ∧ (ins = fuelSub ∨ rank pc < rank t) ∧
+        (ins = .stackLoad .rbp 0 true ∨ prog[t]?.any isTailCallTable = false))
 
 def checkFuelProgram (src : Reg) (prog : Array Insn) (invs : Array AbsState)
     (calls : Bool := false) : Bool :=
@@ -701,7 +720,7 @@ def checkFuelProgram (src : Reg) (prog : Array Insn) (invs : Array AbsState)
 /-- Helpers may use the full callee-saved register set. No instruction,
     even a subtraction from RBP, cuts an edge of their control-flow graph. -/
 def acyclicInsn : Insn → Bool
-  | .trap | .unsafeOp | .ioSubmit .. | .ioReclaim .. | .stackZero .. | .assertFact .. => false
+  | .trap | .unsafeOp | .ioSubmit .. | .ioReclaim .. | .stackZero .. | .assertFact .. | .tailCallTable .. => false
   | .callSafe _ io .. => !io
   | _ => true
 

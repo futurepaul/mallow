@@ -226,6 +226,36 @@ private def armJumpTable (swap : Bool) : Bool :=
 theorem arm_accepts_jmp_table : armJumpTable false = true := by decide +kernel
 theorem arm_rejects_swapped_jmp_table : armJumpTable true = false := by decide +kernel
 
+private def armTailTable (swap : Bool) : Bool :=
+  let ir : Cfg.Proc := ⟨[0, 1], #[
+    ⟨[], [], .tailCallTable 0 "op_halt" ["op_add", "op_sub", "op_halt"] [0, 1]⟩]⟩
+  -- 0: cmpImm x0, #3
+  -- 1: b.hs +7 (pc 8: b op_halt at pc 20)
+  -- 2: adr x16, .+12 (pc 5)
+  -- 3: addShift x16, x16, x0, lsl #2
+  -- 4: br x16
+  -- 5: b +5  (pc 10: op_add)
+  -- 6: b +9  (pc 15: op_sub)  -- swapped with pc 20 when swap = true
+  -- 7: b +13 (pc 20: op_halt)
+  -- 8: b +12 (pc 20: op_halt)
+  let t1 : BitVec 26 := if swap then 14 else 9
+  let t2 : BitVec 26 := if swap then 8 else 13
+  let code : Array Arm64Insn := #[
+    .cmpImm .w64 .x0 3, .bCond .hs 7, .adr .x16 12, .addShift .w64 .x16 .x16 .x0 2, .br .x16,
+    .b 5, .b t1, .b t2, .b 12, .ret,
+    .ret, .ret, .ret, .ret, .ret,
+    .ret, .ret, .ret, .ret, .ret,
+    .ret]
+  let targets : List ProcGrant := [
+    ⟨"op_add", false, 0, [], 0, false, none, [], [], [], [], 10, 15⟩,
+    ⟨"op_sub", false, 0, [], 0, false, none, [], [], [], [], 15, 20⟩,
+    ⟨"op_halt", false, 0, [], 0, false, none, [], [], [], [], 20, 21⟩]
+  checkArm64CfgTv ir code
+    ⟨⟨0, 9, #[⟨0, [(0, .reg .x0), (1, .reg .x1)]⟩], #[]⟩, [], targets⟩
+
+theorem arm_accepts_tail_table : armTailTable false = true := by decide +kernel
+theorem arm_rejects_swapped_tail_table : armTailTable true = false := by decide +kernel
+
 end CfgRegression
 
 /-- Also emitted independently by arm_fixture in arm64_obj_tests.blood. -/

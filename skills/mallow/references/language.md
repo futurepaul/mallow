@@ -81,6 +81,26 @@ export proc fold(xs: slice<u32>, op: Op) -> u32 {
 - `check i < s.len;` traps if false, and the compiler knows it is true afterwards. `check static N == 8;` is decided at compile time.
 - `comptime for i in 0..4 { … }` unrolls. `comptime if` picks a branch.
 
+### Dispatch through a procedure table
+
+```rust mlw
+target x86_64, arm64, wasm32;
+
+table ops = [inc_word, double_word];
+
+export proc dispatch(i: u64, x: u64) -> u64 {
+  return tailcall ops[i else keep_word](x);
+}
+
+proc inc_word(x: u64) -> u64 { return x + 1; }
+proc double_word(x: u64) -> u64 { return x + x; }
+proc keep_word(x: u64) -> u64 { return x; }
+```
+
+The index is unsigned. An index at least `len(ops)` selects the mandatory default. Tables hold 1 to 4096 same-module procedures. Every entry and the default must have the same signature and calling convention. Native arguments must fit in registers. Use a Wasm engine with tail-call support.
+
+A table tail call releases the current frame. Cycles can use these transfers exclusively. With `bounded(fuel)`, pass the unchanged fuel parameter in the same position to every bounded target. Each transfer consumes one unit and exhaustion returns zero.
+
 ## Arithmetic
 
 - Integers wrap. The result has the operands' width: `u32 + u32` is a `u32`, even in a `u64` lease.

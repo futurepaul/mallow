@@ -29,29 +29,33 @@ theorem RunToRet.finish {im e n s u root fs} (run : RunToRet im e n s u)
 namespace Fuel
 variable {im : Image} {s t : State} {pc : Nat} {i : Arm64Insn}
 
-private theorem put_keep (s : State) {d : R} (ne : Arm64Reg.x15 ≠ d) (v : X) :
-    (s.put d v).x .x15 = s.x .x15 := by
+private theorem put_keep_reg (s : State) {r d : R} (ne : r ≠ d) (v : X) :
+    (s.put d v).x r = s.x r := by
   unfold State.put
-  split <;> try split <;> simp [ne]
-  rfl
+  split
+  · rfl
+  · split
+    · rfl
+    · simp [ne]
 
-private theorem branch_step {take : Bool} {k : Int} (hp : s.pc = im.base + 4*pc)
+private theorem branch_step_reg {r : R} {take : Bool} {k : Int} (hp : s.pc = im.base + 4*pc)
     (st : branch s take k = some t) :
-    (t.pc-im.base)/4 = ((pc : Int) + if take then k else 1).toNat ∧ t.x .x15 = s.x .x15 := by
+    (t.pc-im.base)/4 = ((pc : Int) + if take then k else 1).toNat ∧ t.x r = s.x r := by
   simp [branch,guard,Option.bind_eq_some_iff] at st
   obtain ⟨_,rfl⟩ := st
   cases take <;> simp <;> omega
 
 set_option maxHeartbeats 1000000 in
-private theorem regular_step (hp : s.pc = im.base + 4*pc) (ok : regular i = true)
+private theorem preservesReg_step {r : R}
+    (hp : s.pc = im.base + 4*pc) (ok : preservesReg r i = true)
     (nr : i ≠ .ret) (st : step im s i = some t)
     (hbr : ∀ n, i = .br n → (t.pc - im.base) / 4 ∈ exits im.code pc i) :
-    (t.pc-im.base)/4 ∈ exits im.code pc i ∧ t.x .x15 = s.x .x15 := by
+    (t.pc-im.base)/4 ∈ exits im.code pc i ∧ t.x r = s.x r := by
   have valid : i.valid = true := by
     by_cases h : i.valid = true
     · exact h
     simp [step,guard,h,Option.bind_eq_some_iff] at st
-  cases i <;> simp only [regular,decide_eq_true_eq,Bool.false_eq_true] at ok <;> try contradiction
+  cases i <;> simp only [preservesReg,decide_eq_true_eq,Bool.false_eq_true] at ok <;> try contradiction
   case br n =>
     simp [step, valid, guard, Option.bind_eq_some_iff] at st
     obtain ⟨_, rfl⟩ := st
@@ -59,9 +63,9 @@ private theorem regular_step (hp : s.pc = im.base + 4*pc) (ok : regular i = true
   all_goals
     simp only [step,valid,guard,ite_true,pure,Option.bind_eq_bind,Option.bind_some] at st
     simp only [exits,List.mem_cons,List.not_mem_nil,or_false]
-  case b => exact branch_step hp st
+  case b => exact branch_step_reg hp st
   case cbz | cbnz | tb | tbnz63 | bCond =>
-    obtain ⟨pos,eq⟩ := branch_step hp st
+    obtain ⟨pos,eq⟩ := branch_step_reg (r := r) hp st
     refine ⟨?_,eq⟩
     rw [pos]
     split <;> simp
@@ -77,9 +81,15 @@ private theorem regular_step (hp : s.pc = im.base + 4*pc) (ok : regular i = true
     first
     | exact True.intro
     | rfl
-    | exact put_keep _ ok _
-    | rw [put_keep _ ok.2,put_keep _ ok.1]
-    | apply put_keep; exact of_decide_eq_true ((Bool.or_eq_true_iff.mp ok).resolve_left (by assumption))
+    | exact put_keep_reg _ ok _
+    | rw [put_keep_reg _ ok.2,put_keep_reg _ ok.1]
+    | apply put_keep_reg _; exact of_decide_eq_true ((Bool.or_eq_true_iff.mp ok).resolve_left (by assumption))
+
+private theorem regular_step (hp : s.pc = im.base + 4*pc) (ok : regular i = true)
+    (nr : i ≠ .ret) (st : step im s i = some t)
+    (hbr : ∀ n, i = .br n → (t.pc - im.base) / 4 ∈ exits im.code pc i) :
+    (t.pc-im.base)/4 ∈ exits im.code pc i ∧ t.x .x15 = s.x .x15 :=
+  preservesReg_step (r := .x15) hp ok nr st hbr
 
 private theorem guarded_positive (hp : s.pc = im.base + 4*pc)
     (g : guarded im.code pc i = true) (st : step im s i = some t)
@@ -88,7 +98,7 @@ private theorem guarded_positive (hp : s.pc = im.base + 4*pc)
   split at g
   · have dist := of_decide_eq_true (Bool.and_eq_true_iff.mp g).1
     simp only [step,guard,Arm64Insn.valid,pure,Option.bind_eq_bind] at st
-    obtain ⟨pos,eq⟩ := branch_step hp st
+    obtain ⟨pos,eq⟩ := branch_step_reg (r := .x15) hp st
     rw [eq]
     by_cases z : s.x .x15 = 0
     · simp [clip,State.read,z] at pos
@@ -169,9 +179,10 @@ theorem acyclic {p code} (ok : graph p code = true) : WellFounded (Callee p code
 
 -- Only a proposal. Every root and helper call must land in the checked
 -- set below. Unrelated procedures may contain loops and use X15 freely.
-private def helpers (p : Arm64Policy) (code : Array Arm64Insn) : List String :=
+private def helpers (gs : List Arm64Policy) (p : Arm64Policy) (code : Array Arm64Insn) : List String :=
+  let roots := gs.flatMap fun q => calls q code
   (p.targets.mergeSort (fun a b => a.stackBytes ≥ b.stackBytes)).foldl (fun names q =>
-    if q.name ∈ names then calls (p.forProc q) code ++ names else names) (calls p code)
+    if q.name ∈ names then calls (p.forProc q) code ++ names else names) roots
 
 private def allowed (p : Arm64Policy) (names : List String) (depth : Nat) : Arm64Insn → Bool
   | .bl name => decide (name ∈ names ∧ ∃ q ∈ p.targets, q.name = name ∧ q.stackBytes < depth)
@@ -195,9 +206,22 @@ private def rootCheck (p : Arm64Policy) (code : Array Arm64Insn) (r : R)
       (allow i && decide (p.start < pc ∧ pc+1 < limit p code ∧ rank pc < rank (pc+1) ∧
         rank pc < code.size ∧ code[pc+1]?.any debit ≠ true))
 
+private def groupCheck (p : Arm64Policy) (code : Array Arm64Insn) (r : R)
+    (allow : Arm64Insn → Bool) :=
+  let gs := p :: (tailGroup p code).map p.forProc
+  let order := groupRanks gs code
+  let rank := fun pc => order.getD pc code.size
+  let syncArr := groupSync gs code r
+  let sync := fun pc => syncArr.getD pc false
+  r.code.toNat < 8 &&
+    gs.all fun q =>
+      decide (q.start < limit q code ∧ q.stackBytes ≤ p.stackBytes) &&
+      (pcs q code).all fun pc => code[pc]?.any (checkGroupAt gs q code r rank sync allow pc)
+
 def moduleCheck (p : Arm64Policy) (code : Array Arm64Insn) (r : R) :=
-  let names := helpers p code
-  graph p code && checkHelpers p code names && rootCheck p code r (allowed p names p.stackBytes)
+  let gs := p :: (tailGroup p code).map p.forProc
+  let names := helpers gs p code
+  graph p code && checkHelpers p code names && groupCheck p code r (allowed p names p.stackBytes)
 
 -- Count smaller grants, not bytes: even a very large ABI allowance
 -- contributes at most one level per symbol to the step bound.
@@ -409,6 +433,220 @@ private theorem terminates {p : Arm64Policy} {r : R} {e : State} (safe : Safe im
   · simp only [credit,ite_true,Nat.add_mul,Nat.one_mul]
     omega
 
+private theorem reg_ne_special {r : R} (hr : r.code.toNat < 8) :
+    r ≠ .sp ∧ r ≠ .xzr ∧ r ≠ .x15 := by
+  cases r <;> simp [Arm64Reg.code] at hr <;> decide
+
+private theorem terminatesGroup {p : Arm64Policy} {r : R} {e : State} (safe : Safe im e)
+    {allow : Arm64Insn → Bool} {unit : Nat} (posUnit : 0 < unit)
+    (runs : CallRuns im e allow unit) (ok : groupCheck p im.code r allow = true)
+    (layout : Layout im) (entry : e.pc = im.base + 4*p.start) :
+    ReturnsWithin im e ((((e.read r).toNat + 1) * im.code.size) * unit) e := by
+  let gs := p :: (tailGroup p im.code).map p.forProc
+  let rank := fun pc => (groupRanks gs im.code).getD pc im.code.size
+  let sync := fun pc => (groupSync gs im.code r).getD pc false
+  simp only [groupCheck, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ok
+  obtain ⟨hr8, allG⟩ := ok
+  have hpMem : p ∈ gs := List.mem_cons_self
+  have ⟨hrSp, hrZr, hr15⟩ := reg_ne_special hr8
+  have go : ∀ k (q : Arm64Policy) s pc, q ∈ gs → Reachable im e [e] s → (s.pc-im.base)/4 = pc →
+      q.start ≤ pc → pc < limit q im.code →
+      (im.code[pc]?.any debit = true → 0 < (s.x .x15).toNat) →
+      (pc = q.start ∨ sync pc = true → s.read r = s.x .x15) →
+      (s.x .x15).toNat * im.code.size + (im.code.size - rank pc) ≤ k →
+      ReturnsWithin im e (k*unit) s := by
+    intro k
+    induction k with
+    | zero =>
+      intro q s pc hq _ _ lo hi _ _ budget
+      have hqChk := allG q hq
+      have chk := hqChk.2 pc (inPcs lo hi)
+      cases eq : im.code[pc]? with
+      | none => simp [eq] at chk
+      | some i =>
+        simp only [eq, Option.any_some, checkGroupAt, Bool.and_eq_true, decide_eq_true_eq] at chk
+        have : rank pc < im.code.size := chk.1
+        omega
+    | succ k ih =>
+      intro q s pc hq reach pos lo hi positive hsync budget
+      obtain ⟨_,_,_,_,i,fi,_,ret,progress⟩ := safe _ _ _ reach
+      obtain ⟨hp,word⟩ := pc_of_fetch layout.1 fi
+      rw [pos] at hp word
+      have hqChk := allG q hq
+      have chk := hqChk.2 pc (inPcs lo hi)
+      simp only [word, Option.any_some, checkGroupAt, Bool.and_eq_true, decide_eq_true_eq] at chk
+      obtain ⟨bound, body⟩ := chk
+      change rank pc < im.code.size at bound
+      rw [Nat.succ_mul]
+      rcases Bool.or_eq_true_iff.mp body with normal | call
+      case inr =>
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at call
+        obtain ⟨call, low, high, inc, nd, nsync⟩ := call
+        change rank pc < rank (pc+1) at inc
+        obtain ⟨name, t, v, m, rfl, st, child, lt, back, dst, keep⟩ := runs reach fi hp (fits hi) call
+        have next : (resume v).x .x15 = s.x .x15 := keep
+        have nbudget : ((resume v).x .x15).toNat * im.code.size + (im.code.size - rank (pc+1)) ≤ k := by
+          rw [next]; omega
+        obtain ⟨u, run⟩ := ih q _ (pc+1) hq back dst (by omega) high
+          (fun d => (nd d).elim) (fun hs => by
+            rcases hs with h1 | h2
+            · omega
+            · change sync (pc+1) = false at nsync
+              simp [nsync] at h2) nbudget
+        exact ⟨u, .call fi st child run (by omega)⟩
+      simp only [Bool.and_eq_true, List.all_eq_true] at normal
+      obtain ⟨op, edges⟩ := normal
+      by_cases nr : i = .ret
+      · subst i
+        exact ⟨s, .ret fi (ret rfl) rfl (by omega)⟩
+      have nc : ∀ n, i ≠ .bl n := by rintro n rfl; split at op <;> contradiction
+      obtain ⟨t, st, hbr⟩ := progress.resolve_right (by rintro ⟨_, rfl⟩; split at op <;> contradiction)
+      rw [word] at positive
+      have hstep : (t.pc - im.base) / 4 ∈ exits im.code pc i ∧
+          (t.x .x15).toNat ≤ (s.x .x15).toNat ∧
+          (debit i = true → (t.x .x15).toNat < (s.x .x15).toNat) ∧
+          ((!debit i && (pc == q.start || syncs r i || (sync pc && preservesReg r i))) = true →
+            t.read r = t.x .x15) := by
+        split at op
+        · rename_i heq
+          unfold init at op
+          split at op
+          · have hrEq := of_decide_eq_true op
+            subst hrEq
+            simp [step, guard, Option.bind_eq_some_iff] at st
+            obtain ⟨_, rfl⟩ := st
+            have hsr := hsync (Or.inl heq)
+            refine ⟨by simp [exits]; omega, by simp [State.put, clip, hsr], by simp [debit], fun _ => ?_⟩
+            simp [State.read, State.put, hrSp, hrZr, hr15, clip]
+          · contradiction
+        · rename_i hne
+          by_cases hd : debit i = true
+          · have pos15 := positive hd
+            unfold debit at hd
+            split at hd
+            · have hk := beq_iff_eq.mp hd
+              subst hk
+              cases st
+              have ge : 1#64 ≤ s.x .x15 := BitVec.le_def.mpr pos15
+              have lt : (s.x .x15 - 1#64).toNat < (s.x .x15).toNat := by
+                rw [BitVec.toNat_sub_of_le ge]; change _ - 1 < _; omega
+              exact ⟨List.mem_singleton.mpr (by change (s.pc+4-im.base)/4 = pc+1; omega),
+                Nat.le_of_lt lt, fun _ => lt, by simp [debit]⟩
+            · contradiction
+          · have hreg := (Bool.or_eq_true_iff.mp op).resolve_left hd
+            obtain ⟨edge, keq⟩ := regular_step hp hreg nr st (by simpa [pos] using hbr)
+            refine ⟨edge, by simp [keq], fun d => (hd d).elim, fun hout => ?_⟩
+            simp only [hd, Bool.not_false, Bool.true_and, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hout
+            rcases hout with (heq | hsyn) | ⟨hs1, hpr⟩
+            · exact (hne heq).elim
+            · unfold syncs at hsyn
+              split at hsyn <;> try contradiction
+              rename_i d
+              have hdEq := of_decide_eq_true hsyn
+              subst hdEq
+              simp [step, guard, Option.bind_eq_some_iff] at st
+              obtain ⟨_, rfl⟩ := st
+              simp [State.read, State.put, hrSp, hrZr, clip]
+            · obtain ⟨_, hreq⟩ := preservesReg_step (r := r) hp hpr nr st (by simpa [pos] using hbr)
+              have hsr : s.read r = s.x .x15 := hsync (Or.inr hs1)
+              simp only [State.read, beq_iff_eq, hrSp, hrZr, ↓reduceIte] at hsr ⊢
+              rw [hreq, keq, hsr]
+      obtain ⟨edge, le, lt, hsyncOut⟩ := hstep
+      let dst := (t.pc - im.base) / 4
+      have hedge := edges dst edge
+      unfold checkGroupEdge at hedge
+      dsimp only at hedge
+      split at hedge
+      · rename_i hloc
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hloc hedge
+        obtain ⟨⟨order, guarded⟩, hsynDst⟩ := hedge
+        suffices ReturnsWithin im e (k*unit) t by
+          obtain ⟨u, run⟩ := this
+          exact ⟨u, .next fi nr nc st run (by omega)⟩
+        refine ih q t dst hq (.next reach fi nr nc st) rfl (Nat.le_of_lt hloc.1) hloc.2 ?_ ?_ ?_
+        · intro d
+          have g := (Bool.or_eq_true_iff.mp guarded).resolve_left (by simp; exact d)
+          exact guarded_positive hp (Bool.and_eq_true_iff.mp g).2 st
+            (of_decide_eq_true (Bool.and_eq_true_iff.mp g).1)
+        · intro hs
+          rcases hs with h1 | h2
+          · omega
+          · change (!sync dst || _) = true at hsynDst
+            exact hsyncOut ((Bool.or_eq_true_iff.mp hsynDst).resolve_left (by simp [h2]))
+        · rcases Bool.or_eq_true_iff.mp order with spent | inc
+          · have drop := Nat.mul_le_mul_right im.code.size (lt spent)
+            rw [Nat.succ_mul] at drop
+            omega
+          · have : rank pc < rank dst := of_decide_eq_true inc
+            have := Nat.mul_le_mul_right im.code.size le
+            omega
+      · simp only [Bool.and_eq_true, List.any_eq_true, beq_iff_eq, decide_eq_true_eq] at hedge
+        obtain ⟨⟨⟨⟨hb, q', hq', hqStart⟩, hrank⟩, hndeb⟩, hsynPc⟩ := hedge
+        change rank pc < rank dst at hrank
+        have hq'Chk := allG q' hq'
+        have htr : t.read r = t.x .x15 := by
+          cases i <;> simp at hb
+          simp [step, guard, branch, Option.bind_eq_some_iff] at st
+          obtain ⟨_, _, rfl⟩ := st
+          exact hsync (Or.inr hsynPc)
+        suffices ReturnsWithin im e (k*unit) t by
+          obtain ⟨u, run⟩ := this
+          exact ⟨u, .next fi nr nc st run (by omega)⟩
+        refine ih q' t dst hq' (.next reach fi nr nc st) rfl (by omega) (by omega)
+          (fun d => by simp [d] at hndeb) (fun _ => htr) ?_
+        have := Nat.mul_le_mul_right im.code.size le
+        omega
+  -- Take step 0 at p.start (mov x15, r) so go starts with x15 = e.read r = r.
+  have hpChk := allG p hpMem
+  obtain ⟨_,_,_,_,i0,fi0,_,ret0,prog0⟩ := safe _ _ _ .start
+  obtain ⟨hp0, word0⟩ := pc_of_fetch layout.1 fi0
+  have hpc0 : (e.pc - im.base) / 4 = p.start := by omega
+  rw [hpc0] at hp0 word0
+  have chk0 := hpChk.2 p.start (inPcs (Nat.le_refl _) hpChk.1.1)
+  simp only [word0, Option.any_some, checkGroupAt, Bool.and_eq_true, decide_eq_true_eq] at chk0
+  have body0 := (Bool.or_eq_true_iff.mp chk0.2).resolve_right (by
+    intro hc
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    exact Nat.lt_irrefl _ hc.2.1)
+  simp only [Bool.and_eq_true, List.all_eq_true, ite_true] at body0
+  obtain ⟨hinit0, hedges0⟩ := body0
+  unfold init at hinit0
+  split at hinit0 <;> try contradiction
+  cases of_decide_eq_true hinit0
+  have nr0 : Arm64Insn.mov .w64 .x15 r ≠ .ret := by simp
+  have nc0 : ∀ n, Arm64Insn.mov .w64 .x15 r ≠ .bl n := by intro n; simp
+  obtain ⟨e1, st0, _⟩ := prog0.resolve_right (by rintro ⟨_, h⟩; cases h)
+  have hst0 := st0
+  simp [step, guard, Arm64Insn.valid, Option.bind_eq_some_iff] at hst0
+  obtain ⟨_, rfl⟩ := hst0
+  have hedge0 := hedges0 (p.start + 1) (by simp [exits])
+  unfold checkGroupEdge at hedge0
+  dsimp only at hedge0
+  have hloc0 : p.start < p.start + 1 ∧ p.start + 1 < limit p im.code := by
+    split at hedge0
+    · rename_i h; simpa only [Bool.and_eq_true, decide_eq_true_eq] using h
+    · simp at hedge0
+  simp only [hloc0.1, hloc0.2, decide_true, Bool.and_self, ↓reduceIte, debit, Bool.false_or,
+    Bool.and_eq_true, decide_eq_true_eq] at hedge0
+  have hrank1 : 0 < rank (p.start + 1) := Nat.lt_of_le_of_lt (Nat.zero_le _) hedge0.1.1
+  have hndeb1 : im.code[p.start + 1]?.any debit = false := by
+    rcases Bool.or_eq_true_iff.mp hedge0.1.2 with h1 | h2
+    · simpa using h1
+    · simp [guarded] at h2
+  let e1 : State := ({e with pc := e.pc + 4} : State).put .x15 (clip .w64 (e.read r))
+  have he1x15 : e1.x .x15 = e.read r := by simp [e1, State.put, clip]
+  have he1r : e1.read r = e1.x .x15 := by simp [e1, State.read, State.put, hrSp, hrZr, hr15, clip]
+  have he1pc : (e1.pc - im.base) / 4 = p.start + 1 := by simp [e1, put_pc]; omega
+  obtain ⟨u, run1⟩ := go ((e.read r).toNat * im.code.size + (im.code.size - rank (p.start + 1)))
+    p e1 (p.start + 1) hpMem (.next .start fi0 nr0 nc0 st0) he1pc (by omega) hloc0.2
+    (fun d => by simp [hndeb1] at d) (fun _ => he1r) (by rw [he1x15]; exact Nat.le_refl _)
+  have hlt : ((e.read r).toNat * im.code.size + (im.code.size - rank (p.start + 1))) * unit <
+      (((e.read r).toNat + 1) * im.code.size) * unit := by
+    apply Nat.mul_lt_mul_of_pos_right _ posUnit
+    rw [Nat.add_mul, Nat.one_mul]
+    omega
+  exact ⟨u, .next fi0 nr0 nc0 st0 run1 hlt⟩
+
 end Fuel
 
 /-- At module scope, safety is checked on the original bytes with the same
@@ -444,7 +682,7 @@ theorem arm64_bounded_module_terminates {p : Arm64Policy} {im : Image} {e : Stat
     ReturnsWithin im e (((e.read r).toNat + 1) * moduleStepBound p im.code.size) e := by
   simp only [checkArm64ModuleFuel,fuel,Fuel.moduleCheck,Bool.and_eq_true] at checked
   rw [moduleStepBound,← Nat.mul_assoc]
-  exact Fuel.terminates safe (Fuel.positive ..)
+  exact Fuel.terminatesGroup safe (Fuel.positive ..)
     (Fuel.callRuns safe layout he checked.1.2 p.stackBytes) checked.2 layout he.pc
 
 /-- Deterministic A64 execution reaches a clean RET within the stated

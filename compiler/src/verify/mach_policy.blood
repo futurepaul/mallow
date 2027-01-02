@@ -51,6 +51,8 @@ pub struct SourceProc {
     pub frame_bytes: u32
     /// Named callees declared in the same module, in source order.
     pub calls: Vec<str>
+    /// Named tail-call targets declared in the same module (zero stack growth).
+    pub tail_calls: Vec<str> = []
     /// Globals of the same module that the body mentions, by local ID.
     pub globals: Vec<u32>
     /// The body may move ownership to or from the kernel.
@@ -175,12 +177,25 @@ priv fn SourcePolicy.link_filtered(mut policy: SourcePolicy, ir: mallow.ir.IrMod
 priv fn source_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, module: u64) -> SourceProc {
     let transfers = false
     let calls: Vec<str> = []
+    let tail_calls: Vec<str> = []
     let globals: Vec<u32> = []
     for op in pr.ops {
         match op {
             .Call { callee, .. } => if idx.proc_by_name.get_cloned(callee) is .Some(i) {
                 transfers = transfers || idx.procs[i].kind is .Io
                 calls.push(callee.clone())
+            }
+            .TailCallTable { default_proc, targets, .. } => {
+                if idx.proc_by_name.get_cloned(default_proc) is .Some(i) {
+                    transfers = transfers || idx.procs[i].kind is .Io
+                    if !tail_calls.contains(default_proc) { tail_calls.push(default_proc.clone()) }
+                }
+                for tgt in targets {
+                    if idx.proc_by_name.get_cloned(tgt) is .Some(i) {
+                        transfers = transfers || idx.procs[i].kind is .Io
+                        if !tail_calls.contains(tgt) { tail_calls.push(tgt.clone()) }
+                    }
+                }
             }
             .IoSubmit { .. } | .IoReclaim { .. } => transfers = true
             .GlobalAddr { gid, .. } | .LoadGlobal { gid, .. } | .StoreGlobal { gid, .. }
@@ -203,6 +218,7 @@ priv fn source_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, module: u6
         slots: pr.slots.map { sl => SourceSlot { size: sl.size, is_array: sl.ty is .Array { .. } } }
         frame_bytes: pr.slot_frame_bytes
         calls
+        tail_calls
         globals
         transfers
     }
@@ -568,26 +584,76 @@ priv fn wire_name16(mut out: Vec<u8>, name: str) -> bool {
     true
 }
 
-/// One 4 KiB allowance per level of the static call tree. Lean checks the
-/// live frame plus the entire child budget at every branch-and-link. A body
-/// which reaches recursion or an unlinked callee gets no budget.
+/// One 4 KiB allowance per level of the static non-tail call tree. Lean checks
+/// the live frame plus the entire child budget at every branch-and-link, and
+/// `target <= caller` at every tail branch. Pure tail-call cycles share the
+/// maximum budget of their group; any cycle containing a non-tail call or an
+/// unlinked callee gets no budget.
 priv fn SourcePolicy.stack_budgets(p: SourcePolicy) -> Map<str, u32> {
     let budgets: Map<str, u32> = Map.new()
-    for _ in 0..p.procs.len() {
-        let changed = false
-        for pr in p.procs {
-            if pr.kind is .Gpu || budgets.contains(pr.name) { continue }
-            let depth = 0u32
-            let ready = for callee in pr.calls {
-                if budgets.get_cloned(callee) is .Some(child) { depth = std.num.max(depth, child) }
-                else { break false }
-            } else { true }
-            if ready {
-                budgets.insert(pr.name.clone(), depth + A6P1_STACK_BUDGET)
-                changed = true
+    let non_gpu: Vec<u64> = []
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..p.procs.len() {
+        if p.procs[i].kind is .Gpu { continue }
+        by_name.insert(p.procs[i].name.clone(), non_gpu.len())
+        non_gpu.push(i)
+    }
+    let n = non_gpu.len()
+    let adj: Vec<Vec<u64>> = Vec.filled(n, [])
+    let tail_adj: Vec<Vec<u64>> = Vec.filled(n, [])
+    let invalid: Vec<bool> = Vec.filled(n, false)
+    for u in 0..n {
+        let pr = p.procs[non_gpu[u]]
+        for c in pr.calls {
+            if by_name.get_cloned(c) is .Some(v) {
+                if !adj[u].contains(v) { adj[u].push(v) }
+            } else {
+                invalid[u] = true
             }
         }
+        for t in pr.tail_calls {
+            if by_name.get_cloned(t) is .Some(v) {
+                if !tail_adj[u].contains(v) { tail_adj[u].push(v) }
+            } else {
+                invalid[u] = true
+            }
+        }
+    }
+    // Reject any node that can reach an invalid node or a cycle containing a non-tail call.
+    let bad: Vec<bool> = invalid.clone()
+    for u in 0..n {
+        for v in adj[u] {
+            if graph_reaches(n, adj, tail_adj, v, u) { bad[u] = true }
+        }
+    }
+    for _ in 0..n {
+        let changed = false
+        for u in 0..n {
+            if bad[u] { continue }
+            for v in adj[u] { if bad[v] { bad[u] = true; changed = true } }
+            for v in tail_adj[u] { if bad[v] { bad[u] = true; changed = true } }
+        }
         if !changed { break }
+    }
+    let depth: Vec<u32> = Vec.filled(n, A6P1_STACK_BUDGET)
+    for _ in 0..(n + 1) {
+        let changed = false
+        for u in 0..n {
+            if bad[u] { continue }
+            let cur = depth[u]
+            for v in adj[u] {
+                let need = depth[v] + A6P1_STACK_BUDGET
+                if need > cur { cur = need }
+            }
+            for v in tail_adj[u] {
+                if depth[v] > cur { cur = depth[v] }
+            }
+            if cur > depth[u] { depth[u] = cur; changed = true }
+        }
+        if !changed { break }
+    }
+    for u in 0..n {
+        if !bad[u] { budgets.insert(p.procs[non_gpu[u]].name.clone(), depth[u]) }
     }
     budgets
 }
@@ -801,6 +867,9 @@ priv fn wasm_reachable_statics(p: SourcePolicy, link: WasmPlacement, root: u64) 
             if link.static_ids[pr.module].get_cloned(gid) is .Some(d) { let _ = found.insert(d) }
         }
         for callee in pr.calls {
+            if link.calls[pr.module].get_cloned(callee) is .Some(body) { pending.push(body.to_u64()) }
+        }
+        for callee in pr.tail_calls {
             if link.calls[pr.module].get_cloned(callee) is .Some(body) { pending.push(body.to_u64()) }
         }
     }
@@ -1051,6 +1120,15 @@ priv fn x86_reach(modules: Vec<WorkspaceModuleResult>, root: u64) -> X86Reach {
                         next
                     }
                     work.push((dep_part, callee.clone()))
+                }
+            } else if op is .TailCallTable { default_proc, targets, .. } {
+                if ir.index.proc_by_name.get_cloned(default_proc) is .Some(si) && !ir.index.procs[si].is_extern {
+                    work.push((pi, default_proc.clone()))
+                }
+                for tgt in targets {
+                    if ir.index.proc_by_name.get_cloned(tgt) is .Some(si) && !ir.index.procs[si].is_extern {
+                        work.push((pi, tgt.clone()))
+                    }
                 }
             } else if is_raw && op is .InlineAsm { operands, .. } {
                 for operand in operands {

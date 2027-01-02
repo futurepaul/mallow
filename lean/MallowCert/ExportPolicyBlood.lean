@@ -27,6 +27,7 @@ def exportPolicyBlood : String :=
     ("A6P1_HERMETIC", armHermetic),
     ("WASM_POLICY_HERMETIC", wasmHermetic),
     ("WASM_POLICY_CONST_TIME", wasmConstTime),
+    ("WASM_POLICY_TABLE", wasmTable),
     ("A6P1_FORMAT_MASK", armFormatMask),
     ("A6P1_LEAF_ELF", armLeafElf),
     ("A6P1_LEAF_MACHO", armLeafMachO),

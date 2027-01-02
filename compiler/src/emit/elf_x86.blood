@@ -26,12 +26,14 @@ pub struct EncodedProcLayout {
     pub bytes: Vec<u8>
     pub offsets: Vec<u64>
     pub relocations: Vec<ElfFixup>
+    pub tail_tables: Vec<(u64, u64, u32, Vec<u32>)> = []
 }
 
 priv struct Code {
     buf: std.bytes.Bytes
     branches: Vec<(u64, u32)>
     tables: Vec<(u64, u64, u32, Vec<u32>)>
+    tail_tables: Vec<(u64, u64, u32, Vec<u32>)>
     relocs: Vec<ElfFixup>
 }
 
@@ -45,17 +47,23 @@ priv fn Code.record_patch(
     mut c: Code,
     patch: mallow.isa.X86Patch,
     callees: u64 = 0,
-    table_info: Option<(u32, Vec<u32>)> = .None
+    table_info: Option<(u32, Vec<u32>, bool)> = .None
 ) fails { ElfEmitError } {
     match patch {
         .None => {}
         .Invalid => fail ElfEmitError { message: "invalid x86 instruction operands" }
         .Branch(target) => c.branches.push((c.buf.len() - 4, target))
         .Table { jae_stop, tbl_offset } => {
-            let .Some((def_pc, targets)) = table_info else {
+            let .Some((def_id, targets, is_tail)) = table_info else {
                 fail ElfEmitError { message: "missing x86 jump table metadata" }
             }
-            c.tables.push((jae_stop, tbl_offset, def_pc, targets.clone()))
+            if is_tail {
+                require_encoding(def_id.to_u64() < callees, "invalid tail-table default callee index")?
+                for t in targets { require_encoding(t.to_u64() < callees, "invalid tail-table callee index")? }
+                c.tail_tables.push((jae_stop, tbl_offset, def_id, targets.clone()))
+            } else {
+                c.tables.push((jae_stop, tbl_offset, def_id, targets.clone()))
+            }
         }
         .Global { offset, id, addend } => c.relocs.push(ElfFixup { offset, target: .Global(id), addend })
         .Callee { offset, id, addend } => {
@@ -66,8 +74,10 @@ priv fn Code.record_patch(
 }
 
 priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64) fails { ElfEmitError } {
-    let table_info: Option<(u32, Vec<u32>)> = if ins is .JmpTable { default_pc, targets, .. } {
-        .Some((default_pc, targets.clone()))
+    let table_info: Option<(u32, Vec<u32>, bool)> = if ins is .JmpTable { default_pc, targets, .. } {
+        .Some((default_pc, targets.clone(), false))
+    } else if ins is .TailCallTable { default_callee, targets, .. } {
+        .Some((default_callee, targets.clone(), true))
     } else { .None }
     let patch = mallow.isa.encode_x86_insn(mut c.buf, 0 - pr.caller_depth(pc).to_i64(), ins)
     if patch is .Invalid && ins is .VecPure { op: .RRR { .. } } {
@@ -84,15 +94,15 @@ pub fn encode_x86_proc_bytes(pr: X86Proc) -> Result<EncodedProcLayout, ElfEmitEr
 
 priv fn encode_proc(pr: X86Proc) -> EncodedProcLayout fails { ElfEmitError } {
     let .Safe(insns) = pr.body else { fail ElfEmitError { message: "unsafe procedure '${pr.name}'" } }
-    let c = Code { buf: std.bytes.Bytes.new(), branches: [], tables: [], relocs: [] }
+    let c = Code { buf: std.bytes.Bytes.new(), branches: [], tables: [], tail_tables: [], relocs: [] }
     let offsets: Vec<u64> = [0]
     for pc in 0..insns.len() {
         let first = c.relocs.len()
         c.insn(insns[pc], pr, pc) catch {
             ElfEmitError { message } => fail ElfEmitError { message: "${pr.name} PC $pc: $message" }
         }
-        let max_size: u64 = if insns[pc] is .JmpTable { targets, .. } {
-            31 + 4 * targets.len()
+        let max_size: u64 = if insns[pc] is .JmpTable { targets, .. } | .TailCallTable { targets, .. } {
+            36 + 4 * targets.len()
         } else if insns[pc] is .StackZero { .. } {
             19
         } else {
@@ -116,7 +126,7 @@ priv fn Code.end_insn(mut c: Code, mut offsets: Vec<u64>, first: u64, max_size: 
 }
 
 priv fn finish_proc(move c: Code, move offsets: Vec<u64>) -> EncodedProcLayout fails { ElfEmitError } {
-    let Code { buf, branches, tables, relocs } = move c
+    let Code { buf, branches, tables, tail_tables, relocs } = move c
     let bytes = std.bytes.Bytes.into_vec(move buf)
     for fix in branches {
         let target = fix.1.to_u64()
@@ -142,7 +152,7 @@ priv fn finish_proc(move c: Code, move offsets: Vec<u64>) -> EncodedProcLayout f
             for i in 0..4 { bytes[pos + i] = (d.to_u64() >> (8 * i)).to_u8() }
         }
     }
-    EncodedProcLayout { bytes, offsets, relocations: relocs }
+    EncodedProcLayout { bytes, offsets, relocations: relocs, tail_tables }
 }
 
 // ET_REL: fixed section indices, shdrs immediately after the ELF header.
@@ -330,6 +340,27 @@ priv fn write_elf(statics: Vec<X86Global>, procs: Vec<TextProc>) -> Vec<u8> fail
     let rela = std.bytes.Bytes.new()
     for i in 0..procs.len() {
         let base = defs[statics.len() + i].value
+        for tt in procs[i].layout.tail_tables {
+            let jae_stop = base + tt.0
+            let tbl_off = base + tt.1
+            let def_name = procs[i].callees[tt.2.to_u64()]
+            let .Some(def_dest) = positions.get_cloned(def_name) else {
+                fail ElfEmitError { message: "tail-table default target '$def_name' not defined in module" }
+            }
+            let def_delta = def_dest.to_i64() - jae_stop.to_i64()
+            require_encoding(fits_i32(def_delta), "tail-table default outside rel32")?
+            for j in 0..4 { text[jae_stop - 4 + j] = (def_delta.to_u64() >> (8 * j)).to_u8() }
+            for k in 0..tt.3.len() {
+                let tname = procs[i].callees[tt.3[k].to_u64()]
+                let .Some(tdest) = positions.get_cloned(tname) else {
+                    fail ElfEmitError { message: "tail-table target '$tname' not defined in module" }
+                }
+                let d = tdest.to_i64() - tbl_off.to_i64()
+                require_encoding(fits_i32(d), "tail-table entry outside int32")?
+                let pos = tbl_off + 4 * k
+                for j in 0..4 { text[pos + j] = (d.to_u64() >> (8 * j)).to_u8() }
+            }
+        }
         for fix in procs[i].layout.relocations {
             let name = match fix.target {
                 .Global(id) => {
@@ -1218,7 +1249,7 @@ priv fn unsafe_text(pr: X86Proc, scope: RawScope, globals: Map<str, u32>, procs:
             env.labels.insert(label.to_owned(), pc.to_u32())
         }
     }
-    let c = Code { buf: std.bytes.Bytes.new(), branches: [], tables: [], relocs: [] }
+    let c = Code { buf: std.bytes.Bytes.new(), branches: [], tables: [], tail_tables: [], relocs: [] }
     let offsets: Vec<u64> = [0]
     for pc in 0..insns.len() {
         let first = c.relocs.len()

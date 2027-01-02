@@ -221,6 +221,10 @@ pub fn stmt_parts(kind: StmtKind) -> (Vec<ExprId>, Vec<Vec<StmtId>>) {
     let bodies: Vec<Vec<StmtId>> = []
     match kind {
         .Lease { init, .. } | .Slot { init, .. } | .Return { value: init } => { if init is .Some(e) { exprs.push(e) } }
+        .TailCallTable { index, args, .. } => {
+            exprs.push(index)
+            for a in args { exprs.push(a) }
+        }
         .Assign { target, value, .. } => { exprs.push(target); exprs.push(value) }
         .ExprStmt(e) | .ComptimeLet { value: e, .. } | .Emit { value: e, .. } | .Check { cond: e, .. }
         | .GlobalStore { value: e, .. } | .CompileError(e) => exprs.push(e)
@@ -430,6 +434,11 @@ pub fn eval_builtin(m: Module, env: ComptimeEnv, callee: str, args: Vec<ExprId>)
         if ae.kind is .Ident(lname) {
             if env.list_consts.get_view(lname) is .Some(items) {
                 return .Some(items.len().to_i64())
+            }
+            for t in m.tables {
+                if t.name == lname {
+                    return .Some(t.entries.len().to_i64())
+                }
             }
         }
         if ae.kind is .ArrayLit(items) {
@@ -789,6 +798,7 @@ priv fn eval_rodata_stmts(
             }
             .Lease { .. } | .Slot { .. } | .Shared { .. } | .Assign { .. } | .ExprStmt(_)
             | .If { .. } | .Loop { .. } | .While { .. } | .For { .. } | .Break | .Continue | .Return { .. }
+            | .TailCallTable { .. }
             | .Check { .. } | .GlobalStore { .. } | .Label(_) | .CompileError(_) | .MatchEnum { .. }
             | .MatchTarget { .. } | .Unsafe { .. } | .Asm { .. } | .InlineScope { .. } | .BlockCall { .. } => {}
         }
@@ -887,6 +897,10 @@ priv fn collect_calls(m: Module, stmts: Vec<StmtId>, early: bool, mut calls: Vec
         match m.stmts[sid.idx.to_u64()].kind {
             .Lease { init, .. } | .Slot { init, .. } | .Return { value: init } => {
                 if init is .Some(eid) { expr_calls(m, eid, early, mut calls) }
+            }
+            .TailCallTable { index, args, .. } => {
+                expr_calls(m, index, early, mut calls)
+                for a in args { expr_calls(m, a, early, mut calls) }
             }
             .Assign { target, value, .. } => {
                 expr_calls(m, target, early, mut calls)
@@ -1060,7 +1074,7 @@ priv fn count_returns(m: Module, stmts: Vec<StmtId>) -> u64 {
     for sid in stmts {
         let kind = m.stmts[sid.idx.to_u64()].kind
         if kind is .InlineScope { .. } { continue }
-        if kind is .Return { .. } { n += 1 }
+        if kind is .Return { .. } | .TailCallTable { .. } { n += 1 }
         for body in stmt_parts(kind).1 { n += count_returns(m, body) }
     }
     n
@@ -1302,6 +1316,18 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
             }
             out.push(ex.module.add_stmt(Stmt { kind: .Return { value }, span: sp }))
         }
+        .TailCallTable { table, index, default_proc, args } => {
+            let all: Vec<ExprId> = [index]
+            for a in args { all.push(a) }
+            let expanded = expand_values(mut ex, move all, Set.new(), depth, mut out)
+            let new_index = expanded[0]
+            let new_args: Vec<ExprId> = []
+            for i in 1..expanded.len() { new_args.push(expanded[i]) }
+            out.push(ex.module.add_stmt(Stmt {
+                kind: .TailCallTable { table, index: new_index, default_proc, args: new_args }
+                span: sp
+            }))
+        }
         .Check { cond, is_static, pair_tag } => {
             let cond = expand_expr(mut ex, cond, depth, mut out)
             out.push(ex.module.add_stmt(Stmt { kind: .Check { cond, is_static, pair_tag }, span: sp }))
@@ -1466,6 +1492,12 @@ priv fn expand_expr_inner(
             return expand_expr_inner(mut ex, call, depth, value, mut out)
         }
         .Call { callee, args } => {
+            if callee == "len" && args.len() == 1 && !ex.env.proc_names.contains(callee)
+                && ex.module.exprs[args[0].idx.to_u64()].kind is .Ident(name)
+                && ex.module.tables.any({ t => t.name == name })
+                && eval_builtin(ex.module, ex.env, callee, args) is .Some(n) {
+                return ex.module.add_expr(Expr { kind: .IntLit { value: n.to_u64(), raw: "$n" }, span: sp })
+            }
             let args = expand_args(mut ex, callee, move args, sp, depth, mut out)
             if value && find_inline_proc(ex.module, callee) is .Some(pi) {
                 return inline_result(mut ex, pi, args, sp, depth, mut out)
@@ -1907,6 +1939,7 @@ priv fn declared_names(m: Module) -> Vec<Declared> {
     for c in m.consts { out.push(Declared { key: c.name.clone(), name: c.name.clone() }) }
     for r in m.rodatas { out.push(Declared { key: r.name.clone(), name: r.name.clone(), is_data: true }) }
     for g in m.globals { out.push(Declared { key: g.name.clone(), name: g.name.clone(), is_data: true }) }
+    for t in m.tables { out.push(Declared { key: ".table ${t.name}", name: t.name.clone(), is_hidden: true }) }
     for pr in m.procs {
         let is_linked = pr.is_export && !(pr.kind is .Inline)
         out.push(Declared {
@@ -1930,6 +1963,7 @@ priv fn rename_declared(mut m: Module, rename: Map<str, str>) {
     for c in mut m.consts { if rename.get_cloned(c.name) is .Some(name) { c.name = name } }
     for r in mut m.rodatas { if rename.get_cloned(r.name) is .Some(name) { r.name = name } }
     for g in mut m.globals { if rename.get_cloned(g.name) is .Some(name) { g.name = name } }
+    for t in mut m.tables { if rename.get_cloned(".table ${t.name}") is .Some(name) { t.name = name } }
     for pr in mut m.procs { if rename.get_cloned(".call ${pr.name}") is .Some(name) { pr.name = name } }
 }
 
@@ -1956,6 +1990,13 @@ priv fn rename_references(mut m: Module, rename: Map<str, str>) {
         }
         let names = rename.clone()
         m.rodatas[i].gen_body = clone_stmts_hygienic(mut m, m.rodatas[i].gen_body.clone(), "", mut names, none)
+    }
+    for i in 0..m.tables.len() {
+        for j in 0..m.tables[i].entries.len() {
+            if rename.get_cloned(".call ${m.tables[i].entries[j]}") is .Some(name) {
+                m.tables[i].entries[j] = name
+            }
+        }
     }
     for i in 0..m.procs.len() {
         if !(m.procs[i].kind is .Inline) { continue }
@@ -2132,6 +2173,14 @@ priv fn clone_stmts_hygienic(
             .Return { value } => {
                 let nv = clone_optional_expr(mut m, value, rename, expr_subst)
                 .Return { value: nv }
+            }
+            .TailCallTable { table, index, default_proc, args } => {
+                let ni = clone_expr_hygienic(mut m, index, rename, expr_subst)
+                let new_args: Vec<ExprId> = []
+                for a in args { new_args.push(clone_expr_hygienic(mut m, a, rename, expr_subst)) }
+                let nt = rename.get_cloned(".table $table") ?? table
+                let nd = rename.get_cloned(".call $default_proc") ?? default_proc
+                .TailCallTable { table: nt, index: ni, default_proc: nd, args: new_args }
             }
             .ComptimeIf { cond, then_body, else_body } => {
                 let nc = clone_expr_hygienic(mut m, cond, rename, expr_subst)

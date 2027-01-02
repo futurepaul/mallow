@@ -50,12 +50,16 @@ pub fn analyze_callgraph(ir: mallow.ir.IrModule, module_id: u32) -> CallGraphRep
         keys.push(ProcKey { module_id, proc_id: pr.id })
     }
 
-    // Build adjacency list of internal calls
+    // Build adjacency lists of internal non-tail calls (`adj`) and table tail calls (`tail_adj`).
+    // Non-tail calls grow the stack and cannot participate in any cycle (even mixed with tail calls).
+    // Pure tail-call cycles reuse the caller frame (`spDelta == 0`) and have finite stack depth!
     let adj: Vec<Vec<u64>> = []
+    let tail_adj: Vec<Vec<u64>> = []
     let has_extern_call: Vec<bool> = Vec.filled(n, false)
     for i in 0..n {
         let pr = ir.procs[i]
         let callees: Vec<u64> = []
+        let tcallees: Vec<u64> = []
         for op in pr.ops {
             if op is .Call { callee, .. } {
                 if name_to_idx.get_cloned(callee) is .Some(ci) {
@@ -65,12 +69,22 @@ pub fn analyze_callgraph(ir: mallow.ir.IrModule, module_id: u32) -> CallGraphRep
                 } else if !is_math_intrinsic(callee) {
                     has_extern_call[i] = true
                 }
+            } else if op is .TailCallTable { default_proc, targets, .. } {
+                if name_to_idx.get_cloned(default_proc) is .Some(ci) && !tcallees.contains(ci) {
+                    tcallees.push(ci)
+                }
+                for tgt in targets {
+                    if name_to_idx.get_cloned(tgt) is .Some(ci) && !tcallees.contains(ci) {
+                        tcallees.push(ci)
+                    }
+                }
             }
         }
         adj.push(move callees)
+        tail_adj.push(move tcallees)
     }
 
-    // 3-color DFS producing callee-first postorder and catching any cycle (E0356)
+    // 3-color DFS on non-tail edges producing callee-first postorder and catching non-tail cycles (E0356)
     let color: Vec<u8> = Vec.filled(n, 0u8)
     let order: Vec<u64> = []
     let found_cycle = false
@@ -90,6 +104,26 @@ pub fn analyze_callgraph(ir: mallow.ir.IrModule, module_id: u32) -> CallGraphRep
         }
     }
 
+    // Reject any mixed cycle containing at least one non-tail call edge (`u -call-> v -*-> u`)!
+    if !found_cycle {
+        for u in 0..n {
+            if found_cycle { break }
+            for v in adj[u] {
+                if graph_reaches(n, adj, tail_adj, v, u) {
+                    found_cycle = true
+                    let pr = ir.procs[u]
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0356",
+                        pr.span,
+                        "call graph cycle involving procedure '${pr.name}' is forbidden",
+                        "Mallow forbids cycles containing non-tail calls to guarantee static stack bounds"
+                    ))
+                    break
+                }
+            }
+        }
+    }
+
     if found_cycle {
         order = []
         for i in 0..n {
@@ -102,7 +136,7 @@ pub fn analyze_callgraph(ir: mallow.ir.IrModule, module_id: u32) -> CallGraphRep
         ranks[order[pos]] = pos.to_u32()
     }
 
-    // Compute exact local & bottom-up total stack depth
+    // Compute exact local & total stack depth via monotone fixed-point (handles cyclic tail-call graphs!).
     let local_stack: Vec<u32> = Vec.filled(n, 0u32)
     let total_stack: Vec<u32> = Vec.filled(n, 0u32)
     let call_ret_cost: u32 = match ir.target {
@@ -113,29 +147,36 @@ pub fn analyze_callgraph(ir: mallow.ir.IrModule, module_id: u32) -> CallGraphRep
 
     for i in 0..n {
         local_stack[i] = compute_local_stack_bytes(ir.procs[i])
+        total_stack[i] = if has_extern_call[i] { local_stack[i] + call_ret_cost } else { local_stack[i] }
+    }
+
+    if !found_cycle {
+        for _ in 0..(n + 1) {
+            let changed = false
+            for pi in 0..n {
+                let loc = local_stack[pi]
+                let worst = total_stack[pi]
+                for ci in adj[pi] {
+                    let needed = loc + call_ret_cost + total_stack[ci]
+                    if needed > worst { worst = needed }
+                }
+                for ci in tail_adj[pi] {
+                    let needed = total_stack[ci]
+                    if needed > worst { worst = needed }
+                }
+                if worst > total_stack[pi] {
+                    total_stack[pi] = worst
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
     }
 
     let max_stack: u32 = 0
-    for pi in order {
-        let loc = local_stack[pi]
-        let worst = loc
-        let callees = adj[pi].clone()
-        for ci in callees {
-            let child_total = total_stack[ci]
-            let needed = loc + call_ret_cost + child_total
-            if needed > worst {
-                worst = needed
-            }
-        }
-        if has_extern_call[pi] {
-            let ext_needed = loc + call_ret_cost
-            if ext_needed > worst {
-                worst = ext_needed
-            }
-        }
-        total_stack[pi] = worst
-        if worst > max_stack {
-            max_stack = worst
+    for i in 0..n {
+        if total_stack[i] > max_stack {
+            max_stack = total_stack[i]
         }
     }
 
@@ -148,6 +189,27 @@ pub fn analyze_callgraph(ir: mallow.ir.IrModule, module_id: u32) -> CallGraphRep
         keys
         diags
     }
+}
+
+priv fn graph_reaches(
+    n: u64, adj: Vec<Vec<u64>>, tail_adj: Vec<Vec<u64>>, start: u64, goal: u64
+) -> bool {
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let work: Vec<u64> = [start]
+    seen[start] = true
+    let cursor = 0u64
+    while cursor < work.len() {
+        let cur = work[cursor]
+        cursor += 1
+        if cur == goal { return true }
+        for next in adj[cur] {
+            if !seen[next] { seen[next] = true; work.push(next) }
+        }
+        for next in tail_adj[cur] {
+            if !seen[next] { seen[next] = true; work.push(next) }
+        }
+    }
+    false
 }
 
 priv fn dfs_topo(
@@ -182,7 +244,7 @@ priv fn check_x86_frame(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut re
     let budget: u64 = 4096
     let outgoing: u64 = 0
     for op in pr.ops {
-        if op is .Call { args, .. } { outgoing = std.num.max(outgoing, args.len()) }
+        if op is .Call { args, .. } | .TailCallTable { args, .. } { outgoing = std.num.max(outgoing, args.len()) }
     }
     let upper = 64 + 16 * (pr.vals.len() + outgoing)
     for sl in pr.slots {

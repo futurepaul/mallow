@@ -43,6 +43,7 @@ inductive Event where
   | store (bytes scale offset : Nat)
   | reloc (symbol : String) (low : Bool)
   | call (callee : String)
+  | tailCall (callee : String)
   deriving DecidableEq, Repr
 
 inductive IrOp (O : Type) where
@@ -68,6 +69,7 @@ inductive Exit where
   | br (e : Edge)
   | condBr (cond : Nat) (yes no : Edge)
   | switch (idx : Nat) (default : Edge) (cases : List Edge)
+  | tailCallTable (idx : Nat) (defaultCallee : String) (targets : List String) (args : List Nat)
   | ret (value : Option Nat)
   | unreachable
   deriving Repr
@@ -99,13 +101,22 @@ structure BlockHomeCert (R : Type) where
 
 abbrev Terms (O : Type) := Nat → Option (Term O)
 
+inductive PlanTarget (O : Type) where
+  | jump (dest : Nat) (values : Terms O)
+  | tailCall (callee : String) (args : List (Term O))
+
 inductive Plan (O : Type) where
   | record (id pc : Nat) (value : Term O) (rest : Plan O)
   | effect (what : Event) (args : List (Term O)) (index : Nat) (rest : Plan O)
   | test (cond : Term O) (yes no : Plan O)
-  | switch (idx : Term O) (default : Plan O) (cases : List (Nat × Terms O))
+  | switch (idx : Term O) (default : Plan O) (cases : List (PlanTarget O))
   | jump (dest : Nat) (values : Terms O)
+  | tailCall (callee : String) (args : List (Term O))
   | ret (result : Option (Term O))
+
+def PlanTarget.toPlan : PlanTarget O → Plan O
+  | .jump dest values => .jump dest values
+  | .tailCall callee args => .tailCall callee args
 
 /-- The word operations and the representation of boolean expressions are
     parameters. For example an ISA may materialize a comparison or branch
@@ -117,7 +128,7 @@ structure Language (O : Type) where
   -- Decompose a source address into an explicit word expression and the
   -- remaining base/index/scale/displacement observed at the memory event.
   address : Term O → Term O → Nat → Nat → Nat → Term O × Term O × Nat × Nat
-  switch : Term O → Plan O → List (Nat × Terms O) → Plan O := Plan.switch
+  switch : Term O → Plan O → List (PlanTarget O) → Plan O := Plan.switch
 
 /-- Interpret a possibly short-circuiting branch or switch until its selected edge. -/
 def Plan.follow (f : Algebra O) (v r : Values) : Plan O → Plan O
@@ -125,14 +136,14 @@ def Plan.follow (f : Algebra O) (v r : Values) : Plan O → Plan O
     if c.eval f v r != 0 then yes.follow f v r else no.follow f v r
   | .switch x d cs =>
     match cs[(x.eval f v r).toNat]? with
-    | some p => .jump p.1 p.2
+    | some p => p.toPlan
     | none => d.follow f v r
   | p => p
 
-@[simp] theorem Plan.follow_switch (f : Algebra O) (v r : Values) (x : Term O) (d : Plan O) (cs : List (Nat × Terms O)) :
+@[simp] theorem Plan.follow_switch (f : Algebra O) (v r : Values) (x : Term O) (d : Plan O) (cs : List (PlanTarget O)) :
     (Plan.switch x d cs).follow f v r =
       match cs[(x.eval f v r).toNat]? with
-      | some p => .jump p.1 p.2
+      | some p => p.toPlan
       | none => d.follow f v r := rfl
 
 def Language.BranchCorrect (l : Language O) : Prop :=
@@ -143,7 +154,7 @@ def Language.SwitchCorrect (l : Language O) : Prop :=
   ∀ v r x d cs, cs.length ≤ 4096 →
     (l.switch x d cs).follow l.eval v r =
       match cs[(x.eval l.eval v r).toNat]? with
-      | some p => .jump p.1 p.2
+      | some p => p.toPlan
       | none => d.follow l.eval v r
 
 def Edge.subst (e : Edge) (v : Terms O) : Terms O := fun d =>
@@ -186,16 +197,20 @@ def summary (lang : Language O) (ir : CfgIrProc O) (b : Block O)
   let jumpEdge := fun (e : Edge) => do
     let target ← ir.blocks[e.target]?
     guard (e.moves.map Prod.fst == target.params)
-    return (e.target, e.subst env)
+    return PlanTarget.jump e.target (e.subst env)
   let jump := fun (e : Edge) => do
     let p ← jumpEdge e
-    return Plan.jump p.1 p.2
+    return p.toPlan
   let tail ← match b.exit with
     | .br e => jump e
     | .condBr c t f => do pure (lang.branch (← env c) (← jump t) (← jump f))
     | .switch idx d cs => do
       guard (0 < cs.length && cs.length ≤ 4096)
       pure (lang.switch (← env idx) (← jump d) (← cs.mapM jumpEdge))
+    | .tailCallTable idx d ts args => do
+      guard (0 < ts.length && ts.length ≤ 4096)
+      let xs ← args.mapM env
+      pure (lang.switch (← env idx) (.tailCall d xs) (ts.map fun name => .tailCall name xs))
     | .ret x => do pure (.ret (← x.mapM env))
     | .unreachable => failure
   return effects.foldl (fun k a => a k) tail
@@ -206,10 +221,14 @@ inductive Transfer (O A : Type) where
   | test (cond : Term O) (yes no : Nat) (a : A)
   | testSplit (cond : Term O) (yes no : Nat) (yesA noA : A)
   | switch (idx : Term O) (defaultPc : Option Nat) (casePcs : List Nat) (a : A)
+  | tailCall (callee : String) (args : List (Term O))
+  | tailCallTable (idx : Term O) (defaultCallee : String) (targets : List String) (args : List (Term O))
   | ret
 
 def Plan.request : Plan O → Nat × Nat
   | .effect _ args i _ => (i,args.length)
+  | .tailCall _ args => (1,args.length)
+  | .switch _ (.tailCall _ args) _ => (1,args.length)
   | _ => (0,0)
 
 /-- A machine step is a single instruction, except that a call includes
@@ -250,6 +269,11 @@ def Accurate (v r : Values) (s : S) (i : I) (t : S) (k : Nat) : Transfer O A →
       match pcs[(idx.eval m.lang.eval v r).toNat]? with
       | some pc' => m.atPC t pc'
       | none => ∃ pc', dpc = some pc' ∧ m.atPC t pc'
+  | .tailCall name args =>
+      m.observe s i (.tailCall name) (args.map (Term.eval m.lang.eval v r))
+  | .tailCallTable idx defName targets args =>
+      m.observe s i (.tailCall (targets[(idx.eval m.lang.eval v r).toNat]?.getD defName))
+        (args.map (Term.eval m.lang.eval v r))
   | .ret => m.returning i
 
 structure Sound : Prop where
@@ -296,6 +320,11 @@ def checkpoint (pc : Nat) : Plan O → Bool
   | .record _ next _ _ => pc == next
   | _ => false
 
+def PlanTarget.eqTailCall [DecidableEq O] (name : String) (args : List (Term O)) :
+    PlanTarget O → Bool
+  | .tailCall f ys => decide (f = name ∧ ys = args)
+  | .jump .. => false
+
 /-- A zero-instruction fallthrough must increase the block index. Taking
     a back edge requires an actual machine transition first. -/
 def walk (code : Array I) (h : BlockHomeCert R) : Nat → Nat → Nat → A → Plan O → Bool
@@ -328,11 +357,22 @@ def walk (code : Array I) (h : BlockHomeCert R) : Nat → Nat → Nat → A → 
             decide (x = idx) &&
             (match dpc with | some j => walk code h fuel 0 j b defPlan | none => true) &&
             pcs.length == caseTargets.length &&
-            (pcs.zip caseTargets).all (fun (j, p) => walk code h fuel 0 j b (.jump p.1 p.2))
+            (pcs.zip caseTargets).all (fun (j, p) => walk code h fuel 0 j b p.toPlan)
           | _ => false
         | some (.effect e xs j b) =>
           match goal with
           | .effect f ys _ rest => decide (e = f ∧ xs = ys) && walk code h fuel 0 j b rest
+          | _ => false
+        | some (.tailCall name xs) =>
+          match goal with
+          | .tailCall f ys => decide (name = f ∧ xs = ys)
+          | _ => false
+        | some (.tailCallTable idx defName targets xs) =>
+          match goal with
+          | .switch x (.tailCall f ys) cs =>
+            decide (x = idx ∧ defName = f ∧ xs = ys) &&
+            cs.length == targets.length &&
+            (targets.zip cs).all (fun (t, c) => c.eqTailCall t xs)
           | _ => false
         | some .ret => returns m a goal
         | none => false)
@@ -383,8 +423,19 @@ inductive Implements (code : Array I) (h : BlockHomeCert R) (v r : Values)
   | switch {s pc i x d cs} :
       m.atPC s pc → code[pc]? = some i → (∀ t, m.step s i t → m.silent i) →
       (∀ t, m.step s i t → Implements code h v r post t
-        (match cs[(x.eval m.lang.eval v r).toNat]? with | some p => .jump p.1 p.2 | none => d)) →
+        (match cs[(x.eval m.lang.eval v r).toNat]? with | some p => p.toPlan | none => d)) →
       Implements code h v r post s (.switch x d cs)
+  | tailCall {s pc i name xs} :
+      m.atPC s pc → code[pc]? = some i →
+      (∀ t, m.step s i t → m.observe s i (.tailCall name) (xs.map (Term.eval m.lang.eval v r))) →
+      Implements code h v r post s (.tailCall name xs)
+  | tailCallTable {s pc i x defName} {targets : List String} {xs} :
+      m.atPC s pc → code[pc]? = some i →
+      (∀ t, m.step s i t → m.observe s i
+        (.tailCall (targets[(x.eval m.lang.eval v r).toNat]?.getD defName))
+        (xs.map (Term.eval m.lang.eval v r))) →
+      Implements code h v r post s
+        (.switch x (.tailCall defName xs) (targets.map (PlanTarget.tailCall · xs)))
   | ret {s pc i x} :
       m.atPC s pc → code[pc]? = some i → (∀ t, m.step s i t → m.returning i) →
       (∀ e, x = some e → m.value s m.result = e.eval m.lang.eval v r) →
@@ -483,7 +534,7 @@ theorem walk_sound (sound : Sound m) {code : Array I} {h : BlockHomeCert R}
           List.getElem?_eq_getElem (hlen ▸ hk)
         change match pcs[k]? with | some pc' => m.atPC t pc' | none => ∃ pc', dpc = some pc' ∧ m.atPC t pc' at hbranch
         rw [hpk] at hbranch
-        change Implements m code h v r post t (match caseTargets[k]? with | some p => .jump p.1 p.2 | none => defPlan)
+        change Implements m code h v r post t (match caseTargets[k]? with | some p => p.toPlan | none => defPlan)
         rw [hck]
         have hmem : (pcs[k], caseTargets[k]'(hlen ▸ hk)) ∈ pcs.zip caseTargets := by
           refine List.mem_iff_getElem.mpr ⟨k, ?_, ?_⟩
@@ -494,7 +545,7 @@ theorem walk_sound (sound : Sound m) {code : Array I} {h : BlockHomeCert R}
         have hck : caseTargets[k]? = none := List.getElem?_eq_none (hlen ▸ Nat.le_of_not_lt hk)
         change match pcs[k]? with | some pc' => m.atPC t pc' | none => ∃ pc', dpc = some pc' ∧ m.atPC t pc' at hbranch
         rw [hpk] at hbranch
-        change Implements m code h v r post t (match caseTargets[k]? with | some p => .jump p.1 p.2 | none => defPlan)
+        change Implements m code h v r post t (match caseTargets[k]? with | some p => p.toPlan | none => defPlan)
         rw [hck]
         obtain ⟨pc',hdpc,hpc'⟩ := hbranch
         rw [hdpc] at hdef
@@ -505,6 +556,28 @@ theorem walk_sound (sound : Sound m) {code : Array I} {h : BlockHomeCert R}
       have step := fun t ht => sound.step ha atpc tr (t := t) ht
       exact .effect atpc fetch (fun t ht => (step t ht).1)
         fun t ht reply => ih next (step t ht).2.1 ((step t ht).2.2 reply)
+    · rename_i name xs tr
+      cases goal <;> simp only [decide_eq_true_eq,Bool.false_eq_true] at check
+      obtain ⟨rfl,rfl⟩ := check
+      exact .tailCall atpc fetch (fun t ht => sound.step ha atpc tr ht)
+    · rename_i idx defName targets xs tr
+      cases goal <;> try contradiction
+      rename_i x defPlan cs
+      cases defPlan <;> try contradiction
+      simp only [Bool.and_eq_true,decide_eq_true_eq,beq_iff_eq,List.all_eq_true] at check
+      obtain ⟨⟨⟨rfl,rfl,rfl⟩,hlen⟩,hcs⟩ := check
+      have hmap : cs = targets.map (PlanTarget.tailCall · xs) := by
+        apply List.ext_getElem (by simp [hlen])
+        intro k hk1 hk2
+        have hmem : (targets[k]'(by omega), cs[k]'hk1) ∈ targets.zip cs := by
+          refine List.mem_iff_getElem.mpr ⟨k, ?_, ?_⟩
+          · simp [List.length_zip, hlen]; omega
+          · simp [List.getElem_zip]
+        have heq := hcs _ hmem
+        cases hck : cs[k]'hk1 <;> simp [PlanTarget.eqTailCall, hck] at heq
+        simp [heq]
+      rw [hmap]
+      exact .tailCallTable atpc fetch (fun t ht => sound.step ha atpc tr ht)
     · rename_i tr
       cases goal <;> simp only [returns,Bool.false_eq_true] at check
       rename_i result

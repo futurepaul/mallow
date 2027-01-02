@@ -52,7 +52,8 @@ private def readPolicy : Reader WasmPolicy := do
   let raw ← byte
   let hermetic := raw &&& wasmHermetic != 0
   let ct := raw &&& wasmConstTime != 0
-  let version := raw &&& ~~~(wasmRequires ||| wasmHermetic ||| wasmConstTime)
+  let hasTable := raw &&& wasmTable != 0
+  let version := raw &&& ~~~(wasmRequires ||| wasmHermetic ||| wasmConstTime ||| wasmTable)
   guard (!ct || version == wasmProtectedVersion)
   guard (version == wasmVersion || version == wasmProtectedVersion)
   let pages ← readU
@@ -74,7 +75,11 @@ private def readPolicy : Reader WasmPolicy := do
     let rows ← funcs.zipIdx.mapM fun (c,k) => readProtection c (exports.any (·.2 == k)) ct
     guard (if ct then rows.any fun a => !a.secret.isEmpty else rows.any fun a => a.fuel.isSome || !a.shared.isEmpty)
     pure rows
-  return { hermetic, pages, floor, funcs, exports, segments, protection, predicates }
+  let table ← if !hasTable then pure [] else do
+    let ts ← readVec readU
+    guard (!ts.isEmpty && ts.length ≤ 16384 && ts.all (· < funcs.length))
+    pure ts
+  return { hermetic, pages, floor, funcs, exports, segments, table, protection, predicates }
 
 def decodeWasmPolicy (wire : ByteArray) : Option WasmPolicy := full readPolicy wire.toList
 
@@ -85,7 +90,7 @@ private def readCert (p : WasmPolicy) : Reader WasmModule := do
   expect [0x4d,0x57,0x43,1]
   guard ((← readU) == p.funcs.length)
   let funcs ← p.funcs.zipIdx.mapM fun (c,k) => sub (readBody p.toPolicy c c.sig (p.mode k).fuel.isSome)
-  return ⟨p.pages, funcs, p.exports, p.segments⟩
+  return { pages := p.pages, funcs, exports := p.exports, segments := p.segments, table := p.table }
 
 def decodeWasmCert (p : WasmPolicy) (wire : ByteArray) : Option WasmModule :=
   full (readCert p) wire.toList
@@ -174,7 +179,8 @@ def explainWasmObject (policy cert wasm : ByteArray) : String := Id.run do
       return s!"wasm32 proc '{name}': invalid requires guard"
     if (p.mode k).fuel.isSome && !callsReady costs f then
       return s!"wasm32 proc '{name}': fuel requires loop-free, non-trapping callees"
-    if !checkMeter costs c f (p.mode k).fuel then return s!"wasm32 proc '{name}': invalid fuel prologue or loop debit"
+    if !checkMeter m (fun idx => (p.mode idx).fuel) costs c f (p.mode k).fuel then return s!"wasm32 proc '{name}': invalid fuel prologue or loop debit"
+    if !checkTailSlots m f then return s!"wasm32 proc '{name}': invalid table slot or signature"
     if checkFunc p.toPolicy c f then continue
     if !c.grants.all (grantOK p.toPolicy c) then return s!"wasm32 proc '{name}': invalid memory grant"
     let mut t : Types := {}
@@ -184,6 +190,7 @@ def explainWasmObject (policy cert wasm : ByteArray) : String := Id.run do
       let some u := transfer p.toPolicy c f t i | do
         if !frameReady c t i then return loc ++ ": missing or incomplete frame initialization"
         if let .call idx := i then return loc ++ s!": call contract mismatch for '{funcName p idx}'"
+        if let .returnCallIndirect _ := i then return loc ++ ": table tail-call contract or frame mismatch"
         return loc ++ ": operand type or control stack mismatch"
       if !checkInsn c i then
         if let .mem .. := i then return loc ++ ": memory bounds or permission not proven"

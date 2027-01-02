@@ -198,6 +198,19 @@ def switchTable (targets : Array Nat) :=
 theorem accepts_jmp_table : switchTable #[1, 3, 5, 7] = true := by decide +kernel
 theorem rejects_swapped_jmp_table : switchTable #[1, 5, 3, 7] = false := by decide +kernel
 
+def tailTable (targets : Array String) (defName := "op_halt") :=
+  let ir : Proc := ⟨[0, 1], #[
+    ⟨[], [], .tailCallTable 0 "op_halt" ["op_add", "op_sub", "op_mul", "op_halt"] [0, 1]⟩]⟩
+  let code : Array Insn := #[
+    .movReg .w64 .rax .rdi,
+    .tailCallTable .rax .r10 .r11 defName targets false [.scalar, .scalar]]
+  let cuts : Array (Cut Reg) := #[⟨0, [(0, .reg .rdi), (1, .reg .rsi)]⟩]
+  checkX86CfgTv ir code ⟨0, 2, cuts, #[]⟩
+
+theorem accepts_tail_table : tailTable #["op_add", "op_sub", "op_mul", "op_halt"] = true := by decide +kernel
+theorem rejects_swapped_tail_table : tailTable #["op_add", "op_mul", "op_sub", "op_halt"] = false := by decide +kernel
+theorem rejects_wrong_default_tail_table : tailTable #["op_add", "op_sub", "op_mul", "op_halt"] "op_add" = false := by decide +kernel
+
 -- End-to-end concrete execution through stepScalar covering VBMI, VBMI2,
 -- opmask comparisons, vpmovb2m, opmask bitwise ALU, and kmovToGpr.
 private def vbmiPipeline : Bool := Id.run do

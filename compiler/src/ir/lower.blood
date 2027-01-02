@@ -55,6 +55,9 @@ priv struct ProcLowerer {
     module: mallow.syntax.Module
     env: mallow.syntax.ComptimeEnv
     proc_kind: mallow.syntax.ProcKind
+    proc_fuel: Option<str> = .None
+    proc_fuel_idx: Option<u64> = .None
+    proc_ensures: Vec<str> = []
     ret_ty: IrType
     target: mallow.syntax.TargetArch
     vals: Vec<ValMeta>
@@ -158,11 +161,35 @@ pub fn lower_module(
 
     // Diagnose source-level violations before emission. Lean independently
     // checks every transitive call on the finished object.
+    let unsafe_body_procs: Set<str> = Set.new()
+    for pr in ir_procs {
+        if pr.has_unsafe_block { let _ = unsafe_body_procs.insert(pr.name.clone()) }
+    }
+    for pr in ir_procs {
+        for i in 0..pr.ops.len() {
+            if pr.ops[i] is .TailCallTable { default_proc, targets, .. } {
+                if unsafe_body_procs.contains(default_proc) {
+                    diags.push(mallow.diag.Diag.at("E0302", pr.op_spans[i],
+                        "table tailcall default target '$default_proc' cannot contain an unsafe block"))
+                }
+                for tgt in targets {
+                    if unsafe_body_procs.contains(tgt) {
+                        diags.push(mallow.diag.Diag.at("E0302", pr.op_spans[i],
+                            "table tailcall target '$tgt' cannot contain an unsafe block"))
+                    }
+                }
+            }
+        }
+    }
     let helpers = bounded_helpers(ir_procs)
     for caller in ir_procs {
         if !(caller.target is .X86_64 | .Arm64 | .Wasm32) { continue }
         if caller.fuel_reg().is_none() && !helpers.contains(caller.name) { continue }
         for i in 0..caller.ops.len() {
+            if caller.fuel_reg().is_none() && caller.ops[i] is .TailCallTable { .. } {
+                diags.push(mallow.diag.Diag.at("E0370", caller.op_spans[i],
+                    "bounded helper '${caller.name}' cannot execute a table tailcall"))
+            }
             if caller.ops[i] is .Call { callee, .. } && idx.proc_by_name.contains(callee) {
                 let allowed = ir_procs.any { helper =>
                     helper.name == callee && helper.kind is .Safe && !helper.has_unsafe_block
@@ -303,6 +330,9 @@ priv fn lower_proc(
         module: move m
         env: move env
         proc_kind: pr.kind
+        proc_fuel: pr.fuel.clone()
+        proc_fuel_idx: sig_fuel_index(sig)
+        proc_ensures: sig.ensures_clauses.clone()
         ret_ty: sig.ret_ty.clone()
         ret_distinct: sig.ret_distinct.clone()
         target
@@ -1456,6 +1486,109 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                 lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
             }
         }
+        .TailCallTable { table, index, default_proc, args } => {
+            if lo.target.is_gpu() || (lo.proc_kind is .Gpu) {
+                lo.diags.push(mallow.diag.Diag.at("E0366", sp, "`return tailcall` is not supported in GPU procedures"))
+                return
+            }
+            if !lo.inline_stack.is_empty() {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "`return tailcall` cannot be used inside an `inline proc`"))
+                return
+            }
+            if lo.proc_kind is .Unsafe || lo.in_unsafe {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "`return tailcall` is only supported in safe or io procedures outside `unsafe` blocks"))
+                return
+            }
+            let idx_v = lower_expr(mut lo, index)
+            check_distinct("", expr_tag(lo, index), sp, mut lo.diags)
+            let idx_ty = val_type(lo, idx_v)
+            if idx_ty.is_float() || scalar_prim(idx_ty).is_none() {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "table tailcall index must be an integer scalar, got '${idx_ty.display()}'"))
+            }
+            let idx_u64 = convert(mut lo, idx_v, .Prim(.U64))
+            let arg_vals: Vec<ValId> = []
+            for a in args {
+                arg_vals.push(lower_expr(mut lo, a))
+            }
+            let .Some(ti) = lo.index.table_by_name.get_cloned(table) else {
+                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "undefined dispatch table '$table'"))
+                return
+            }
+            let ft = lo.index.tables[ti].clone()
+            let .Some(def_pi) = lo.index.proc_by_name.get_cloned(default_proc) else {
+                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "table tailcall default target '$default_proc' is undefined"))
+                return
+            }
+            let def_sig = lo.index.procs[def_pi].clone()
+            if def_sig.is_extern || !(def_sig.kind is .Safe | .Io) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "table tailcall default target '$default_proc' must be a same-module safe or io procedure"))
+                return
+            }
+            if !sig_fits_tailcall_regs(def_sig, lo.target) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "table tailcall default target '$default_proc' requires stack arguments"))
+                return
+            }
+            if (def_sig.kind is .Io) && !(lo.proc_kind is .Io) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "safe procedure cannot tail-call `io` target '$default_proc'"))
+                return
+            }
+            if def_sig.ret_ty != lo.ret_ty || def_sig.ret_distinct != lo.ret_distinct {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "table tailcall return type '${def_sig.ret_ty.display()}' does not match caller return type '${lo.ret_ty.display()}'"))
+                return
+            }
+            if !ft.targets.is_empty() {
+                if lo.index.proc_by_name.get_cloned(ft.targets[0]) is .Some(t0_pi) {
+                    let t0_sig = lo.index.procs[t0_pi]
+                    if !sigs_abi_identical(t0_sig, def_sig) {
+                        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "table tailcall default target '$default_proc' ABI signature does not match table '$table'"))
+                        return
+                    }
+                }
+            }
+            if !lo.proc_ensures.is_empty() {
+                let all_targets = ft.targets.clone()
+                all_targets.push(default_proc.clone())
+                for nm in all_targets {
+                    if lo.index.proc_by_name.get_cloned(nm) is .Some(tpi) {
+                        if lo.index.procs[tpi].ensures_clauses != lo.proc_ensures {
+                            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "table tailcall target '$nm' ensures contract does not match caller"))
+                            return
+                        }
+                    }
+                }
+            }
+            let target_fuel_idx = sig_fuel_index(def_sig)
+            if lo.proc_fuel is .Some(fname) {
+                let pass_ok = target_fuel_idx.is_some() && lo.proc_fuel_idx == target_fuel_idx
+                    && if target_fuel_idx is .Some(fi) {
+                        fi < args.len() && lo.module.exprs[args[fi].idx.to_u64()].kind is .Ident(aname) && aname == fname
+                    } else { false }
+                if !pass_ok {
+                    lo.diags.push(mallow.diag.Diag.at("E0370", sp, "bounded table tailcall requires every target to be bounded at the same fuel parameter and pass the caller's fuel argument"))
+                    return
+                }
+            } else if target_fuel_idx.is_some() {
+                lo.diags.push(mallow.diag.Diag.at("E0370", sp, "unmetered procedure cannot table-tailcall bounded target '$default_proc'"))
+                return
+            }
+            if arg_vals.len() != def_sig.params.len() {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "table tailcall to '$table' expects ${def_sig.params.len()} argument(s), got ${arg_vals.len()}"))
+                return
+            }
+            if arg_vals.any({ v => lo.views.contains(v.idx) }) {
+                lo.diags.push(mallow.diag.Diag.at("E0348", sp, "cannot pass a borrowed sub-slice view to a table tailcall"))
+                return
+            }
+            convert_args(mut lo, def_pi, args, mut arg_vals, sp)
+            emit_op(mut lo, .TailCallTable {
+                table: ft.name
+                index: idx_u64
+                default_proc: default_proc.clone()
+                targets: ft.targets
+                args: arg_vals
+            })
+            lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+        }
         .Unsafe { body } => {
             if inlining_gpu_helper(lo) {
                 lo.diags.push(mallow.diag.Diag.at("E0366", sp, "`unsafe` is not supported in a procedure called from `gpu proc`"))
@@ -1622,6 +1755,7 @@ priv fn collect_assigned_vars(lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>,
                 }
             }
             .Lease { .. } | .Slot { .. } | .Shared { .. } | .ExprStmt(_) | .Break | .Continue | .Return { .. }
+            | .TailCallTable { .. }
             | .ComptimeIf { .. } | .ComptimeFor { .. } | .ComptimeLet { .. } | .Emit { .. }
             | .Check { .. } | .GlobalStore { .. } | .Label(_) | .CompileError(_) | .MatchTarget { .. } | .BlockCall { .. } => {}
         }

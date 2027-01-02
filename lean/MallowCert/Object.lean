@@ -341,6 +341,12 @@ private def encodable : MachInsn → Bool
     idx != .rsp && scratch != .rsp && base != .rsp &&
     idx != scratch && idx != base && scratch != base &&
     ts.size > 0 && ts.size <= 4096
+  | .tailCallTable idx scratch base _ ts _ args =>
+    idx != .rsp && scratch != .rsp && base != .rsp &&
+    idx != scratch && idx != base && scratch != base &&
+    (scratch == .rax || scratch == .r10 || scratch == .r11) &&
+    (base == .rax || base == .r10 || base == .r11) &&
+    ts.size > 0 && ts.size <= 4096 && args.size <= 6
   | .vecLoad op a d m => (d.w == .w512 || d.vex || op.evexOK) && op.valid a d.w m.bytes
   | .vecStore op a s m => (s.w == .w512 || s.vex || op == .vmovups || op == .vmovaps) && op.valid a s.w m.bytes
   | .vecLoadMasked op v k _ m => k != .k0 && v.w == .w512 && m.bytes == 64 && op.maskLane > 0
@@ -462,7 +468,21 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
       (pair .w64 0x00 (gpr scratch) (rm base)).bytes ++
       ((rex .w32 (gpr base >>> 3)).push 0xff).push (0xe0 ||| (gpr base &&& 7)) ++
       zeroBytes (4 * ts.size),
-      none, none, some ⟨13, tblOff.toNat, d.toNat, ts.map UInt32.toNat⟩⟩
+      none, none, some ⟨13, tblOff.toNat, d.toNat, ts.map UInt32.toNat, false⟩⟩
+  | .tailCallTable idx scratch base d ts _ _ =>
+    let n : UInt32 := ts.size.toUInt32
+    let loadSize : UInt32 := if base == .rbp || base == .r13 then 5 else 4
+    let jmpSize : UInt32 := if gpr base >= 8 then 3 else 2
+    let disp : UInt32 := loadSize + 3 + jmpSize
+    let tblOff : UInt32 := 20 + disp
+    return ⟨(imm (pair .w64 0x80 7 (rm idx) true) .w64 n.toUInt64.toInt64).bytes ++
+      ⟨#[0x0f, 0x83, 0, 0, 0, 0]⟩ ++
+      le ⟨#[(0x48 : UInt8) ||| ((gpr base >>> 3) <<< 2), 0x8d, ((gpr base &&& 7) <<< 3) ||| 5]⟩ 4 disp.toUInt64 ++
+      (extend true .w64 .w32 scratch (.mem ⟨some base, some idx, 4, 0, none⟩)).bytes ++
+      (pair .w64 0x00 (gpr scratch) (rm base)).bytes ++
+      ((rex .w32 (gpr base >>> 3)).push 0xff).push (0xe0 ||| (gpr base &&& 7)) ++
+      zeroBytes (4 * ts.size),
+      none, none, some ⟨13, tblOff.toNat, d.toNat, ts.map UInt32.toNat, true⟩⟩
   | .stackStore r d push =>
     if push then return { bytes := (rex .w32 (gpr r >>> 3)).push (0x50 ||| (gpr r &&& 7)) }
     return pair .w64 0x88 (gpr r) (stack d)
@@ -677,6 +697,7 @@ private def frame (p : WireMachProc) (pc : Nat) : Option Encoding := do
   guard (e.bytes.size ≤ match ins with
     | .stackZero .. => 19
     | .jmpTable _ _ _ _ ts => 36 + 4 * ts.size
+    | .tailCallTable _ _ _ _ ts _ _ => 36 + 4 * ts.size
     | _ => 15)
   return e
 
@@ -693,8 +714,15 @@ def assemble (frames : List Encoding) : Option Layout := do
     offsets := offsets.push bytes.size
     if let some t := e.branch then branches := branches.push (bytes.size, t)
     if let some tf := e.table then
-      branches := branches.push (start + tf.jaeOffset, tf.defaultPc)
-      tables := tables.push (start + tf.tblOffset, tf.targets)
+      if tf.isCallee then
+        guard (tf.jaeOffset ≥ 4 && tf.jaeOffset ≤ e.bytes.size)
+        fixups := fixups.push ⟨start + tf.jaeOffset - 4, .tableCallee tf.defaultPc, -4⟩
+        for target in tf.targets, k in [:tf.targets.size] do
+          guard (tf.tblOffset + 4 * (k + 1) ≤ e.bytes.size)
+          fixups := fixups.push ⟨start + tf.tblOffset + 4 * k, .tableCallee target, (4 * k : Nat)⟩
+      else
+        branches := branches.push (start + tf.jaeOffset, tf.defaultPc)
+        tables := tables.push (start + tf.tblOffset, tf.targets)
     if let some f := e.fixup then
       -- ELF P is the displacement field. RIP includes trailing immediates.
       guard (f.offset + 4 ≤ e.bytes.size)
@@ -913,6 +941,10 @@ def plan (p : PublicPolicy) (m : WireMachModule) (ps : List Part) : Option Plan 
     let pos ← positions[b.name]?
     let start := rela
     for f in e.fixups do
+      if let .tableCallee id := f.target then
+        let name ← m.names[id]?
+        guard (positions.contains name)
+        continue
       if let .callee id := f.target then
         let name ← m.names[id]?
         if positions.contains name then continue
@@ -954,9 +986,20 @@ def partBytes (m : WireMachModule) (t : Plan) (pos : Position) (e : Layout) :
   for f in e.fixups do
     guard (next ≤ f.offset && f.offset + 4 ≤ e.bytes.size)
     next := f.offset + 4
+    if let .tableCallee id := f.target then
+      let name ← m.names[id]?
+      let dest ← t.positions[name]?
+      let delta := (dest.text : Int) + f.addend - (pos.text + f.offset)
+      guard (-2147483648 ≤ delta && delta ≤ 2147483647)
+      for j in [:4] do
+        if h : f.offset + j < bytes.size then
+          bytes := bytes.set (f.offset + j) (delta.toInt64.toUInt64 >>> (8*j).toUInt64).toUInt8
+        else failure
+      continue
     let (name, kind) ← match f.target with
       | .global id => do pure (← t.globals[id]?, 2)
       | .callee id => do pure (← m.names[id]?, 4)
+      | .tableCallee _ => failure
     if let .callee _ := f.target then
       if let some dest := t.positions[name]? then
         let delta := (dest.text : Int) + f.addend - (pos.text + f.offset)
@@ -1414,6 +1457,8 @@ def GuestEffect (m : ProgramModule) (b : ProcBundle) (entry : AbsState) (s : Mac
     Insn → Prop
   | .ioSubmit .. | .ioReclaim .. | .unsafeOp => False
   | .callSafe name io .. => io = false ∧ ∃ c ∈ m.procs, c.name = name
+  | .tailCallTable _ _ _ d ts io _ =>
+    io = false ∧ ∀ name ∈ d :: ts.toList, ∃ c ∈ m.procs, c.name = name
   | .storeReg _ op _ | .storeImm _ op _ =>
     GuestWrite m b entry s (evalMemAddr s.regs s.mem op) op.width.bytes
   | .stackStore _ d push =>
@@ -1442,6 +1487,15 @@ private theorem guest_effect {m : ProgramModule} {b : ProcBundle} {entry s a env
   case callSafe name io =>
     have ⟨pureCall, internal⟩ := Bool.and_eq_true_iff.mp check
     refine ⟨by simpa using pureCall, ?_⟩
+    unfold guestCall at internal
+    split at internal
+    · contradiction
+    · rename_i c hc
+      exact ⟨c, List.mem_of_find?_eq_some hc, by simpa using List.find?_some hc⟩
+  case tailCallTable idx scratch base d ts io args =>
+    simp only [guestInsn, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true] at check
+    refine ⟨check.1, fun name hmem => ?_⟩
+    have internal := check.2 name hmem
     unfold guestCall at internal
     split at internal
     · contradiction

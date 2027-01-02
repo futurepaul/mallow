@@ -111,7 +111,10 @@ structure WireMachProc where
 /-- The safety projection of a body, with the summaries of its private callees. -/
 def bundleOf (names : Array String) (procs : List WireMachProc) (b : WireMachProc) : ProcBundle :=
   let prog := b.insns.map fun ins =>
-    if let .callSafe id .. := ins then ins.toInsn (names.getD id.toNat "") else ins.toInsn
+    match ins with
+    | .callSafe id .. => ins.toInsn (names.getD id.toNat "") names
+    | .tailCallTable .. => ins.toInsn "" names
+    | _ => ins.toInsn
   let lookup := fun name => match procs.find? (·.name == name) with
     | some c => if c.exported then RetBound.none else c.result
     | none => .none
@@ -194,6 +197,8 @@ def guestInsn (m : ProgramModule) (b : ProcBundle) (a : AbsState)
     checkAccessBytes b.cert.maxRid b.cert.globals a op true n
   match i with
   | .callSafe name io .. => !io && guestCall m a allowed name
+  | .tailCallTable _ scratch base d ts io _ =>
+    !io && (d :: ts.toList).all (guestCall m (a.writeScalars scratch base) allowed)
   | .ioSubmit .. | .ioReclaim .. | .unsafeOp => false
   | .storeReg _ op _ | .storeImm _ op _ => store op op.width.bytes
   | .vecStore _ v => if v.stack then v.inFrame a.spDelta else store v.addr v.size.bytes
@@ -350,8 +355,11 @@ private def resolve (names : Array String) (id : Nat) : WireDecode String := do
 private def instruction (names : Array String) : WireDecode MachInsn := do
   let ins ← (decodeMachInsn : WireDecode MachInsn)
   guard ins.wellFormed
-  if let .callSafe id .. := ins then
-    guard (id.toNat < names.size)
+  match ins with
+  | .callSafe id .. => guard (id.toNat < names.size)
+  | .tailCallTable _ _ _ d ts .. =>
+    guard (d.toNat < names.size && ts.all (fun id => id.toNat < names.size))
+  | _ => pure ()
   return ins
 
 private def args : WireDecode (List CallerArg) :=

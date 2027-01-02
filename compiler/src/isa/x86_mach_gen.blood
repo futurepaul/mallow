@@ -3,12 +3,12 @@ namespace mallow.isa
 
 pub const MACH_WIRE_MAGIC: u32 = 827152205
 pub const MACH_WIRE_VERSION: u16 = 1
-pub const MACH_SCHEMA_FINGERPRINT: u64 = 9273032101518484019
+pub const MACH_SCHEMA_FINGERPRINT: u64 = 16081150331642061283
 pub const CERT_WIRE_MAGIC: u32 = 826496845
 pub const POLICY_WIRE_MAGIC: u32 = 827348813
 pub const CERT_WIRE_VERSION: u16 = 2
 pub const CERT_SCHEMA_FINGERPRINT: u64 = 5466499067687135561
-pub const MACH_INSN_COUNT: u64 = 69
+pub const MACH_INSN_COUNT: u64 = 70
 
 pub const MACH_TAG_NOP: u16 = 1
 pub const MACH_TAG_TRAP: u16 = 2
@@ -68,6 +68,7 @@ pub const MACH_TAG_CALL_SAFE: u16 = 128
 pub const MACH_TAG_IO_SUBMIT: u16 = 129
 pub const MACH_TAG_IO_RECLAIM: u16 = 130
 pub const MACH_TAG_ASSERT_ORDER: u16 = 131
+pub const MACH_TAG_TAIL_CALL_TABLE: u16 = 132
 pub const MACH_TAG_VEC_LOAD: u16 = 144
 pub const MACH_TAG_VEC_STORE: u16 = 145
 pub const MACH_TAG_GPR_TO_VEC: u16 = 146
@@ -644,6 +645,7 @@ pub enum MachInsn {
     IoSubmit { reg: MachReg }
     IoReclaim { reg: MachReg }
     AssertOrder { lhs: MachReg, rhs: MachReg, strict: bool }
+    TailCallTable { idx: MachReg, scratch: MachReg, base: MachReg, default_callee: u32, targets: Vec<u32>, io: bool, args: Vec<MachCallArg> }
     VecLoad { op: MachVecLoadOp, aligned: bool, dst: MachVecOperand, mem: MachVecMem }
     VecStore { op: MachVecStoreOp, aligned: bool, src: MachVecOperand, mem: MachVecMem }
     GprToVec { op: MachGprToVecOp, dst: MachVecOperand, src: MachReg, w: MachWidth }
@@ -1591,6 +1593,22 @@ pub fn encode_mach_insn(mut out: Vec<u8>, insn: MachInsn) {
             write_mach_reg(mut out, lhs)
             write_mach_reg(mut out, rhs)
             out.push(if strict { 1 } else { 0 })
+        }
+        .TailCallTable { idx, scratch, base, default_callee, targets, io, args } => {
+            out.push_u16_le(MACH_TAG_TAIL_CALL_TABLE)
+            write_mach_reg(mut out, idx)
+            write_mach_reg(mut out, scratch)
+            write_mach_reg(mut out, base)
+            out.push_u32_le(default_callee)
+            out.push_u32_le(targets.len().to_u32())
+            for item in targets {
+                out.push_u32_le(item)
+            }
+            out.push(if io { 1 } else { 0 })
+            out.push_u32_le(args.len().to_u32())
+            for item in args {
+                write_mach_call_arg(mut out, item)
+            }
         }
         .VecLoad { op, aligned, dst, mem } => {
             out.push_u16_le(MACH_TAG_VEC_LOAD)
@@ -3142,6 +3160,7 @@ priv fn x86_encodable(x: MachInsn) -> bool {
         .StackLoad { disp, is_pop, .. } => (!is_pop || (disp == 0i64))
         .StackZero { bytes } => (((bytes > 0u32) && (bytes <= 0x1000u32)) && ((bytes % 8u32) == 0u32))
         .AdjRsp { delta } => (x86_disp_ok(delta) && (delta != -0x80000000i64))
+        .TailCallTable { idx, scratch, base, targets, args, .. } => (((((((((((idx != MachReg.Rsp) && (scratch != MachReg.Rsp)) && (base != MachReg.Rsp)) && (idx != scratch)) && (idx != base)) && (scratch != base)) && (((scratch == MachReg.Rax) || (scratch == MachReg.R10)) || (scratch == MachReg.R11))) && (((base == MachReg.Rax) || (base == MachReg.R10)) || (base == MachReg.R11))) && (targets.len().to_u32() > 0u32)) && (targets.len().to_u32() <= 0x1000u32)) && (args.len().to_u32() <= 6u32))
         .VecLoadMasked { op, dst, mask, mem, .. } => ((((mask != MachMaskReg.K0) && (dst.w == MachVecWidth.W512)) && (mem.bytes == 0x40u8)) && (x86_vec_load_op_mask_lane(op) > 0u32))
         .VecStoreMasked { op, src, mask, mem } => ((((mask != MachMaskReg.K0) && (src.w == MachVecWidth.W512)) && (mem.bytes == 0x40u8)) && (x86_vec_store_op_mask_lane(op) > 0u32))
         .VecCmpMask { lhs, rhs, .. } => (lhs.w == rhs.w)
@@ -3855,7 +3874,8 @@ pub fn encode_x86_insn(mut buf: std.bytes.Bytes, sp: i64, ins: MachInsn) -> X86P
             buf.push_byte(0u8)
             buf.push_byte(0u8)
         }
-        .JmpTable { idx, scratch, base, targets, .. } => {
+        .JmpTable { idx, scratch, base, targets, .. }
+        | .TailCallTable { idx, scratch, base, targets, .. } => {
             let n: u32 = targets.len().to_u32()
             let load_size: u32 = (if ((base == MachReg.Rbp) || (base == MachReg.R13)) { 5u32 } else { 4u32 })
             let jmp_size: u32 = (if (x86_gpr(base) >= 8u8) { 3u32 } else { 2u32 })

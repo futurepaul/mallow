@@ -232,7 +232,7 @@ def Insn.validWidths : Insn → Bool
   | .setcc .. => false
   | .nop | .unary64 .. | .jmp .. | .jcc .. | .jmpTable .. | .stackStore .. | .stackLoad .. | .arrStore ..
   | .crc32 .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest .. | .gprToVec .. | .stackZero .. | .adjRsp ..
-  | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret | .unsafeOp => true
+  | .callSafe .. | .tailCallTable .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret | .unsafeOp => true
 
 /-- Only an exact 64-bit address copy preserves a region. Other address
     calculations may still contain bits from the global, base or index. -/

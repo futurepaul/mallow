@@ -216,7 +216,7 @@ def branchPlan (x : E) (y n : Plan Op) : Plan Op :=
     if p.2 then .test t y n else .test t n y
   | _ => .test (bin (.cmp .eq) x zero) n y
 
-def switchPlan (x : E) (d : Plan Op) (cs : List (Nat × Terms Op)) : Plan Op :=
+def switchPlan (x : E) (d : Plan Op) (cs : List (PlanTarget Op)) : Plan Op :=
   .test (bin (.cmp .lo) x (.lit (BitVec.ofNat 64 cs.length))) (.switch x d cs) d
 
 def mirror : Arm64Cond → Arm64Cond
@@ -654,7 +654,14 @@ def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) :
     let j ← jump pc k.toInt
     let z := if let .cbz .. := i then true else false
     return .test (bin (.cmp .eq) x zero) (if z then j else pc+1) (if z then pc+1 else j) a
-  | .b k => return .next (← jump pc k.toInt) a
+  | .b k =>
+    let dst ← jump pc k.toInt
+    if req.1 == 1 then
+      let name ← (cert.targets.find? (·.start == dst)).map (·.name)
+      let hs := passed [] req.2
+      guard (req.2 ≤ 8 && hs.length == req.2)
+      return .tailCall name (← hs.mapM a.read)
+    return .next dst a
   | .bl name =>
     let slots := outgoing cert.targets name
     let hs := passed slots req.2
@@ -777,6 +784,10 @@ def observe (im : Image) (cert : Cert) (s : State) (i : Arm64Insn) (event : Even
   | .adrp _ sym, .reloc f false, [] | .addLo12 _ _ sym, .reloc f true, [] => sym = f
   | .bl name, .call f, xs => name = f ∧ callApart cert (outgoing cert.targets name) ∧
       xs = (passed (outgoing cert.targets name) xs.length).map (value s)
+  | .b k, .tailCall f, xs =>
+      ∃ pc dst, s.pc = im.base + 4 * pc ∧ jump pc k.toInt = some dst ∧
+        (cert.targets.find? (·.start == dst)).map (·.name) = some f ∧
+        xs.length ≤ 8 ∧ xs = (passed [] xs.length).map (value s)
   | .mem op _ n off, .load size sx scale disp, [base,idx] =>
     op.shape = (size,false,sx) ∧ n ≠ .sp ∧
       address im s n off size false = some (base.toNat + idx.toNat*scale + disp)
@@ -1619,11 +1630,22 @@ theorem lift_ok {i req tr}
       have h1 := (h.advance (s.pc+4)).put hd (x := none) (val := q.truncate 64) (by simp)
       have h2 := h1.put hn (x := none) (val := (q >>> 64).truncate 64) (by simp)
       exact h2.stack rfl rfl
-  case b =>
-    simp [lift,Option.bind_eq_some_iff] at ok
-    obtain ⟨j,hj,rfl⟩ := ok
-    obtain ⟨addr,keep⟩ := jump_ok base hj run.2
-    exact ⟨trivial,addr,keep h⟩
+  case b k =>
+    simp [lift, Option.bind_eq_some_iff] at ok
+    obtain ⟨j, hj, htr⟩ := ok
+    split at htr
+    · simp [guard, Option.bind_eq_some_iff] at htr
+      obtain ⟨nm, hnm, ⟨hn8, hlen⟩, xs, hxs, rfl⟩ := htr
+      have hxl : xs.length = req.2 := by
+        have h1 := congrArg List.length (h.args hxs)
+        simp only [List.length_map, hlen] at h1
+        exact h1
+      refine ⟨pc, j, base, hj, Option.map_eq_some_iff.mpr hnm, by rw [List.length_map, hxl]; exact hn8, ?_⟩
+      simp only [model, List.length_map, hxl]
+      exact h.args hxs
+    · cases htr
+      obtain ⟨addr, keep⟩ := jump_ok base hj run.2
+      exact ⟨trivial, addr, keep h⟩
   case bCond c k =>
     simp [lift,fork,Option.bind_eq_some_iff] at ok
     obtain ⟨f,hf,j,hj,htr⟩ := ok

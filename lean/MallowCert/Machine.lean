@@ -544,6 +544,8 @@ inductive Insn where
   | stackZero (bytes : Nat) -- fixed descending qword loop, clobbers R11 and flags
   | adjRsp    (delta : Int) -- managed prologue/epilogue stack alignment padding (`sub rsp, 8` / `add rsp, 8`)
   | callSafe (callee : String) (io : Bool) (args : List CallArgCheck) (tailCall : Bool) (bound : RetBound := .none)
+  | tailCallTable (idx scratch base : Reg) (defaultCallee : String) (targets : Array String)
+      (io : Bool) (args : List CallArgCheck)
   | ioSubmit  (r : Reg)
   | ioReclaim (r : Reg)
   | trap      -- `ud2` intentional safe <Check> trap
@@ -567,7 +569,8 @@ def Insn.stackSafe : Insn → Bool
   | .maskedMove _ _ _ _ _ m => m.addr.base != some .rsp && m.addr.index != some .rsp
   | .bzhi _ _ r c | .xchg _ r c
   | .shrx _ _ r c | .shlx _ _ r c | .sarx _ _ r c | .cmpReg _ r c | .testReg _ r c => r != .rsp && c != .rsp
-  | .jmpTable idx scratch base _ _ => idx != .rsp && scratch != .rsp && base != .rsp
+  | .jmpTable idx scratch base _ _
+  | .tailCallTable idx scratch base _ _ _ _ => idx != .rsp && scratch != .rsp && base != .rsp
   | .count _ _ (.mem _) | .crc32 _ (.mem _)
   | .nop | .assertFact .. | .movImm .. | .movzxMem .. | .movsxMem .. | .loadMem .. | .storeImm ..
   | .aluImm .. | .incDec .. | .setcc .. | .unary64 .. | .rotateCL .. | .cqo .. | .jmp ..
@@ -1161,6 +1164,14 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
             .next { s with pc := s.pc + 1, regs := regs', flags := {}, callCount := s.callCount + 1,
                            kregs := s.maskOracle s.callCount, ioCompleted := s.afterCall io argChecks,
                            vregs := (s.vecOracle s.vecCount).bank, vecCount := s.vecCount+1 }
+      | .tailCallTable idx scratch base _ targets _ argChecks =>
+          if idx == .rsp || scratch == .rsp || base == .rsp ||
+             idx == scratch || idx == base || scratch == base ||
+             targets.isEmpty || targets.size > 4096 ||
+             s.mem.spDelta != 0 ||
+             !(Reg.saved.all fun r => s.regs.get r == s.entry.get r) ||
+             !(argChecks.all (CallArgCheck.holds s.mem maxRid s.regs)) then .fault
+          else .halted
       | .ioSubmit r =>
           let addr := s.regs.get r
           let rec mark (i : Nat) (m : Mem) : Option Mem :=

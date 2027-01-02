@@ -58,6 +58,9 @@ theorem jump_sound {pc g} (ok : closed p im.code g = true)
 def Progress (p : Arm64Policy) (im : Image) (e : State) (g : Graph) (s : State) (i : Arm64Insn) : Prop :=
   (∃ name t q, i = .bl name ∧ step im s i = some t ∧ q ∈ p.targets ∧
     Entry (p.forProc q) im t ∧ ∀ u, Returned im t u im.shared → AtNode im e g (resume u)) ∨
+  (∃ k t q, i = .b k ∧ step im s i = some t ∧ q ∈ p.targets ∧
+    Entry (p.forProc q) im t ∧ Returned im e t im.shared ∧
+    ((p.stop ≠ 0 ∧ (q.start < p.start ∨ p.stop ≤ q.start)) ∨ q.start = p.start)) ∨
   (∀ name, i ≠ .bl name) ∧ DivSafe s i ∧ ((i = .ret ∧ Preserved e s) ∨ (∃ k, i = .brk k) ∨
     i ≠ .ret ∧ ∃ t, step im s i = some t ∧ AtNode im e g t ∧
       (∀ n, i = .br n → (t.pc - im.base) / 4 ∈ exits im.code ((s.pc - im.base) / 4) i))
@@ -108,11 +111,11 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
   dsimp only at trans
   generalize prep p pc i a = a at trans h
   split at trans
-  · right
+  · right; right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff] at trans
     exact ⟨trivial,.inl ⟨rfl,restored h trans.1⟩⟩
-  · exact .inr ⟨by simp,trivial,.inr (.inl ⟨_,rfl⟩)⟩
+  · exact .inr (.inr ⟨by simp,trivial,.inr (.inl ⟨_,rfl⟩)⟩)
   · left
     simp [guard,Option.bind_eq_some_iff] at trans
     obtain ⟨⟨q,hq,rfl,borrow⟩,rfl⟩ := trans
@@ -125,16 +128,37 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
       have := layout.2
       simp [resume,State.read,post.1.2.1,callState,State.put,Nat.mod_eq_of_lt (show s.pc+4 < 2^64 by omega)]
       omega
-  · right
-    refine ⟨by simp,?_⟩
-    simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
-    obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
-    refine ⟨trivial,.inr (.inr ⟨by simp,?_⟩)⟩
-    suffices ∃ t, step im s _ = some t ∧ AtNode im e g t by
-      obtain ⟨t,ht,hn⟩ := this; exact ⟨t,ht,hn,by simp⟩
-    simp [step,guard,valid]
-    exact jump_sound ok layout hp h lo (sub _ (by simp))
-  · right
+  · rename_i k _
+    simp [guard, Option.bind_eq_some_iff] at trans
+    obtain ⟨lo, htrans⟩ := trans
+    split at htrans
+    · rename_i hcond
+      simp [Option.bind_eq_some_iff] at htrans
+      obtain ⟨⟨bal, q, hq, hstart, borrow⟩, _⟩ := htrans
+      right; left
+      obtain ⟨addr, _, haddr⟩ := he.linked q hq
+      have hlt : im.base + 4 * q.start < 2^64 := haddr ▸ addr.isLt
+      let t : State := { s with pc := im.base + 4 * q.start }
+      have hstep : step im s (.b k) = some t := by
+        have hpos : (↑s.pc + 4 * k.toInt : Int) = ↑(im.base + 4 * q.start) := by omega
+        simp [step, valid, guard, branch, hpos, show (0 : Int) ≤ ↑im.base + 4 * ↑q.start by omega,
+          show (↑im.base + 4 * ↑q.start : Int) < 18446744073709551616 by omega,
+          show (↑im.base + 4 * ↑q.start : Int).toNat = im.base + 4 * q.start by omega, t]
+      have hrange : (p.stop ≠ 0 ∧ (q.start < p.start ∨ p.stop ≤ q.start)) ∨ q.start = p.start := by
+        rw [hstart]
+        rcases hcond with ⟨h1, h2⟩ | ⟨⟨h1, _⟩, _⟩
+        · exact Or.inl ⟨h1, h2⟩
+        · exact Or.inr h1
+      exact ⟨k, t, q, rfl, hstep, hq, tailBorrow_sound he h borrow rfl,
+        ⟨restored (h.atPc _) bal, h.ro, h.caller, h.platform⟩, hrange⟩
+    · right; right
+      cases htrans
+      refine ⟨by simp, trivial, .inr (.inr ⟨by simp, ?_⟩)⟩
+      suffices ∃ t, step im s (.b k) = some t ∧ AtNode im e g t by
+        obtain ⟨t, ht, hn⟩ := this; exact ⟨t, ht, hn, by simp⟩
+      simp [step, guard]
+      exact jump_sound ok layout hp h lo (sub _ (by simp))
+  · right; right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
@@ -159,7 +183,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
       have hf : infeasible (assume p a a.cmp c).edges = false :=
         Bool.eq_false_iff.mpr fun bad => infeasible_sound h'.edges bad
       exact jump_sound ok layout hp h' lo (sub _ (by simp [yes, liveBranch, hf]))
-  · right
+  · right; right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
@@ -169,7 +193,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     simp only [step,guard,valid]
     simp [Arm64Insn.valid] at valid
     exact branch_live ok layout hp (fun z => assumeZ_sound he h valid z) (fun z => assumeZ_sound he h valid z) lo sub
-  · right
+  · right; right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
@@ -183,7 +207,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
       (fun z => assumeZ_sound he h valid ?_) (fun z => assumeZ_sound he h valid ?_) lo sub
     · simpa using z
     · simpa using z
-  · right
+  · right; right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
@@ -192,7 +216,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
       obtain ⟨t,ht,hn⟩ := this; exact ⟨t,ht,hn,by simp⟩
     simp [step,guard,valid]
     exact branch_pair ok layout hp (fun _ => h) (fun _ => h) lo (sub _ (by simp)) (sub _ (by simp))
-  · right
+  · right; right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
@@ -202,7 +226,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     simp [step,guard,valid]
     exact branch_pair ok layout hp (fun _ => h) (fun _ => h) lo (sub _ (by simp)) (sub _ (by simp))
   case h_10 d delta _ =>
-    right
+    right; right
     simp [guard,Option.bind_eq_some_iff] at trans
     obtain ⟨⟨hmod, hlo, hhi⟩, b, hput, rfl⟩ := trans
     have hlim := layout.2
@@ -219,7 +243,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     · apply at_node (n := (pc + 1, b)) (sub _ (by simp)) (by simp [put_pc]; omega)
       refine (h.atPc (s.pc + 4)).putX (v := .codeBase targetPc) (by simp [Value.den, hlt]) hput
   case h_11 n _ =>
-    right
+    right; right
     simp [Option.bind_eq_some_iff] at trans
     obtain ⟨N, htab, hrest⟩ := trans
     cases hreg : a.reg n <;> simp [hreg] at hrest
@@ -273,7 +297,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
       cases hm
       simp only [exits, show (s.pc - im.base) / 4 = pc by omega, htab, htarget]
       simpa [show (im.base + 4 * (pc + 1 + (env e ν idx).toNat) - im.base) / 4 = pc + 1 + (env e ν idx).toNat by omega] using hmem
-  · right
+  · right; right
     refine ⟨?_,?_⟩
     · intro name eq
       subst i
@@ -345,13 +369,14 @@ theorem Safe.trap {im : Image} {root e s : State} {fs : List State} {k : UInt16}
 -- The return continuation is universal over all states satisfying the
 -- callee's postcondition. No execution fuel or termination assumption.
 inductive Active (im : Image) (root : State) (cert : Arm64Cert) : List State → State → Prop where
-  | frame {e s fs g p} :
-      Entry p im e → ReadOnly im root e.bytes im.shared → e.x .x18 = root.x .x18 →
+  | frame {e0 e s fs g p} :
+      Returned im e0 e im.shared →
+      Entry p im e → ReadOnly im root e0.bytes im.shared → e0.x .x18 = root.x .x18 →
       closed p im.code g = true →
       (∀ q ∈ p.targets, checkProc (p.forProc q) cert im.code = true) →
       AtNode im e g s →
-      (fs ≠ [] → ∀ u, Returned im e u im.shared → Active im root cert fs (resume u)) →
-      Active im root cert (e::fs) s
+      (fs ≠ [] → ∀ u, Returned im e0 u im.shared → Active im root cert fs (resume u)) →
+      Active im root cert (e0::fs) s
 
 theorem activate {root fs cert} (he : Entry p im e) (ro : ReadOnly im root e.bytes im.shared)
     (platform : e.x .x18 = root.x .x18) (ok : checkProc p cert im.code = true)
@@ -359,7 +384,7 @@ theorem activate {root fs cert} (he : Entry p im e) (ro : ReadOnly im root e.byt
     (k : fs ≠ [] → ∀ u, Returned im e u im.shared → Active im root cert fs (resume u)) :
     Active im root cert (e::fs) e := by
   have ok := (Bool.and_eq_true_iff.mp ok).2
-  refine .frame he ro platform ok targets ?_ k
+  refine .frame (Returned.refl im e im.shared) he ro platform ok targets ?_ k
   simp only [closed,Bool.and_eq_true] at ok
   exact at_node ok.1 he.pc (initial (ν := fun _ => 0) he)
 
@@ -372,61 +397,69 @@ private theorem certify_shared {cert} (ok : arm64_certify p cert im.code = true)
     | start => exact activate he (fun _ _ _ _ _ _ _ => rfl) rfl ok.1 ok.2 (by simp)
     | refresh _ data ih =>
       cases ih with
-      | frame entry ro hx cl targets node k =>
+      | frame hret entry ro hx cl targets node k =>
         obtain ⟨pc,f,ν,hf,hp,h⟩ := node
-        exact .frame entry ro hx cl targets ⟨pc,f,ν,hf,hp,h.refresh entry.stack sep data⟩ k
+        exact .frame hret entry ro hx cl targets ⟨pc,f,ν,hf,hp,h.refresh entry.stack sep data⟩ k
     | next _ hf nr nc st ih =>
       cases ih with
-      | frame entry ro hx cl targets node k =>
+      | frame hret entry ro hx cl targets node k =>
         obtain ⟨_,_,_,_,fi,post⟩ := node_progress wf entry layout cl node
         rw [hf] at fi
         cases fi
-        rcases post with ⟨name,_,_,eq,_⟩ | ⟨_,_,⟨eq,_⟩ | ⟨_,rfl⟩ | ⟨_,_,ht,hn,_⟩⟩
+        rcases post with ⟨name,_,_,eq,_⟩ | ⟨_,t,q,_,ht,hq,child,htail,_⟩ | ⟨_,_,⟨eq,_⟩ | ⟨_,rfl⟩ | ⟨_,_,ht,hn,_⟩⟩
         · exact False.elim (nc name eq)
+        · rw [st] at ht; cases ht
+          have cl' := (Bool.and_eq_true_iff.mp (targets q hq)).2
+          refine .frame (hret.trans htail) child ro hx cl' targets ?_ k
+          simp only [closed, Bool.and_eq_true] at cl'
+          exact at_node cl'.1 child.pc (initial (ν := fun _ => 0) child)
         · contradiction
         · exact absurd st ((brk_terminal ..).2 _)
-        · rw [st] at ht; cases ht; exact .frame entry ro hx cl targets hn k
+        · rw [st] at ht; cases ht; exact .frame hret entry ro hx cl targets hn k
     | @call _ source target _ _ hf st ih =>
       cases ih with
-      | @frame entry s fs g p ent ro hx cl targets node k =>
+      | @frame e0 entry s fs g p hret ent ro hx cl targets node k =>
         obtain ⟨_,hr,hx',_,fi,post⟩ := node_progress wf ent layout cl node
         rw [hf] at fi
         cases fi
-        rcases post with ⟨name,t,q,_,ht,hq,child,cont⟩ | ⟨nc,_⟩
+        rcases post with ⟨name,t,q,_,ht,hq,child,cont⟩ | ⟨_,_,_,eq,_⟩ | ⟨nc,_⟩
         · rw [st] at ht
           cases ht
           have data : target.bytes = source.bytes ∧ target.x .x18 = source.x .x18 := by
             simp [step,guard,Option.bind_eq_some_iff] at st
             obtain ⟨_,_,_,rfl⟩ := st
             simp [State.put]
-          apply activate child _ (data.2.trans (hx'.trans hx)) (targets q hq) targets
+          apply activate child _ (data.2.trans (hx'.trans (hret.2.2.2.trans hx))) (targets q hq) targets
           · intro _ u hu
-            exact .frame ent ro hx cl targets (cont u hu) k
+            exact .frame hret ent ro hx cl targets (cont u hu) k
           · rw [data.1]
-            exact ro.trans (s := entry) hr
+            exact ro.trans (s := e0) (hret.2.1.trans (s := entry) hr)
+        · cases eq
         · exact False.elim (nc _ rfl)
     | pop _ ne hf st ih =>
       cases ih with
-      | frame ent ro hx cl targets node k =>
+      | frame hret ent ro hx cl targets node k =>
         obtain ⟨_,hr,hx',_,fi,post⟩ := node_progress wf ent layout cl node
         rw [hf] at fi
         cases fi
-        rcases post with ⟨_,_,_,eq,_⟩ | ⟨_,_,⟨_,pres⟩ | ⟨_,eq⟩ | ⟨nr,_⟩⟩
+        rcases post with ⟨_,_,_,eq,_⟩ | ⟨_,_,_,eq,_⟩ | ⟨_,_,⟨_,pres⟩ | ⟨_,eq⟩ | ⟨nr,_⟩⟩
+        · contradiction
         · contradiction
         · obtain ⟨_,_,_,_,_,h⟩ := node
           cases st
-          exact k ne _ ⟨pres,hr,h.caller,hx'⟩
+          exact k ne _ (hret.trans ⟨pres,hr,h.caller,hx'⟩)
         · contradiction
         · contradiction
   intro entry fs s reach
   cases inv reach with
-  | frame ent ro hx cl targets node k =>
+  | frame hret ent ro hx cl targets node k =>
     obtain ⟨hs,hr,hx',i,hi,post⟩ := node_progress wf ent layout cl node
     obtain ⟨_,_,_,hg,_,h⟩ := node
-    refine ⟨hs,h.frameSafe (inspect_closed cl hg).1,ro.trans (s := entry) hr,hx'.trans hx,i,hi,?_⟩
-    rcases post with ⟨_,t,_,rfl,st,_⟩ | ⟨_,div,⟨rfl,pres⟩ | ⟨k,rfl⟩ | ⟨ne,t,st,_,hbr⟩⟩
+    refine ⟨hs,h.frameSafe_from hret.1 (inspect_closed cl hg).1,ro.trans (s := entry) (hret.2.1.trans hr),hx'.trans (hret.2.2.2.trans hx),i,hi,?_⟩
+    rcases post with ⟨_,t,_,rfl,st,_⟩ | ⟨_,t,_,rfl,st,_⟩ | ⟨_,div,⟨rfl,pres⟩ | ⟨k,rfl⟩ | ⟨ne,t,st,_,hbr⟩⟩
     · exact ⟨trivial,by simp,.inl ⟨t,st,by simp⟩⟩
-    · exact ⟨div,fun _ => ⟨pres,hr,h.caller,hx'⟩,.inl ⟨_,rfl,by simp⟩⟩
+    · exact ⟨trivial,by simp,.inl ⟨t,st,by simp⟩⟩
+    · exact ⟨div,fun _ => hret.trans ⟨pres,hr,h.caller,hx'⟩,.inl ⟨_,rfl,by simp⟩⟩
     · exact ⟨trivial,by simp,.inr ⟨k,rfl⟩⟩
     · exact ⟨div,fun eq => False.elim (ne eq),.inl ⟨t,st,hbr⟩⟩
 
@@ -544,7 +577,7 @@ private theorem follow (wf : MemWF im) (layout : Layout im) (he : Entry p im e)
   · contradiction
   · exact absurd hs ((brk_terminal ..).2 _)
   · simp [guard,Option.bind_eq_some_iff,-Prod.exists] at edges
-    obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := edges
+    obtain ⟨_,⟨lo,rfl⟩,_,rfl⟩ := edges
     simp only [step,guard,valid,ite_true] at hs ht
     exact jump h hp eq hs ht lo (cover _ (by simp)) (by simp)
   case h_9 n =>
@@ -595,8 +628,28 @@ private theorem lockstep (ok : Ct.closed p im.code g = true) (wf : MemWF im) (la
   obtain ⟨_,_,_,_,_,fj,_,_,stepT⟩ := sf _ _ _ pair.right
   rw [fs] at fi; cases fi
   rw [ft] at fj; cases fj
-  rcases post with ⟨name,_,_,eq,_⟩ | ⟨_,_,⟨ret,_⟩ | bad | ⟨_,u,hs,hu,hbr⟩⟩
+  rcases post with ⟨name,_,_,eq,_⟩ | ⟨k',t',q,rfl,ht',hq,child,_,hrange⟩ | ⟨_,_,⟨ret,_⟩ | bad | ⟨_,u,hs,hu,hbr⟩⟩
   · exact (nc name eq).elim
+  · simp [successors, guard, Option.bind_eq_some_iff] at edges
+    obtain ⟨dst, l', ⟨hlo, hdstEq, rfl⟩, hnt, rfl⟩ := edges
+    have hmem := cover (dst, l) (by simp)
+    have hdst : dst = q.start := by
+      simp [step, valid, guard, branch, Option.bind_eq_some_iff] at ht'
+      obtain ⟨_, rfl⟩ := ht'
+      have hpc : (↑s.pc + 4 * k'.toInt).toNat = im.base + 4 * q.start := child.pc
+      omega
+    subst hdst
+    rcases hrange with ⟨hstop, hout⟩ | hself
+    · have hchk := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 _ hmem
+      cases hinsp : Ct.inspect p im.code (q.start, l) with
+      | none => simp [hinsp] at hchk
+      | some _ =>
+        simp [Ct.inspect, guard, Option.bind_eq_some_iff] at hinsp
+        obtain ⟨_, _, ⟨h1, h2, _⟩, _⟩ := hinsp
+        rcases h2 with h2 | h2
+        · exact False.elim (hstop h2)
+        · omega
+    · exact False.elim (hnt (by intro hemp; rw [hemp] at hq; cases hq) hself)
   · exact (nr ret).elim
   · exact (trap bad).elim
   obtain ⟨k,r,ν,hr,hk,ha⟩ := pair.left

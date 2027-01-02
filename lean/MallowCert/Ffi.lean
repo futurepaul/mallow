@@ -108,6 +108,12 @@ private def instructionReason (b : ProcBundle) (a : AbsState) (i : Insn) : Strin
     return s!"call '{name}' postcondition does not imply the successor invariant"
   | .jmp target | .jcc _ target => return s!"branch to PC {target} has an invalid target or successor invariant"
   | .jmpTable _ _ _ d _ => return s!"jump table (default PC {d}) has an invalid target or successor invariant"
+  | .tailCallTable _ _ _ d _ _ args =>
+    if a.spDelta != 0 then return s!"unbalanced stack at table tailcall (RSP delta {a.spDelta})"
+    if let some r := Reg.saved.find? (fun r => a.regVals r != r.toNat) then
+      return s!"callee-saved register {(reprStr r).replace "MallowCert.Reg." ""} not restored before table tailcall"
+    if !args.all (checkCallArg b.cert.maxRid a) then return s!"table tailcall (default '{d}') argument contract mismatch"
+    return s!"table tailcall (default '{d}') has invalid registers, table size or index capability"
   | .assertFact f => if !checkAssertFact a f then return "assertion not implied by register facts"
   | .stackLoad .. | .callerStackLoad .. => return "invalid or uninitialized stack slot or load postcondition"
   | .stackStore .. => return "invalid spill offset or spill postcondition"
@@ -153,6 +159,8 @@ private def moduleReason (p : PublicPolicy) (w : WireMachModule) : String := Id.
         if let .callSafe name _ _ tailCall _ := i then
           if !validCallFrame b pc a.spDelta tailCall then return s!"{location w b pc}: invalid call frame for '{name}'"
           return s!"{location w b pc}: call target '{name}' missing or callee contract mismatch"
+        if let .tailCallTable _ _ _ d _ _ _ := i then
+          return s!"{location w b pc}: table tailcall (default '{d}') target missing or callee contract mismatch"
         if !checkReturn a b.result then return s!"{location w b pc}: unproven return bound"
         return s!"{location w b pc}: return does not restore live regions"
       if !validInstructions {b with prog := #[i], cert := {b.cert with invs := #[a]}} then

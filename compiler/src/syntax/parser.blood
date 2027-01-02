@@ -175,7 +175,7 @@ priv fn sync_top_level(mut p: Parser) {
             | .KwLaw {
             return
         }
-        if k is .Ident && (peek_text(p) == "global" || peek_text(p) == "packed" || peek_text(p) == "strict" || peek_text(p) == "type") {
+        if k is .Ident && (peek_text(p) == "global" || peek_text(p) == "packed" || peek_text(p) == "strict" || peek_text(p) == "type" || peek_text(p) == "table") {
             return
         }
         p.pos += 1
@@ -226,6 +226,8 @@ priv fn parse_module_items(mut p: Parser) {
             parse_layout_decl(mut p, false)
         } else if k is .Ident && peek_text(p) == "type" {
             parse_distinct_decl(mut p)
+        } else if k is .Ident && peek_text(p) == "table" {
+            parse_table_decl(mut p)
         } else if k is .KwEnum || (k is .At && peek_text_at(p, 1) == "repr") {
             parse_enum_decl(mut p)
         } else if k is .KwLaw {
@@ -977,6 +979,26 @@ priv fn parse_type(mut p: Parser, unsafe_signature: bool = false) -> TypeId {
     p.module.add_type(TypeNode { kind: .Named(name), span: sp })
 }
 
+priv fn parse_table_decl(mut p: Parser) {
+    let sp = advance(mut p).span
+    let name = expect_ident_like(mut p, "dispatch table name")
+    let _ = expect(mut p, .Eq, "'='")
+    let _ = expect(mut p, .LBracket, "'['")
+    let entries: Vec<str> = []
+    while !at_eof(p) && !(peek_kind(p) is .RBracket) {
+        let entry = expect_ident_like(mut p, "procedure name")
+        if !entry.is_empty() {
+            entries.push(entry)
+        }
+        if !eat(mut p, .Comma) {
+            break
+        }
+    }
+    let _ = expect(mut p, .RBracket, "']'")
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.tables.push(TableDecl { name, entries, span: sp })
+}
+
 priv fn parse_block(mut p: Parser) -> Vec<StmtId> {
     let stmts: Vec<StmtId> = []
     if !expect(mut p, .LBrace, "'{'") {
@@ -1089,6 +1111,30 @@ priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
     }
     if k is .KwReturn {
         p.pos += 1
+        if peek_kind(p) is .Ident && peek_text(p) == "tailcall"
+            && is_name_like(peek_kind_at(p, 1)) && (peek_kind_at(p, 2) is .LBracket) {
+            p.pos += 1
+            let table = expect_ident_like(mut p, "dispatch table name")
+            let _ = expect(mut p, .LBracket, "'['")
+            let index = parse_expr(mut p)
+            let _ = expect(mut p, .KwElse, "'else'")
+            let default_proc = expect_ident_like(mut p, "default procedure name")
+            let _ = expect(mut p, .RBracket, "']'")
+            let _ = expect(mut p, .LParen, "'('")
+            let args: Vec<ExprId> = []
+            while !at_eof(p) && !(peek_kind(p) is .RParen) {
+                args.push(parse_expr(mut p))
+                if !eat(mut p, .Comma) {
+                    break
+                }
+            }
+            let _ = expect(mut p, .RParen, "')'")
+            let _ = expect(mut p, .Semi, "';'")
+            return .Some(p.module.add_stmt(Stmt {
+                kind: .TailCallTable { table, index, default_proc, args }
+                span: sp
+            }))
+        }
         let value: Option<ExprId> = if peek_kind(p) is .Semi {
             .None
         } else {
@@ -1261,6 +1307,7 @@ priv fn block_exit(m: Module, stmts: Vec<StmtId>, in_loop: bool) -> Option<(str,
         let st = m.stmts[sid.idx.to_u64()]
         let found: Option<(str, mallow.diag.Span)> = match st.kind {
             .Return { .. } => .Some(("return", st.span))
+            .TailCallTable { .. } => .Some(("return tailcall", st.span))
             .Break => if in_loop { .None } else { .Some(("break", st.span)) }
             .Continue => if in_loop { .None } else { .Some(("continue", st.span)) }
             .If { then_body, else_body, .. } | .ComptimeIf { then_body, else_body, .. } =>

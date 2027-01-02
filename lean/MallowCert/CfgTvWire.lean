@@ -74,6 +74,7 @@ def x86MaxWords : UInt32 := 256
 @[match_pattern] def exitCondBr : UInt8 := 3
 @[match_pattern] def exitUnreachable : UInt8 := 4
 @[match_pattern] def exitSwitch : UInt8 := 5
+@[match_pattern] def exitTailCallTable : UInt8 := 6
 
 -- Binary operations, including comparisons and logical operations.
 @[match_pattern] def binAdd : UInt8 := 0

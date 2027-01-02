@@ -82,7 +82,7 @@ private def edge (n blocks : Nat) : WireDecode Edge := do
   for _ in [:(← count)] do moves := (← idField n,← idField n) :: moves
   return ⟨dest,moves.reverse⟩
 
-private def exitField (n blocks : Nat) : WireDecode Exit := do
+private def exitField (ts : Array UInt8) (n blocks : Nat) : WireDecode Exit := do
   match ← byte with
   | exitVoid => return .ret none
   | exitValue => return .ret (some (← idField n))
@@ -97,6 +97,17 @@ private def exitField (n blocks : Nat) : WireDecode Exit := do
     let mut cases := []
     for _ in [:k] do cases := (← edge n blocks) :: cases
     return .switch idx defEdge cases.reverse
+  | exitTailCallTable =>
+    let idx ← idField n
+    let defName ← name
+    let k ← count 4096
+    guard (0 < k)
+    let mut tgs := []
+    for _ in [:k] do tgs := (← name) :: tgs
+    -- The tail event observes X0..X7 only. Never drop a second ABI bank.
+    let args ← ids n 8
+    guard (gpWords ts args == args)
+    return .tailCallTable idx defName tgs.reverse args
   | _ => failure
 
 abbrev U := IrOp Op
@@ -457,6 +468,9 @@ private def pruneRenames (ir : Proc) : Option Proc := do
       | _ => for id in (dependencies op).2 do todo := todo.push id
     match b.exit with
     | .condBr id .. | .switch id .. | .ret (some id) => todo := todo.push id
+    | .tailCallTable id _ _ xs =>
+      todo := todo.push id
+      for a in xs do todo := todo.push a
     | _ => pure ()
     for e in edges b.exit do
       for (d,a) in e.moves do deps := deps.insert d (a :: deps.getD d [])
@@ -510,6 +524,9 @@ private def imports (ir : Proc) (physical := false) : Option (Array (Std.HashSet
     match b.exit with
     | .ret (some x) => if !physical then todo := todo.push (bi,x)
     | .condBr x .. | .switch x .. => todo := todo.push (bi,x)
+    | .tailCallTable x _ _ xs =>
+      todo := todo.push (bi,x)
+      if !physical then for a in xs do todo := todo.push (bi,a)
     | _ => pure ()
     for e in edges b.exit do pred := pred.modify e.target ((bi,e) :: ·)
   -- Bound total work even for adversarial graphs. Exhaustion rejects the
@@ -697,7 +714,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
                 ops := .binop d (.alu (if o == .andThen then .and else .orr) .w64) (n+1) (n+2) :: ops
             if let .unop _ .neg a := op then ops := .binop d (.cmp .eq) a n :: ops
             ops := .record d atPC :: ops
-    let tail ← exitField n nb
+    let tail ← exitField ts n nb
     if let .condBr id .. := tail then
       if let some cmp := pending[id]? then ops := cmp.reverse ++ ops
     blocks := blocks.push (Block.mk ps ops.reverse tail)

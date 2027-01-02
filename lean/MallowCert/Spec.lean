@@ -98,8 +98,10 @@ def blockTraceWith {O : Type} (eval : Algebra O) (v r : Values) (next : Nat → 
   | .test c y n => if c.eval eval v r != 0 then blockTraceWith eval v r next y else blockTraceWith eval v r next n
   | .switch x d cs =>
     match cs[(x.eval eval v r).toNat]? with
-    | some (dest, env) => next dest (fun id => ((env id).map (Term.eval eval v r)).getD 0)
+    | some (.jump dest env) => next dest (fun id => ((env id).map (Term.eval eval v r)).getD 0)
+    | some (.tailCall name xs) => .effect (.tailCall name) (xs.map (Term.eval eval v r)) 0 .stop
     | none => blockTraceWith eval v r next d
+  | .tailCall name xs => .effect (.tailCall name) (xs.map (Term.eval eval v r)) 0 .stop
   | .ret x => .ret (x.map (Term.eval eval v r))
   | .jump d env => next d (fun id => ((env id).map (Term.eval eval v r)).getD 0)
 
@@ -154,13 +156,27 @@ private theorem block_sound {code rid h v r post s p next}
     simp only [model] at h
     dsimp only [blockTrace, blockTraceWith]
     split <;> rename_i cond <;> simp only [cond, ↓reduceIte] at h <;> exact h
-  | switch pc fetch obs _ rec =>
+  | @switch _ _ _ x _ cs pc fetch obs _ rec =>
     apply Realizes.silent (pc.symm ▸ fetch) obs
     intro t ht
     have h := rec t ht
     simp only [model] at h
     dsimp only [blockTrace, blockTraceWith]
-    split <;> rename_i hcase <;> simp only [hcase, blockTrace, blockTraceWith] at h <;> exact h
+    cases hcase : cs[(Term.eval eval v r x).toNat]? with
+    | none => simpa only [hcase] using h
+    | some tgt => cases tgt <;> simpa only [hcase, PlanTarget.toPlan, blockTrace, blockTraceWith] using h
+  | tailCall pc fetch obs =>
+    exact .effect (pc.symm ▸ fetch) obs (fun _ _ _ => .stop)
+  | @tailCallTable _ _ _ x _ targets _ pc fetch obs =>
+    dsimp only [blockTrace, blockTraceWith]
+    rw [List.getElem?_map]
+    cases hcase : targets[(Term.eval eval v r x).toNat]? with
+    | none =>
+      simp only [Option.map_none]
+      exact .effect (pc.symm ▸ fetch) (fun t ht => by simpa [model, hcase] using obs t ht) (fun _ _ _ => .stop)
+    | some nm =>
+      simp only [Option.map_some]
+      exact .effect (pc.symm ▸ fetch) (fun t ht => by simpa [model, hcase] using obs t ht) (fun _ _ _ => .stop)
   | ret pc fetch ret val =>
     refine .ret (pc.symm ▸ fetch) ret ?_
     intro x hx
@@ -329,12 +345,26 @@ private theorem plan_sound {m : MachineModel O R S A I} {code h v r post s p nex
     have h := rec t ht
     dsimp only [blockTraceWith]
     split <;> rename_i cond <;> simp only [cond, ↓reduceIte] at h <;> exact h
-  | switch pc fetch obs _ rec =>
+  | @switch _ _ _ x _ cs pc fetch obs _ rec =>
     apply ImplementsTrace.silent pc fetch obs
     intro t ht
     have h := rec t ht
     dsimp only [blockTraceWith]
-    split <;> rename_i hcase <;> simp only [hcase, blockTraceWith] at h <;> exact h
+    cases hcase : cs[(Term.eval m.lang.eval v r x).toNat]? with
+    | none => simpa only [hcase] using h
+    | some tgt => cases tgt <;> simpa only [hcase, PlanTarget.toPlan, blockTraceWith] using h
+  | tailCall pc fetch obs =>
+    exact .effect pc fetch obs (fun _ _ _ => .stop)
+  | @tailCallTable _ _ _ x _ targets _ pc fetch obs =>
+    dsimp only [blockTraceWith]
+    rw [List.getElem?_map]
+    cases hcase : targets[(Term.eval m.lang.eval v r x).toNat]? with
+    | none =>
+      simp only [Option.map_none]
+      exact .effect pc fetch (fun t ht => by simpa [hcase] using obs t ht) (fun _ _ _ => .stop)
+    | some nm =>
+      simp only [Option.map_some]
+      exact .effect pc fetch (fun t ht => by simpa [hcase] using obs t ht) (fun _ _ _ => .stop)
   | ret pc fetch ret val =>
     refine .ret pc fetch ret ?_
     intro x hx
@@ -438,7 +468,7 @@ def accepted (a : WasmProc) : Bool :=
   Wasm.Cfg.status b.cfg b.policy b.cert b.bytes == 0 && decide (lookup b a.name = some a.graph)
 
 def trace (a : WasmProc) (fuel : Nat) (args : List Word64) (r : Replies) : Trace :=
-  let m := Wasm.Cfg.model ⟨0,[],[],[]⟩ ⟨[],#[]⟩
+  let m := Wasm.Cfg.model ⟨0,[],[],[],[]⟩ ⟨[],#[]⟩
   a.graph.run m.lang (inputs m) fuel 0 (a.graph.args args) r
 
 def Matches (a : WasmProc) (args : List Word64) (out : Trace) : Prop :=

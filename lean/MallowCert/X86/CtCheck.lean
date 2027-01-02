@@ -21,7 +21,7 @@ def divisor : Insn → Option Reg
   | _ => none
 
 def tableIdx : Insn → Option Reg
-  | .jmpTable idx _ _ _ _ => some idx
+  | .jmpTable idx _ _ _ _ | .tailCallTable idx _ _ _ _ _ _ => some idx
   | _ => none
 
 def countReg : Insn → Option Reg
@@ -45,7 +45,7 @@ def Flow.source (a : Flow) : ScalarSrc → FlowLevel
     Reject private indexed stack writes (no statically known wipe range).
     Aligned scalar spills can be overwritten by any public qword. -/
 def allowed (a : Flow) (z : Aux) : Insn → Bool
-  | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .maskedMove ..
+  | .callSafe .. | .tailCallTable .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .maskedMove ..
   | .kmovToGpr .. | .maskAlu .. | .vecToMask .. => false
   | .arrStore _ src _ => a.opt src == .pub
   | .vecStore _ m => !m.stack || a.inputs z == .pub
@@ -108,7 +108,7 @@ def update (a : Flow) (z : Aux) : Insn → Flow
   | .ucomis _ l r => a.setF (flowJoin (a.v l) (a.v r))
   | .jmpTable .. => a.setF .pub
   | .nop | .assertFact .. | .jcc .. | .jmp .. | .ret | .trap | .bswap .. | .arrStore ..
-  | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp => a
+  | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .callSafe .. | .tailCallTable .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp => a
 
 abbrev Node := Nat × Flow
 abbrev Hints := Nat → Aux
@@ -116,7 +116,7 @@ abbrev Hints := Nat → Aux
 def hints (b : WireMachProc) : Hints := fun pc => ((b.insns[pc]?).map aux).getD {}
 
 def edges (pc : Nat) : Insn → List Nat
-  | .ret | .trap => []
+  | .ret | .trap | .tailCallTable .. => []
   | .jmp j => [j]
   | .jcc _ j => [j,pc+1]
   | .jmpTable _ _ _ d ts => d :: ts.toList

@@ -612,7 +612,7 @@ pub fn step_op(
     if (!st.mask_prefixes.is_empty() || !st.limits.is_empty() || !st.excluded_divisors.is_empty()) && op.dst_val() is .Some(d) {
         forget_relations(mut st, d)
     }
-    if op is .Call { .. } { st.mask_prefixes = Map.new() }
+    if op is .Call { .. } | .TailCallTable { .. } { st.mask_prefixes = Map.new() }
     let features = mallow.isa.X86Features {
         bmi2: idx.has_feature("bmi2") || idx.has_feature("avx2")
         avx2: idx.has_feature("avx2")
@@ -1495,6 +1495,43 @@ pub fn step_op(
                     transfer_min_max(mut st, pr, d.idx, callee, args[0].idx, args[1].idx, span, check_mode, mut diags)
                 } else {
                     apply_ir_type_bounds(mut st.dbm, mut st.tnums, d.idx, pr.vals[d.idx.to_u64()].ty)
+                }
+            }
+        }
+        .TailCallTable { table, index, default_proc, targets, args } => {
+            if check_mode {
+                if st.ymm_live {
+                    diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans table tailcall to '$table' without `vzeroupper`"))
+                }
+                if !st.in_flight.gpu.is_empty() || !st.in_flight.io.is_empty() {
+                    diags.push(mallow.diag.Diag.at("E0346", span, "procedure '${pr.name}' tail-calls with un-reclaimed in-flight buffer(s)"))
+                }
+                let icap = st.caps.get_cloned(index.idx) ?? .RawPtr
+                if !icap.is_int() {
+                    diags.push(mallow.diag.Diag.at("E0358", span, "table tailcall index must be an integer capability"))
+                }
+                check_arg_aliasing(st, args, span, mut diags)
+                for a in args {
+                    if (st.caps.get_cloned(a.idx) ?? .RawPtr).obj_id() is .Some(obj) {
+                        if st.in_flight.is_in_flight(obj) {
+                            diags.push(mallow.diag.Diag.at("E0346", span, "cannot pass in-flight buffer to table tailcall '$table'"))
+                        }
+                    }
+                }
+                let checked: Set<str> = Set.new()
+                let all_targets: Vec<str> = [default_proc.clone()]
+                for t in targets { all_targets.push(t.clone()) }
+                for callee in all_targets {
+                    if !checked.insert(callee.clone()) { continue }
+                    if idx.proc_by_name.get_cloned(callee) is .Some(ci) {
+                        let tsig = idx.procs[ci]
+                        check_call_args(st, pr, tsig, args, false, span, mut diags)
+                        for rp in tsig.requires_preds {
+                            if !prove_call_pred(st, pr, idx, callee, args, rp) {
+                                diags.push(mallow.diag.Diag.at("E0341", span, "table tailcall to '$callee' does not satisfy callee `requires` contract"))
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3582,6 +3619,11 @@ priv fn vector_effect(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mall
                 if pr.vals[v.idx.to_u64()].ty is .Prim(.V128) { sources.push(pr.vals[v.idx.to_u64()].name.clone()) }
             }
         }
+        .TailCallTable { args, .. } if pr.target is .Arm64 => {
+            for v in args {
+                if pr.vals[v.idx.to_u64()].ty is .Prim(.V128) { sources.push(pr.vals[v.idx.to_u64()].name.clone()) }
+            }
+        }
         .Return { value: .Some(v) } if pr.target is .Arm64 && pr.vals[v.idx.to_u64()].ty is .Prim(.V128) => {
             sources.push(pr.vals[v.idx.to_u64()].name.clone())
         }
@@ -3727,7 +3769,7 @@ priv fn check_vector_registers(
     for op in pr.ops {
         // Only these operations participate in the vector initialization
         // analysis. Scalar instructions cannot infer the lane arrangement.
-        if pr.target is .Arm64 && !(op is .Const { .. } | .Return { .. } | .SimdPure { .. }
+        if pr.target is .Arm64 && !(op is .Const { .. } | .Return { .. } | .TailCallTable { .. } | .SimdPure { .. }
             | .SimdLoad { .. } | .SimdStore { .. }) && !(op is .Call { callee, .. } && idx.proc_by_name.contains(callee)) {
             if (op.dst_val() is .Some(d) && pr.vals[d.to_u64()].ty is .Prim(.V128))
                 || op.inputs().any({ i => pr.vals[i.to_u64()].ty is .Prim(.V128) }) {

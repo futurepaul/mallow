@@ -253,6 +253,15 @@ private def bodyEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
     let callee ← p.funcs[k]?
     guard (callOK c callee t.origins)
     t.effect callee.sig.args.reverse callee.sig.result.toList
+  | .returnCallIndirect typeIdx =>
+    let proto ← p.funcs[typeIdx]?
+    guard (proto.sig.result == f.sig.result &&
+      t.stack == .i32 :: proto.sig.args.reverse &&
+      (c.frame == 0 || t.leaving) &&
+      p.table.all fun k => match p.funcs[k]? with
+        | some callee => callee.sig != proto.sig || callOK c callee t.origins.tail
+        | none => false)
+    return terminal
   | .select =>
     let ty ← t.stack[1]?
     t.effect [.i32, ty, ty] [ty]
@@ -276,7 +285,7 @@ private def bodyEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
     guard (t.labels.isEmpty && t.stack.isEmpty)
     return { t with initialized := n }
   | .leave n =>
-    guard (t.entered && n == c.frame && t.stack == ret)
+    guard (t.entered && n == c.frame)
     return { t with leaving := true }
   | .iconst w _ => t.effect [] [w.ty]
   | .fconst _ => t.effect [] [.f32]
@@ -296,8 +305,13 @@ private def bodyEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
     guard (op != .storeV || types[scratch f.fp .v128]? == some .v128)
     if op.write then t.effect [op.ty, .i32] [] else t.effect [.i32] [op.ty]
 
+private def isTailCall : WasmInsn → Bool
+  | .returnCallIndirect _ => true
+  | _ => false
+
 private def typeEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) : Option Types :=
-  if !t.closed && (!t.dead || i == .end || i == .otherwise) && (!t.leaving || i == .ret)
+  if !t.closed && (!t.dead || i == .end || i == .otherwise) &&
+     (!t.leaving || i == .ret || isTailCall i)
   then bodyEffect p c f t i else none
 
 /-- No branch may bypass initialization. Allocation and fill are both
@@ -305,7 +319,7 @@ private def typeEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
 def frameReady (c : Contract) (t : Types) : WasmInsn → Bool
   | .zeroFrame n => t.entered && n == c.frame && t.initialized == 0 &&
       c.grants.any (fun g => decide (g = Grant.mk (.frame n) true))
-  | .mem .. | .call .. | .views .. | .quot .. => t.initialized == c.frame
+  | .mem .. | .call .. | .returnCallIndirect _ | .views .. | .quot .. => t.initialized == c.frame
   | _ => !t.entered || t.initialized == c.frame
 
 def transfer (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) : Option Types :=
@@ -606,14 +620,14 @@ def checkInsn (c : Contract) : WasmInsn → Bool
   | .quot _ _ guarded => guarded
   | .divConst w op k => checkConst w op k
   | .unreachable | .block | .loop | .ifThen | .otherwise | .end | .br _ | .brIf _ | .brTable _ _
-  | .ret | .call _ | .drop | .select | .get _ | .set _ | .tee _ | .globalGet | .globalSet
+  | .ret | .call _ | .returnCallIndirect _ | .drop | .select | .get _ | .set _ | .tee _ | .globalGet | .globalSet
   | .iconst _ _ | .fconst _ | .dconst _ | .unary _ | .bin _ _ | .cmp _ _ | .float _ _ | .vector _
   | .views _ | .zeroFrame _ | .enter _ _ | .leave _ => true
 
 /-! ## Metering the decoded instruction stream -/
 
 def ordinary (r : Nat) (labels : List Bool) : WasmInsn → Bool
-  | .loop | .unreachable | .otherwise | .brIf _ => false
+  | .loop | .unreachable | .otherwise | .brIf _ | .returnCallIndirect _ => false
   | .br d => decide (d < labels.length)
   | .brTable ds d => decide (d < labels.length) && ds.all (fun k => decide (k < labels.length))
   | .set k | .tee k => decide (k ≠ r)
@@ -622,27 +636,180 @@ def ordinary (r : Nat) (labels : List Bool) : WasmInsn → Bool
 def meterLabels (labels : List Bool) (i : WasmInsn) :=
   if i = .ifThen || i = .block then false :: labels else if i = .end then labels.tail else labels
 
+def tailSeq (r : Nat) (sig : Signature) (frame : Nat) (args : List Nat) (idxLocal typeIdx : Nat) :
+    List WasmInsn :=
+  fuelHeader r sig frame ++ args.map WasmInsn.get ++ [.get idxLocal] ++
+    (if frame = 0 then [] else [.leave frame]) ++ [.returnCallIndirect typeIdx]
+
 /-- Only the complete header can write the counter after initialization.
     The control stack tags loops true and ifs false. A br must restart a
-    loop, all forward control flow uses if/end. -/
-inductive Metered (r : Nat) (sig : Signature) (frame : Nat) : List Bool → List WasmInsn → Prop where
-  | nil {ls} : Metered r sig frame ls []
-  | cons {ls i xs} : ordinary r ls i → Metered r sig frame (meterLabels ls i) xs →
-      Metered r sig frame ls (i :: xs)
-  | loop {ls xs} : Metered r sig frame (true :: ls) xs →
-      Metered r sig frame ls (.loop :: (fuelHeader r sig frame ++ xs))
+    loop, all forward control flow uses if/end. Tail calls through the
+    function table debit the counter first and pass the decremented counter
+    at the fuel parameter index. -/
+inductive Metered (r k : Nat) (sig : Signature) (frame : Nat) (tableOk : Nat → Nat → Bool) :
+    List Bool → List WasmInsn → Prop where
+  | nil {ls} : Metered r k sig frame tableOk ls []
+  | cons {ls i xs} : ordinary r ls i → Metered r k sig frame tableOk (meterLabels ls i) xs →
+      Metered r k sig frame tableOk ls (i :: xs)
+  | loop {ls xs} : Metered r k sig frame tableOk (true :: ls) xs →
+      Metered r k sig frame tableOk ls (.loop :: (fuelHeader r sig frame ++ xs))
+  | tailCall {ls args idxLocal typeIdx xs} :
+      args[k]? = some r → tableOk typeIdx args.length = true →
+      Metered r k sig frame tableOk ls xs →
+      Metered r k sig frame tableOk ls (tailSeq r sig frame args idxLocal typeIdx ++ xs)
 
-def meterCode (r : Nat) (sig : Signature) (frame : Nat) : Nat → List Bool → List WasmInsn → Bool
+private def matchTailRest (r k : Nat) (tableOk : Nat → Nat → Bool)
+    (gets rest2 : List WasmInsn) : Option (List Nat × Nat × Nat × List WasmInsn) :=
+  match rest2 with
+  | .returnCallIndirect typeIdx :: xs =>
+    match gets.getLast? with
+    | some (.get idxLocal) =>
+      let args := gets.dropLast.filterMap fun | .get l => some l | _ => none
+      if args.length + 1 == gets.length && args[k]? == some r && tableOk typeIdx args.length then
+        some (args, idxLocal, typeIdx, xs)
+      else none
+    | _ => none
+  | _ => none
+
+def matchTail (r k : Nat) (sig : Signature) (frame : Nat) (tableOk : Nat → Nat → Bool)
+    (code : List WasmInsn) : Option (List Nat × Nat × Nat × List WasmInsn) :=
+  let h := fuelHeader r sig frame
+  if code.take h.length ≠ h then none
+  else
+    let after := code.drop h.length
+    let gets := after.takeWhile fun | .get _ => true | _ => false
+    let rest1 := after.drop gets.length
+    if frame = 0 then
+      matchTailRest r k tableOk gets rest1
+    else
+      match rest1 with
+      | .leave n :: r2 => if n = frame then matchTailRest r k tableOk gets r2 else none
+      | _ => none
+
+private theorem gets_eq_map (gs : List WasmInsn)
+    (all : ∀ i ∈ gs, match i with | .get _ => true | _ => false) :
+    (gs.filterMap fun | .get l => some l | _ => none).map WasmInsn.get = gs := by
+  induction gs with
+  | nil => rfl
+  | cons i gs ih =>
+    have hi := all i List.mem_cons_self
+    cases i <;> simp at hi
+    simp [ih (fun j hj => all j (List.mem_cons_of_mem _ hj))]
+
+private theorem takeWhile_spec {α} (p : α → Bool) : ∀ xs : List α,
+    xs.takeWhile p ++ xs.drop (xs.takeWhile p).length = xs ∧ ∀ a ∈ xs.takeWhile p, p a = true
+  | [] => ⟨rfl, by simp⟩
+  | x :: xs => by
+    cases hx : p x with
+    | false => simp [List.takeWhile, hx]
+    | true =>
+      obtain ⟨h1, h2⟩ := takeWhile_spec p xs
+      refine ⟨by simp [List.takeWhile, hx, h1], fun a ha => ?_⟩
+      simp [List.takeWhile, hx] at ha
+      rcases ha with rfl | ha
+      · exact hx
+      · exact h2 a ha
+
+private theorem dropLast_append_of_getLast? {α} : ∀ (xs : List α) {a : α},
+    xs.getLast? = some a → xs.dropLast ++ [a] = xs
+  | [], _, h => by simp at h
+  | [x], a, h => by simp at h; subst h; rfl
+  | x :: y :: xs, a, h => by
+    have ih := dropLast_append_of_getLast? (y :: xs) (by simpa [List.getLast?] using h)
+    simpa [List.dropLast] using congrArg (x :: ·) ih
+
+private theorem dropLast_subset_mem {α} : ∀ {xs : List α} {a : α}, a ∈ xs.dropLast → a ∈ xs
+  | [], _, h => by simp at h
+  | [_], _, h => by simp at h
+  | x :: y :: xs, a, h => by
+    simp [List.dropLast] at h ⊢
+    rcases h with rfl | h
+    · exact .inl rfl
+    · exact .inr (by simpa using dropLast_subset_mem h)
+
+theorem matchTail_sound {r k sig frame tableOk code args idxLocal typeIdx xs}
+    (ok : matchTail r k sig frame tableOk code = some (args, idxLocal, typeIdx, xs)) :
+    code = tailSeq r sig frame args idxLocal typeIdx ++ xs ∧
+    args[k]? = some r ∧ tableOk typeIdx args.length = true := by
+  unfold matchTail at ok
+  dsimp only at ok
+  split at ok
+  · contradiction
+  rename_i hpre
+  have hpreEq : code.take (fuelHeader r sig frame).length = fuelHeader r sig frame := by
+    simpa using hpre
+  let h := fuelHeader r sig frame
+  let after := code.drop h.length
+  let gets := after.takeWhile fun | .get _ => true | _ => false
+  have hrest : ∃ rest2,
+      after.drop gets.length = (if frame = 0 then [] else [.leave frame]) ++ rest2 ∧
+      matchTailRest r k tableOk gets rest2 = some (args, idxLocal, typeIdx, xs) := by
+    by_cases hf : frame = 0
+    · simp only [hf, ↓reduceIte, List.nil_append] at ok ⊢
+      exact ⟨after.drop gets.length, rfl, by simpa [h, after, gets, hf] using ok⟩
+    · simp only [hf, ↓reduceIte] at ok ⊢
+      change (match after.drop gets.length with
+        | .leave n :: r2 => if n = frame then matchTailRest r k tableOk gets r2 else none
+        | _ => none) = some (args, idxLocal, typeIdx, xs) at ok
+      cases hr : after.drop gets.length with
+      | nil => rw [hr] at ok; contradiction
+      | cons i0 r2 =>
+        rw [hr] at ok
+        cases i0 <;> try contradiction
+        rename_i n
+        by_cases hnf : n = frame
+        · subst hnf
+          simp only [↓reduceIte] at ok
+          exact ⟨r2, rfl, ok⟩
+        · simp only [hnf, ↓reduceIte] at ok; contradiction
+  obtain ⟨rest2, hrest1, ok⟩ := hrest
+  unfold matchTailRest at ok
+  cases hr2 : rest2 with
+  | nil => simp [hr2] at ok
+  | cons i1 rest' =>
+    rw [hr2] at ok
+    cases i1 <;> simp at ok
+    rename_i tIdx
+    cases hlast : gets.getLast? with
+    | none => simp [hlast] at ok
+    | some gl =>
+      rw [hlast] at ok
+      cases gl <;> simp at ok
+      rename_i idxL
+      obtain ⟨⟨⟨_, hargk⟩, htab⟩, rfl, rfl, rfl, rfl⟩ := ok
+      have hcode : h ++ after = code := by
+        have := List.take_append_drop h.length code
+        rwa [hpreEq] at this
+      obtain ⟨hafter, hall⟩ := takeWhile_spec (fun | .get _ => true | _ => false) after
+      have hgs : gets.dropLast ++ [.get idxL] = gets := dropLast_append_of_getLast? gets hlast
+      have hdl : ∀ i ∈ gets.dropLast, match i with | .get _ => true | _ => false := fun i hi => by
+        have := hall i (dropLast_subset_mem hi)
+        cases i <;> first | rfl | cases this
+      have hmap : (gets.dropLast.filterMap fun | .get l => some l | _ => none).map WasmInsn.get = gets.dropLast :=
+        gets_eq_map _ hdl
+      refine ⟨?_, hargk, htab⟩
+      calc code = h ++ after := hcode.symm
+        _ = h ++ (gets ++ after.drop gets.length) := by rw [hafter]
+        _ = h ++ ((gets.dropLast ++ [.get idxL]) ++ ((if frame = 0 then [] else [.leave frame]) ++ (.returnCallIndirect tIdx :: rest'))) := by
+            rw [hgs, hrest1, hr2]
+        _ = tailSeq r sig frame (gets.dropLast.filterMap fun | .get l => some l | _ => none) idxL tIdx ++ rest' := by
+            simp only [tailSeq, h, hmap, List.append_assoc, List.cons_append, List.nil_append]
+
+def meterCode (r k : Nat) (sig : Signature) (frame : Nat) (tableOk : Nat → Nat → Bool) :
+    Nat → List Bool → List WasmInsn → Bool
   | _, _, [] => true
   | 0, _, _ :: _ => false
   | n+1, ls, i :: xs =>
     if i = .loop then
       let h := fuelHeader r sig frame
-      decide (xs.take h.length = h) && meterCode r sig frame n (true :: ls) (xs.drop h.length)
-    else ordinary r ls i && meterCode r sig frame n (meterLabels ls i) xs
+      decide (xs.take h.length = h) && meterCode r k sig frame tableOk n (true :: ls) (xs.drop h.length)
+    else match matchTail r k sig frame tableOk (i :: xs) with
+      | some (_, _, _, rest) => meterCode r k sig frame tableOk n ls rest
+      | none => ordinary r ls i && meterCode r k sig frame tableOk n (meterLabels ls i) xs
 
-theorem meterCode_sound {r sig frame n ls xs} (h : meterCode r sig frame n ls xs = true) :
-    Metered r sig frame ls xs := by
+theorem meterCode_sound {r k sig frame tableOk n ls xs}
+    (h : meterCode r k sig frame tableOk n ls xs = true) :
+    Metered r k sig frame tableOk ls xs := by
   induction n generalizing ls xs with
   | zero => cases xs <;> first | exact .nil | contradiction
   | succ n ih =>
@@ -657,14 +824,23 @@ theorem meterCode_sound {r sig frame n ls xs} (h : meterCode r sig frame n ls xs
         rw [h.1] at eq
         rw [← eq]
         exact .loop (ih h.2)
-      · have ⟨ok,tail⟩ := Bool.and_eq_true_iff.mp h
-        exact .cons ok (ih tail)
+      · cases hm : matchTail r k sig frame tableOk (i :: xs) with
+        | some res =>
+          rcases res with ⟨args, idxLocal, typeIdx, rest⟩
+          simp only [hm] at h
+          obtain ⟨heq, hargk, htab⟩ := matchTail_sound hm
+          rw [heq]
+          exact .tailCall hargk htab (ih h)
+        | none =>
+          simp only [hm] at h
+          have ⟨ok,tail⟩ := Bool.and_eq_true_iff.mp h
+          exact .cons ok (ih tail)
 
 /-- Unmetered guards can trap instead of returning. Only forward control
     and instructions without such guards may occur in a bounded callee.
     Constant division still has to pass the ordinary checkFunc proof. -/
 def helperInsn : WasmInsn → Bool
-  | .loop | .brIf _ | .otherwise | .unreachable
+  | .loop | .brIf _ | .otherwise | .unreachable | .returnCallIndirect _
   | .enter .. | .mem .. | .views .. | .quot .. => false
   | _ => true
 
@@ -733,7 +909,17 @@ theorem acyclicCalls_sound {m} (ok : acyclicCalls m) : WellFounded (Callee m) :=
     rw [Array.getElem?_eq_getElem lt,Option.join_some]
     exact Array.all_eq_true.mp ok k lt
 
-def checkMeter (costs : Costs) (c : Contract) (f : Func) (fuel : Option Nat) : Bool :=
+def tableMeterOk (m : WasmModule) (fuels : Nat → Option Nat) (k typeIdx argLen : Nat) : Bool :=
+  match m.funcs[typeIdx]? with
+  | none => false
+  | some proto =>
+    decide (proto.sig.args.length = argLen) &&
+    m.table.all fun fi => match m.funcs[fi]? with
+      | none => false
+      | some fn => fn.sig != proto.sig || fuels fi == some k
+
+def checkMeter (m : WasmModule) (fuels : Nat → Option Nat) (costs : Costs)
+    (c : Contract) (f : Func) (fuel : Option Nat) : Bool :=
   decide (f.fuel? = fuel) && match fuel with
   | none => true
   | some k =>
@@ -743,7 +929,8 @@ def checkMeter (costs : Costs) (c : Contract) (f : Func) (fuel : Option Nat) : B
       decide (f.code = .get k :: .set f.counter :: xs) &&
       decide (f.counter ≠ f.fp) && decide (f.frameBytes = c.frame) &&
       xs.all (fun i => decide (i ≠ .set k ∧ i ≠ .tee k)) &&
-      callsReady costs f && meterCode f.counter f.sig c.frame xs.length [] xs
+      callsReady costs f &&
+      meterCode f.counter k f.sig c.frame (tableMeterOk m fuels k) xs.length [] xs
 
 structure SafeFunc (p : Policy) (c : Contract) (f : Func) : Prop where
   abi : f.sig = c.sig
@@ -779,9 +966,11 @@ theorem checkFunc_sound {p c f} (size : p.pages < 65536) (h : checkFunc p c f = 
 
 def certify (p : Policy) (m : WasmModule) : Bool :=
   decide (m.exports = p.exports) && decide (m.segments = p.segments) &&
-  decide (m.pages = p.pages) && 0 < p.pages && p.pages < 65536 && p.floor ≤ p.pages*65536 &&
+  decide (m.pages = p.pages) && decide (m.table = p.table) &&
+  0 < p.pages && p.pages < 65536 && p.floor ≤ p.pages*65536 &&
   decide (("memory" :: p.exports.map Prod.fst).Nodup) &&
   p.exports.all (fun x => x.2 < m.funcs.length) &&
+  p.table.all (fun k => k < m.funcs.length) &&
   p.segments.all (fun d => d.addr + d.bytes.length ≤ p.floor && !d.bytes.isEmpty) &&
   decide (p.segments.Pairwise fun a b => a.addr + a.bytes.length ≤ b.addr) &&
   decide (m.funcs.length = p.funcs.length) &&
@@ -791,6 +980,8 @@ structure SafeWasmModule (p : Policy) (m : WasmModule) : Prop where
   abi : m.exports = p.exports
   data : m.segments = p.segments
   pages : m.pages = p.pages
+  table : m.table = p.table
+  tableBounds : ∀ k ∈ p.table, k < m.funcs.length
   names : ("memory" :: p.exports.map Prod.fst).Nodup
   layout : p.floor ≤ p.pages*65536 ∧ p.pages < 65536 ∧
     (∀ d ∈ p.segments, d.addr + d.bytes.length ≤ p.floor) ∧
@@ -801,10 +992,10 @@ structure SafeWasmModule (p : Policy) (m : WasmModule) : Prop where
 
 theorem certify_sound {p m} (h : certify p m = true) : SafeWasmModule p m := by
   simp only [certify, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨abi, seg⟩, pages⟩, _⟩, size⟩, floor⟩, names⟩, exp⟩, extent⟩, disjoint⟩, count⟩, all⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨abi, seg⟩, pages⟩, tab⟩, _⟩, size⟩, floor⟩, names⟩, exp⟩, tbound⟩, extent⟩, disjoint⟩, count⟩, all⟩ := h
   have safe : ∀ c f, (c,f) ∈ p.funcs.zip m.funcs → SafeFunc p c f :=
     fun c f mem => checkFunc_sound size (all (c,f) mem)
-  refine ⟨abi, seg, pages, names, ⟨floor, size, fun d hd => (extent d hd).1, disjoint⟩, count, safe, ?_⟩
+  refine ⟨abi, seg, pages, tab, tbound, names, ⟨floor, size, fun d hd => (extent d hd).1, disjoint⟩, count, safe, ?_⟩
   intro x hx
   have i := exp x hx
   have j : x.2 < p.funcs.length := by omega
@@ -903,15 +1094,17 @@ variable {p : Policy} {c : Contract} {f : Func} {t u : Types} {i : WasmInsn}
 def Types.phase (t : Types) := (t.entered,t.initialized)
 
 theorem transfer_body (ok : transfer p c f t i = some u) :
-    bodyEffect p c f t i = some u ∧ t.closed = false ∧ (t.leaving = true → i = .ret) := by
-  unfold transfer typeEffect at ok
+    bodyEffect p c f t i = some u ∧ t.closed = false ∧
+    (t.leaving = true → i = .ret ∨ ∃ typeIdx, i = .returnCallIndirect typeIdx) := by
+  simp only [transfer, typeEffect, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true] at ok
   split at ok <;> try contradiction
   split at ok <;> try contradiction
   rename_i guard
-  simp only [Bool.and_eq_true,Bool.not_eq_true',Bool.or_eq_true] at guard
   refine ⟨ok,guard.1.1,fun h => ?_⟩
-  have eq := guard.2.resolve_left (by simp [h])
-  cases i <;> first | rfl | contradiction
+  rcases guard.2 with (h1 | h2) | h3
+  · simp [h] at h1
+  · cases i <;> first | exact .inl rfl | cases h2
+  · cases i <;> first | exact .inr ⟨_, rfl⟩ | simp [isTailCall] at h3
 
 private theorem nested (ok : bodyEffect p c f t i = some u) (depth : 0 < t.labels.length)
     (live : t.closed = false) :
@@ -951,7 +1144,10 @@ theorem Typed.scan_safe {n d : Nat} (code : Typed p c f t xs) (sub : xs ⊆ f.co
         simp [bodyEffect,ne,guard,Option.bind_eq_some_iff] at body
         obtain ⟨empty,rfl⟩ := body
         have nl := (transfer_body ok).2.2
-        have leave : t.leaving = false := by cases h : t.leaving <;> first | rfl | exact nomatch nl h
+        have leave : t.leaving = false := by
+          cases h : t.leaving
+          · rfl
+          · rcases nl h with h' | ⟨_, h'⟩ <;> cases h'
         have ready := transfer_ready ok
         refine ⟨_,_,rfl,⟨sub,{t with dead := false, origins := []},.cons ?_ tail,
           rfl,by omega,empty,rfl,live,rfl,leave⟩,sub',_,tail,ph,by simp; omega,empty,rfl,cl,rfl,leave⟩
@@ -966,7 +1162,10 @@ theorem Typed.scan_safe {n d : Nat} (code : Typed p c f t xs) (sub : xs ⊆ f.co
         simp at ht
         obtain ⟨a,b,h,_,after⟩ := ih sub' (d := 0) (by omega) cl
         have nl := (transfer_body ok).2.2
-        have leave : t.leaving = false := by cases h : t.leaving <;> first | rfl | exact nomatch nl h
+        have leave : t.leaving = false := by
+          cases h : t.leaving
+          · rfl
+          · rcases nl h with h' | ⟨_, h'⟩ <;> cases h'
         simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
         obtain ⟨⟨empty,_⟩,rfl⟩ := body
         exact ⟨xs,b,by simp [h],⟨sub',_,tail,ph,by omega,empty,rfl,cl,rfl,leave⟩,after⟩
@@ -1063,6 +1262,91 @@ theorem MemWF.external_bounds {g} (wf : MemWF p c.external s) (hg : g ∈ c.exte
   have stack := wf.stack _ hg
   rcases g with ⟨r,w⟩
   cases r <;> first | exact stack | contradiction
+
+theorem MemWF.external (wf : MemWF p c s) : MemWF p c.external s := by
+  refine ⟨wf.size, wf.sp, fun g hg => wf.bounds g (List.mem_filter.mp hg).1,
+    fun g hg => wf.stack g (List.mem_filter.mp hg).1,
+    List.pairwise_filter.mpr (wf.separate.imp fun h _ _ => h), wf.rodata,
+    fun g hg => wf.protectedData g (List.mem_filter.mp hg).1⟩
+
+theorem MemWF.leave {z : WasmMachine} (safe : SafeFunc p c f) (wf : MemWF p c s)
+    (fp : s.localBits s.f.fp = s.mem.sp)
+    (spEq : z.mem.sp = s.mem.sp + c.frame) (szEq : z.mem.size = s.mem.size)
+    (rdEq : z.mem.read = s.mem.read) (locEq : z.locals = s.locals) :
+    MemWF p c.external z := by
+  have hi : z.mem.sp ≤ z.mem.size := by
+    by_cases h0 : c.frame = 0
+    · rw [spEq, h0, szEq, Nat.add_zero]; exact wf.sp.2
+    · have hg : ⟨.frame c.frame, true⟩ ∈ c.grants := by
+        rw [safe.frames]; simp [h0]
+      have hb := wf.bounds _ hg
+      simp only [Region.span, fp] at hb
+      omega
+  have same : ∀ g ∈ c.external.grants, g.region.span z = g.region.span s := by
+    intro g hg
+    have ext := (List.mem_filter.mp hg).2
+    rcases g with ⟨r, w⟩
+    cases r with
+    | slice b n st => simp [Region.span, WasmMachine.localBits, locEq]
+    | ptr b sz => simp [Region.span, WasmMachine.localBits, locEq]
+    | static b sz => rfl
+    | frame _ => simp [externalGrant] at ext
+  refine ⟨szEq.trans wf.size, ⟨by have := wf.sp.1; omega, hi⟩, ?_, ?_, ?_, ?_, ?_⟩
+  · intro g hg; rw [same g hg, szEq]; exact wf.bounds g (List.mem_filter.mp hg).1
+  · intro g hg
+    have ext := (List.mem_filter.mp hg).2
+    have st := wf.stack g (List.mem_filter.mp hg).1
+    rw [same g hg]
+    rcases g with ⟨r, w⟩
+    cases r <;> first | exact st | contradiction
+  · apply List.pairwise_filter.mpr
+    exact wf.separate.imp_of_mem fun {g h} hg hh sep eg eh => by
+      rwa [same g (List.mem_filter.mpr ⟨hg, eg⟩), same h (List.mem_filter.mpr ⟨hh, eh⟩)]
+  · rw [rdEq]; exact wf.rodata
+  · intro g hg; rw [same g hg]; exact wf.protectedData g (List.mem_filter.mp hg).1
+
+theorem callOK_external {caller callee origins} (ok : callOK caller callee origins = true) :
+    callOK caller.external callee origins = true := by
+  simp only [callOK] at ok ⊢
+  split at ok
+  · contradiction
+  next grants h =>
+    simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok ⊢
+    refine ⟨fun g hg => ?_, ok.2⟩
+    have auth := ok.1 g hg
+    unfold delegated at auth ⊢
+    split at auth
+    · rfl
+    · simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq] at auth ⊢
+      obtain ⟨a, ha, r, w⟩ := auth
+      refine ⟨a, List.mem_filter.mpr ⟨ha, ?_⟩, r, w⟩
+      rcases a with ⟨ar, aw⟩
+      rcases g with ⟨gr, gw⟩
+      dsimp only at r
+      cases gr <;> simp [externalGrant, r] at *
+
+theorem DelegatedSpan.of_external {p c s r w} (h : DelegatedSpan p c.external s r w) :
+    DelegatedSpan p c s r w :=
+  ⟨h.bounds, h.belowStack, h.protectedData,
+    let ⟨a, ha, e⟩ := h.source; ⟨a, (List.mem_filter.mp ha).1, e⟩⟩
+
+theorem tailCallState_origins {s : WasmMachine} {origins : List (Option Nat)} {f : Func}
+    {x : Value} {xs : List Value}
+    (st : s.stack = x :: xs)
+    (enough : f.sig.args.length ≤ origins.tail.length) (height : origins.length = s.stack.length)
+    (values : ∀ i k : Nat, origins[i]?.join = some k →
+      (s.stack[i]?.map Value.bits).getD 0 = s.localBits k)
+    (i k : Nat) (arg : ((origins.tail.take f.sig.args.length).reverse[i]?).join = some k) :
+    (tailCallState { s with stack := xs } f).localBits i = s.localBits k := by
+  cases origins with
+  | nil => simp [st] at height
+  | cons o os =>
+    have ht : os.length = xs.length := by simp [st] at height; exact height
+    have hvals : ∀ j k : Nat, os[j]?.join = some k →
+        (({ s with stack := xs } : WasmMachine).stack[j]?.map Value.bits).getD 0 =
+          ({ s with stack := xs } : WasmMachine).localBits k := fun j k hj => by
+      simpa [st, WasmMachine.localBits] using values (j + 1) k hj
+    exact callState_origins (s := { s with stack := xs }) (origins := os) enough ht hvals i k arg
 
 theorem MemWF.allocate {z : WasmMachine} (safe : SafeFunc p c f)
     (layout : SafeWasmModule p m) (wf : MemWF p c.external s) (pos : c.frame ≠ 0)
@@ -1359,6 +1643,15 @@ inductive SafeState (p : Policy) (limits : List (Span × Bool)) (root : Nat) (re
   | returning {s : WasmMachine} : s.done = false → s.todo.head? = some .ret →
       s.stack.map Value.ty = s.f.sig.result.toList → MemoryOK p s.mem.sp s.mem →
       Calls p limits root result s.calls s.mem.sp s.f.sig.result.toList → SafeState p limits root result s
+  | tailCalling {c : Contract} {t : Types} {typeIdx : Nat} {s : WasmMachine} :
+      s.done = false → s.todo.head? = some (.returnCallIndirect typeIdx) →
+      WasmInsn.returnCallIndirect typeIdx ∈ s.f.code →
+      SafeFunc p c s.f → Scope p limits c s → MemWF p c.external s →
+      Operands c t s → (s.frameSize = 0 ∨ s.localBits s.f.fp + s.frameSize = s.mem.sp) →
+      t.leaving = true →
+      (∃ u, bodyEffect p c s.f t (.returnCallIndirect typeIdx) = some u) →
+      Calls p limits root result s.calls s.mem.sp s.f.sig.result.toList →
+      SafeState p limits root result s
   | finished {s : WasmMachine} : s.done = true → s.calls = [] → MemoryOK p root s.mem →
       s.stack.map Value.ty = result → SafeState p limits root result s
 
@@ -1396,6 +1689,14 @@ def Effects (p : Policy) (m : WasmModule) (c : Contract) (s : WasmMachine)
   | .call k => ∃ callee fn, p.funcs[k]? = some callee ∧ m.funcs[k]? = some fn ∧
       SafeFunc p callee fn ∧ z = callState s fn ∧ MemWF p callee.external z ∧
       (∀ x ∈ callee.grants.filterMap (authority z), DelegatedSpan p c s x.1 x.2)
+  | .returnCallIndirect typeIdx =>
+      ∃ idx rest fidx callee fn proto,
+        s.stack = idx :: rest ∧ m.table[idx.bits]? = some fidx ∧
+        p.funcs[fidx]? = some callee ∧ m.funcs[fidx]? = some fn ∧
+        p.funcs[typeIdx]? = some proto ∧ fn.sig = proto.sig ∧
+        SafeFunc p callee fn ∧ z = tailCallState { s with stack := rest } fn ∧
+        MemWF p callee.external z ∧
+        (∀ x ∈ callee.grants.filterMap (authority z), DelegatedSpan p c s x.1 x.2)
   | .ret => finish s = .ok z
   | .end => s.labels = [] → finish s = .ok z
   | _ => True
@@ -1671,21 +1972,158 @@ theorem Progress.zero {size} (a : Active p limits c t s) (n : Next p limits root
   · simp [execute,Nat.not_lt.mpr fit]; rfl
   · simp [Region.span,Span.permits]
 
+private theorem sig_beq_iff (a b : Signature) : (a == b) = true ↔ a = b := by
+  rcases a with ⟨a1, r1⟩
+  rcases b with ⟨a2, r2⟩
+  change (a1 == a2 && r1 == r2) = true ↔ _
+  simp
+
+private theorem tailCall_progress {typeIdx : Nat} (layout : SafeWasmModule p m)
+    (scope : Scope p limits c s) (wf : MemWF p c.external s) (ops : Operands c t s)
+    (body : bodyEffect p c s.f t (.returnCallIndirect typeIdx) = some u)
+    (calls : Calls p limits root result s.calls s.mem.sp s.f.sig.result.toList) :
+    Progress p limits m root result c s (.returnCallIndirect typeIdx) := by
+  simp [bodyEffect, guard, Option.bind_eq_some_iff] at body
+  obtain ⟨proto, hproto, ⟨hres, hstack, _, htab⟩, _⟩ := body
+  obtain ⟨idx, rest, hst, _, hrestTy⟩ := List.map_eq_cons_iff.mp (ops.types.trans hstack)
+  cases hslot : m.table[idx.bits]? with
+  | none =>
+    left; simp [execute, hst, hslot, fetch, bind, Except.bind]; rfl
+  | some fidx =>
+    have hfidxMem : fidx ∈ p.table := layout.table ▸ List.mem_of_getElem? hslot
+    have hfidxLt : fidx < m.funcs.length := layout.tableBounds fidx hfidxMem
+    have hfidxPLt : fidx < p.funcs.length := by rw [← layout.count]; exact hfidxLt
+    let callee := p.funcs[fidx]
+    let fn := m.funcs[fidx]
+    have hcallee : p.funcs[fidx]? = some callee := List.getElem?_eq_getElem hfidxPLt
+    have hfn : m.funcs[fidx]? = some fn := List.getElem?_eq_getElem hfidxLt
+    have hsafe : SafeFunc p callee fn := layout.functions _ _ (List.mem_iff_getElem.mpr
+      ⟨fidx, by rw [List.length_zip]; omega, by simp [callee, fn]⟩)
+    obtain ⟨hpLt, hpEq⟩ := List.getElem?_eq_some_iff.mp hproto
+    have hpMLt : typeIdx < m.funcs.length := by rw [layout.count]; exact hpLt
+    let pfn := m.funcs[typeIdx]
+    have hpfn : m.funcs[typeIdx]? = some pfn := List.getElem?_eq_getElem hpMLt
+    have hpsafe : SafeFunc p proto pfn := layout.functions _ _ (List.mem_iff_getElem.mpr
+      ⟨typeIdx, by rw [List.length_zip]; omega, by simp [pfn, hpEq]⟩)
+    by_cases hsig : fn.sig = pfn.sig
+    · have hsigP : fn.sig = proto.sig := hsig.trans hpsafe.abi
+      have hcalSig : callee.sig = proto.sig := hsafe.abi.symm.trans hsigP
+      have htabF := htab fidx hfidxMem
+      rw [hcallee] at htabF
+      have hcallOk : callOK c callee t.origins.tail = true := by
+        have hself : (proto.sig == proto.sig) = true := (sig_beq_iff _ _).mpr rfl
+        simpa [hcalSig, bne, hself] using htabF
+      have hcallExt : callOK c.external callee t.origins.tail = true := callOK_external hcallOk
+      obtain ⟨gs, sub, auth, sep⟩ := callOK_physical hcallExt wf
+      have hlenRest : fn.sig.args.length = rest.length := by
+        have h1 := congrArg List.length hrestTy
+        simp only [List.length_map, List.length_reverse] at h1
+        rw [hsigP]; exact h1.symm
+      have heno : fn.sig.args.length ≤ t.origins.tail.length := by
+        have h1 := ops.height
+        rw [hst] at h1
+        cases ho : t.origins with
+        | nil => simp [ho] at h1
+        | cons _ os => simp [ho] at h1 ⊢; omega
+      rw [← hsafe.abi] at sub
+      let z := tailCallState { s with stack := rest } fn
+      have hsub := substitution_authority (s := s) (dst := z) sub
+        (tailCallState_origins hst heno ops.height (fun i j h => (ops.origins i j h).2))
+      have hauth : ∀ x ∈ callee.grants.filterMap (authority z), DelegatedSpan p c.external s x.1 x.2 := by
+        intro x hx
+        rw [hsub] at hx
+        obtain ⟨g, hg, eq⟩ := List.mem_filterMap.mp hx
+        simp [authority] at eq
+        obtain ⟨ext, rfl⟩ := eq
+        exact auth g hg ext
+      have hsep : (callee.grants.filterMap (authority z)).Pairwise
+          (fun a b => a.2 ∨ b.2 → a.1.disjoint b.1) := by
+        rw [hsub]
+        apply List.pairwise_filterMap.mpr
+        refine sep.imp ?_
+        intro a b dis x hx y hy
+        simp [authority] at hx hy
+        obtain ⟨ea, rfl⟩ := hx
+        obtain ⟨eb, rfl⟩ := hy
+        exact dis ea eb
+      have hwfZ : MemWF p callee.external z := delegated_entry wf rfl hauth hsep
+      have hauthC : ∀ x ∈ callee.grants.filterMap (authority z), DelegatedSpan p c s x.1 x.2 :=
+        fun x hx => (hauth x hx).of_external
+      have htypes : (rest.take fn.sig.args.length).reverse.map Value.ty = fn.sig.args := by
+        rw [List.take_of_length_le (Nat.le_of_eq hlenRest.symm), List.map_reverse, hrestTy,
+          List.reverse_reverse, ← hsigP]
+      have hstart : Active p limits callee {} z := by
+        have hEqZ : z = entryState fn (rest.take fn.sig.args.length).reverse s.mem s.calls := rfl
+        rw [hEqZ]
+        exact hsafe.entry htypes (hEqZ ▸ hwfZ)
+          (scope.delegate (List.getElem_mem hfidxPLt) (hEqZ ▸ hauthC))
+      have hcallsZ : Calls p limits root result z.calls (z.mem.sp + z.frameSize) z.f.sig.result.toList := by
+        change Calls p limits root result s.calls (s.mem.sp + 0) fn.sig.result.toList
+        rw [Nat.add_zero, hsigP, hres]
+        exact calls
+      refine .inr ⟨z, ?_, ⟨idx, rest, fidx, callee, fn, proto, hst, hslot, hcallee, hfn, hproto,
+        hsigP, hsafe, rfl, hwfZ, hauthC⟩, .running ⟨hstart, hsafe.typed, fun _ h => h⟩ hcallsZ⟩
+      have hsigT : (fn.sig == pfn.sig) = true := (sig_beq_iff _ _).mpr hsig
+      simp [execute, hst, hslot, hfn, hpfn, hsigT, fetch, bind, Except.bind, pure, Except.pure, z]
+    · left
+      have hsigF : (fn.sig == pfn.sig) = false := by
+        cases hb : (fn.sig == pfn.sig)
+        · rfl
+        · exact (hsig ((sig_beq_iff _ _).mp hb)).elim
+      simp [execute, hst, hslot, hfn, hpfn, hsigF, fetch, bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+
+theorem Progress.returnCallIndirect {typeIdx : Nat} (layout : SafeWasmModule p m)
+    (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (body : bodyEffect p c s.f t (.returnCallIndirect typeIdx) = some u) :
+    Progress p limits m root result c s (.returnCallIndirect typeIdx) := by
+  have hcf0 : c.frame = 0 := by
+    simp [bodyEffect, guard, Option.bind_eq_some_iff] at body
+    obtain ⟨_, _, ⟨_, _, hcf, _⟩, _⟩ := body
+    rcases hcf with h0 | hlv
+    · exact h0
+    · simp [a.stay] at hlv
+  have hcalls := n.calls
+  rw [a.size, hcf0] at hcalls
+  simp only [ite_self, Nat.add_zero] at hcalls
+  have hwf : MemWF p c.external s := by
+    have hwf' := a.wf
+    unfold Contract.active at hwf'
+    rw [hcf0] at hwf'
+    simp only [beq_self_eq_true, Bool.or_true, ↓reduceIte] at hwf'
+    exact hwf'.external
+  exact tailCall_progress layout a.scope hwf a.args body hcalls
+
 theorem Progress.leave {size} (a : Active p limits c t s) (n : Next p limits root result c s u)
     (ok : bodyEffect p c s.f t (.leave size) = some u) :
     Progress p limits m root result c s (.leave size) := by
   simp [bodyEffect,guard,Option.bind_eq_some_iff] at ok
-  obtain ⟨⟨en,rfl,ty⟩,rfl⟩ := ok
-  have next : s.todo.head? = some .ret := by
-    have code := n.code
-    generalize s.todo = xs at code ⊢
-    cases code with
-    | done closed => exact absurd closed (by simp [a.closed])
-    | cons step _ => exact congrArg some ((transfer_body step).2.2 rfl)
-  refine .inr ⟨_,rfl,trivial,.returning a.running next (a.args.types.trans ty) ⟨a.wf.size,rfl,a.wf.rodata⟩ ?_⟩
-  have calls := n.calls
-  rw [a.size,en,← a.entered en] at calls
-  exact calls
+  obtain ⟨⟨en,rfl⟩,rfl⟩ := ok
+  have hcalls := n.calls
+  rw [a.size,en,← a.entered en] at hcalls
+  have code := n.code
+  have sub := n.sub
+  generalize hxs : s.todo = xs at code sub
+  cases code with
+  | done closed => exact absurd closed (by simp [a.closed])
+  | @cons _ w i rest step _ =>
+    have hhead : s.todo.head? = some i := by simp [hxs]
+    have hmem : i ∈ s.f.code := sub (by simp)
+    have ⟨hbody, _, hkind⟩ := transfer_body step
+    rcases hkind rfl with rfl | ⟨typeIdx, rfl⟩
+    · simp [bodyEffect, guard, Option.bind_eq_some_iff] at hbody
+      obtain ⟨hty, _⟩ := hbody
+      exact .inr ⟨_, rfl, trivial,
+        .returning a.running hhead (a.args.types.trans hty) ⟨a.wf.size, rfl, a.wf.rodata⟩ hcalls⟩
+    · have hwfC : MemWF p c s := by simpa [Contract.active, en] using a.wf
+      let z : WasmMachine := { s with mem.sp := s.localBits s.f.fp + c.frame }
+      have hwfZ : MemWF p c.external z :=
+        hwfC.leave a.safe (a.entered en) (by simp [z, a.entered en]) rfl rfl rfl
+      have hsp : z.frameSize = 0 ∨ z.localBits z.f.fp + z.frameSize = z.mem.sp :=
+        .inr (by simp [z, WasmMachine.localBits, a.size, en])
+      exact .inr ⟨z, rfl, trivial,
+        .tailCalling (t := { t with leaving := true }) a.running hhead hmem a.safe
+          (a.scope.copy fun _ _ => rfl) hwfZ
+          ⟨a.args.types, a.args.height, a.args.origins⟩ hsp rfl ⟨w, hbody⟩ hcalls⟩
 
 theorem Next.jump {d : Nat} (a : Active p limits c t s) (n : Next p limits root result c s u)
     (lt : d < t.labels.length) :
@@ -1858,6 +2296,7 @@ theorem progress (layout : SafeWasmModule p m) (a : Active p limits c t s) (n : 
     obtain ⟨z,eq,post⟩ := finish_safe (a.args.types.trans body.1.1) a.memory calls
     exact .inr ⟨z,eq,eq,post⟩
   | call k => exact Progress.call layout a n ok
+  | returnCallIndirect typeIdx => exact Progress.returnCallIndirect layout a n body
   | set k => exact Progress.localSet a n (.inl rfl) body
   | tee k => exact Progress.localSet a n (.inr rfl) body
   | get k =>
@@ -2004,6 +2443,17 @@ theorem SafeState.raw_safe (layout : SafeWasmModule p m)
     obtain ⟨z,eq,post⟩ := finish_safe (s := {s with todo := s.todo.tail}) ty data calls
     exact .inr ⟨z,by simp only [rawStep,live,head,fetch,bind,Except.bind]; exact eq,
       ⟨.ret,head,trivial,.inl ⟨rfl,eq⟩⟩,post⟩
+  | @tailCalling c t typeIdx _ _ head _ safeC scope wf ops _ _ body calls =>
+    obtain ⟨u, hbody⟩ := body
+    have eq : rawStep m s = execute m {s with todo := s.todo.tail} (.returnCallIndirect typeIdx) := by
+      simp [rawStep, live, head, fetch, bind, Except.bind]
+    rw [eq]
+    have hwfT : MemWF p c.external {s with todo := s.todo.tail} := wf.pop 0
+    have hscT : Scope p limits c {s with todo := s.todo.tail} := scope.copy fun _ _ => rfl
+    have hopsT : Operands c t {s with todo := s.todo.tail} := ⟨ops.types, ops.height, ops.origins⟩
+    rcases tailCall_progress layout hscT hwfT hopsT hbody calls with trap | ⟨z, next, eff, post⟩
+    · exact .inl trap
+    · exact .inr ⟨z, next, ⟨.returnCallIndirect typeIdx, head, trivial, .inr ⟨c, safeC, scope, eff⟩⟩, post⟩
   | @running c t _ a calls =>
     have code := a.code
     have sub := a.sub
@@ -2047,6 +2497,23 @@ theorem SafeState.step_safe (layout : SafeWasmModule p m)
         simp only [live] at h
         rw [h] at trap
         contradiction
+      | @tailCalling c t typeIdx _ _ _ _ _ _ wf _ hsp _ _ calls =>
+        have restored : guardSP s = s.mem.sp := by
+          unfold guardSP
+          rcases hsp with h0 | h1
+          · simp [h0]
+          · split
+            · rfl
+            · exact h1
+        obtain ⟨z,h,post⟩ := finish_safe
+          (s := {s with mem.sp := s.mem.sp, stack := s.f.sig.result.toList.map (fun ty => ⟨ty,0⟩)})
+          (by simp [Function.comp_def]) ⟨wf.size,rfl,wf.rodata⟩ calls
+        rw [← restored] at h
+        change guardReturn s = .ok z at h
+        obtain ⟨_,eq,read⟩ := guardReturn_ok s
+        rw [h] at eq
+        cases eq
+        exact .inr ⟨z,by simp [step,trap,resolveGuard,meter,h],.inr ⟨trap,meter,h,read⟩,post⟩
       | @running c t _ a calls =>
         have restored : guardSP s = s.mem.sp + s.frameSize := by
           unfold guardSP
@@ -2084,6 +2551,7 @@ theorem SafeState.completed (state : SafeState p limits root result s) (done : s
   cases state with
   | running a => exact absurd done (by simp [a.running])
   | returning live => simp [done] at live
+  | tailCalling live => simp [done] at live
   | finished _ calls mem ty => exact ⟨calls,mem,ty⟩
 
 theorem SafeState.execute_safe (layout : SafeWasmModule p m) (state : SafeState p limits root result s)
@@ -2156,13 +2624,30 @@ theorem SafeWasmModule.start_safe {name args mem} (layout : SafeWasmModule p m)
 
 namespace Fuel
 
-variable {r frame size : Nat} {sig : Signature} {ls : List Bool} {xs ys : List WasmInsn}
+variable {r k frame size : Nat} {sig : Signature} {tableOk : Nat → Nat → Bool}
+  {ls : List Bool} {xs ys : List WasmInsn}
 
 private theorem scan_header (r sig frame xs d) :
     scan (fuelHeader r sig frame ++ xs) d = scan xs d := by
   cases h : sig.result with
   | none => by_cases z : frame = 0 <;> simp [fuelHeader,zeroReturn,zeroCode,h,z,scan]
   | some ty => cases ty <;> by_cases z : frame = 0 <;> simp [fuelHeader,zeroReturn,zeroCode,h,z,scan]
+
+private theorem scan_gets (args : List Nat) (xs : List WasmInsn) (d : Nat) :
+    scan (args.map WasmInsn.get ++ xs) d = scan xs d := by
+  induction args with
+  | nil => rfl
+  | cons l args ih => simpa [scan] using ih
+
+private theorem scan_tailSeq (r sig frame args idxLocal typeIdx xs d) :
+    scan (tailSeq r sig frame args idxLocal typeIdx ++ xs) d = scan xs d := by
+  simp only [tailSeq, List.append_assoc, scan_header, scan_gets, List.cons_append, List.nil_append]
+  by_cases hf : frame = 0 <;> simp [hf, scan]
+
+private theorem fuelHeader_length (r sig frame) : 9 ≤ (fuelHeader r sig frame).length := by
+  cases h : sig.result with
+  | none => by_cases z : frame = 0 <;> simp [fuelHeader, zeroReturn, zeroCode, h, z]
+  | some ty => cases ty <;> by_cases z : frame = 0 <;> simp [fuelHeader, zeroReturn, zeroCode, h, z]
 
 theorem scan_length_after {xs alt after d} (h : scan xs d = some (alt,after)) :
     after.length < xs.length := by
@@ -2290,15 +2775,22 @@ theorem Matched.branch {xs ls d l} (h : Matched xs ls) (hf : ls[d]? = some l) :
 /-- The false continuation of an if is its matching end, and the suffix
     after any closing end is also metered. Skipping a nested loop scans
     past its whole header, including the private if. -/
-theorem scan_metered {alt after d} (code : Metered r sig frame ls xs)
+theorem scan_metered {alt after d} (code : Metered r k sig frame tableOk ls xs)
     (ok : scan xs d = some (alt,after)) :
-    Metered r sig frame (ls.drop d) alt ∧ alt.length ≤ xs.length ∧
-    Metered r sig frame (ls.drop (d+1)) after ∧ after.length < xs.length := by
+    Metered r k sig frame tableOk (ls.drop d) alt ∧ alt.length ≤ xs.length ∧
+    Metered r k sig frame tableOk (ls.drop (d+1)) after ∧ after.length < xs.length := by
   induction code generalizing d with
   | nil => simp [scan] at ok
   | @loop ls xs _ ih =>
     simp only [scan, reduceCtorEq, ↓reduceIte, false_and, true_or, or_true, scan_header] at ok
     have ⟨rest,le,mAfter,lt⟩ := ih ok
+    exact ⟨rest,by simp; omega,mAfter,by simp; omega⟩
+  | @tailCall ls args idxLocal typeIdx xs _ _ _ ih =>
+    rw [scan_tailSeq] at ok
+    have ⟨rest,le,mAfter,lt⟩ := ih ok
+    have hpos : 0 < (tailSeq r sig frame args idxLocal typeIdx).length := by
+      have := fuelHeader_length r sig frame
+      simp [tailSeq]; omega
     exact ⟨rest,by simp; omega,mAfter,by simp; omega⟩
   | @cons ls i xs op tail ih =>
     have ne : i ≠ .otherwise ∧ i ≠ .loop := by
@@ -2335,24 +2827,25 @@ theorem scan_metered {alt after d} (code : Metered r sig frame ls xs)
 
 def tags (labels : List Label) := labels.map (·.restart.isSome)
 
-def Links (r : Nat) (sig : Signature) (frame size : Nat) : List Label → Prop
+def Links (r k : Nat) (sig : Signature) (frame size : Nat) (tableOk : Nat → Nat → Bool) :
+    List Label → Prop
   | [] => True
   | l :: rest =>
     (∀ body, l.restart = some body → ∃ tail, body = fuelHeader r sig frame ++ tail ∧
-      Metered r sig frame (true :: tags rest) tail ∧ tail.length ≤ size ∧
+      Metered r k sig frame tableOk (true :: tags rest) tail ∧ tail.length ≤ size ∧
       Matched (fuelHeader r sig frame ++ tail) (l :: rest)) ∧
-    (l.restart = none → Metered r sig frame (tags rest) l.after) ∧
-    Links r sig frame size rest
+    (l.restart = none → Metered r k sig frame tableOk (tags rest) l.after) ∧
+    Links r k sig frame size tableOk rest
 
 theorem lookup_link {labels : List Label} {d : Nat}
-    (links : Links r sig frame size labels) (lt : d < labels.length) :
+    (links : Links r k sig frame size tableOk labels) (lt : d < labels.length) :
     ∃ l, labels[d]? = some l ∧
       ((∃ tail, l.restart = some (fuelHeader r sig frame ++ tail) ∧
-        Metered r sig frame (tags (labels.drop d)) tail ∧ tail.length ≤ size ∧
+        Metered r k sig frame tableOk (tags (labels.drop d)) tail ∧ tail.length ≤ size ∧
         Matched (fuelHeader r sig frame ++ tail) (labels.drop d) ∧
-        Links r sig frame size (labels.drop d)) ∨
-       (l.restart = none ∧ Metered r sig frame (tags (labels.drop (d+1))) l.after ∧
-        Links r sig frame size (labels.drop (d+1)))) := by
+        Links r k sig frame size tableOk (labels.drop d)) ∨
+       (l.restart = none ∧ Metered r k sig frame tableOk (tags (labels.drop (d+1))) l.after ∧
+        Links r k sig frame size tableOk (labels.drop (d+1)))) := by
   induction labels generalizing d with
   | nil => simp at lt
   | cons l ls ih =>
@@ -2427,7 +2920,7 @@ private theorem pure_ok {α : Type} {a b : α} : (pure a : Exec α) = .ok b ↔ 
   by simp [pure,Except.pure]
 
 private def straight : WasmInsn → Bool
-  | .block | .ifThen | .end | .br _ | .brTable _ _ | .ret | .call _ => false
+  | .block | .ifThen | .end | .br _ | .brTable _ _ | .ret | .call _ | .returnCallIndirect _ => false
   | _ => true
 
 set_option maxHeartbeats 1500000 in
@@ -2449,26 +2942,28 @@ private theorem advance (ok : execute m s i = .ok z) (good : ordinary r (tags s.
 
 /-- At ordinary PCs the remaining list shrinks. A restart instead lands
     at a complete header with a statically bounded continuation. -/
-def Position (f : Func) (frame : Nat) (v : Value) (s : WasmMachine) : Prop :=
+def Position (k : Nat) (tableOk : Nat → Nat → Bool) (f : Func) (frame : Nat)
+    (v : Value) (s : WasmMachine) : Prop :=
   s.f = f ∧ s.calls = [] ∧ s.locals[f.counter]? = some v ∧
-  Links f.counter f.sig frame f.code.length s.labels ∧
+  Links f.counter k f.sig frame f.code.length tableOk s.labels ∧
   Matched s.todo s.labels ∧
-  Metered f.counter f.sig frame (tags s.labels) s.todo
+  Metered f.counter k f.sig frame tableOk (tags s.labels) s.todo
 
-def Move (m : WasmModule) (f : Func) (frame : Nat) (v : Value) (s z : WasmMachine) : Prop :=
-  z.done = true ∨ (Position f frame v z ∧ z.todo.length < s.todo.length) ∨
+def Move (m : WasmModule) (k : Nat) (tableOk : Nat → Nat → Bool) (f : Func) (frame : Nat)
+    (v : Value) (s z : WasmMachine) : Prop :=
+  z.done = true ∨ (Position k tableOk f frame v z ∧ z.todo.length < s.todo.length) ∨
   (∃ xs, z.todo = fuelHeader f.counter f.sig frame ++ xs ∧
-    Position f frame v {z with todo := xs} ∧ xs.length ≤ f.code.length) ∨
-  ∃ k fn a, s.todo.head? = some (.call k) ∧ m.funcs[k]? = some fn ∧
+    Position k tableOk f frame v {z with todo := xs} ∧ xs.length ≤ f.code.length) ∨
+  ∃ j fn a, s.todo.head? = some (.call j) ∧ m.funcs[j]? = some fn ∧
     z.f = fn ∧ z.todo = fn.code ∧ z.labels = [] ∧ z.calls = [a] ∧
-    ∀ vs mem, Position f frame v (resume a [] vs mem) ∧ a.todo.length < s.todo.length
+    ∀ vs mem, Position k tableOk f frame v (resume a [] vs mem) ∧ a.todo.length < s.todo.length
 
-private theorem branch_move {xs st d}
+private theorem branch_move {k : Nat} {tableOk : Nat → Nat → Bool} {xs st d}
     (calls : s.calls = []) (src : s.locals[s.f.counter]? = some v)
-    (links : Links s.f.counter s.f.sig frame s.f.code.length s.labels)
+    (links : Links s.f.counter k s.f.sig frame s.f.code.length tableOk s.labels)
     (matched : Matched xs s.labels) (short : xs.length < s.todo.length)
     (lt : d < s.labels.length) (ex : branch {s with todo := xs, stack := st} d = .ok z) :
-    Move m s.f frame v s z := by
+    Move m k tableOk s.f frame v s z := by
   obtain ⟨l,found,res⟩ := lookup_link links lt
   rcases res with ⟨rest,target,body,le,m,kept⟩ | ⟨none,body,kept⟩
   · simp [branch,fetch,found,target,bind,Except.bind,pure,Except.pure] at ex
@@ -2479,15 +2974,23 @@ private theorem branch_move {xs st d}
     subst z
     exact .inr (.inl ⟨⟨rfl,calls,src,kept,m',body⟩,by dsimp only; omega⟩)
 
-theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code.length)
+def NonTail (k : Nat) (tableOk : Nat → Nat → Bool) (f : Func) (frame : Nat) (s : WasmMachine) : Prop :=
+  s.todo = [] ∨
+  (∃ xs, s.todo = .loop :: (fuelHeader f.counter f.sig frame ++ xs) ∧
+    Metered f.counter k f.sig frame tableOk (true :: tags s.labels) xs) ∨
+  (∃ i xs, s.todo = i :: xs ∧ ordinary f.counter (tags s.labels) i ∧
+    Metered f.counter k f.sig frame tableOk (meterLabels (tags s.labels) i) xs)
+
+theorem move {k : Nat} {tableOk : Nat → Nat → Bool} {f} (pos : Position k tableOk f frame v s)
+    (nonTail : NonTail k tableOk f frame s)
+    (length : s.todo.length ≤ f.code.length)
     (ne : f.counter ≠ f.fp) (live : s.done = false) (ok : rawStep m s = .ok z) :
-    Move m f frame v s z := by
-  obtain ⟨eq,calls,src,links,matched,code⟩ := pos
+    Move m k tableOk f frame v s z := by
+  obtain ⟨eq,calls,src,links,matched,_⟩ := pos
   subst f
-  generalize h : s.todo = todo at code matched
-  cases code with
-  | nil => simp [rawStep,live,h,fetch,bind,Except.bind] at ok
-  | @loop _ xs body =>
+  rcases nonTail with h | ⟨xs, h, body⟩ | ⟨i, xs, h, good, tail⟩
+  · simp [rawStep,live,h,fetch,bind,Except.bind] at ok
+  · rw [h] at matched
     have ex : execute m {s with todo := fuelHeader s.f.counter s.f.sig frame ++ xs} .loop = .ok z := by
       simpa [rawStep,h,live,fetch,bind,Except.bind] using ok
     simp only [execute,bind_ok] at ex
@@ -2502,7 +3005,7 @@ theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code
       cases ex
       refine .inr (.inr (.inl ⟨xs,rfl,⟨rfl,calls,src,?_,mPush.drop_header,body⟩,le⟩))
       exact ⟨fun _ he => ⟨xs,(Option.some.inj he).symm,body,le,mPush⟩,fun he => (nomatch he),links⟩
-  | @cons _ i xs good tail =>
+  · rw [h] at matched
     have short : xs.length < s.todo.length := by simp [h]
     have ex : execute m {s with todo := xs} i = .ok z := by
       simpa [rawStep,h,live,fetch,bind,Except.bind] using ok
@@ -2652,6 +3155,7 @@ private theorem member_of_head (safe : SafeState p limits root result s)
   cases safe with
   | finished done => simp [live] at done
   | returning _ h => exact .inl (Option.some.inj (head.symm.trans h))
+  | tailCalling _ h mem => rw [Option.some.inj (head.symm.trans h)]; exact .inr mem
   | running a => exact .inr (a.sub (List.mem_of_mem_head? (by simp [head])))
 
 private theorem child_cost {costs : Costs} {k : Nat} (ok : callsReady costs f)
@@ -2916,8 +3420,70 @@ private theorem costs_sound (layout : SafeWasmModule p m) (depth : Nat) :
       simpa only [code] using helper_run layout ih ready good safe fn calls (by simp [hls]) (by simp [hls,Matched])
     · contradiction
 
-def passCost (m : WasmModule) (f : Func) :=
+def bodyCost (m : WasmModule) (f : Func) :=
   f.code.length * stepCost (helperCosts m) f + 10
+
+def passCost (m : WasmModule) (f : Func) :=
+  if m.table.isEmpty then bodyCost m f
+  else max (bodyCost m f) ((m.table.filterMap fun k => m.funcs[k]?.map (bodyCost m)).max?.getD 0)
+
+theorem bodyCost_le_passCost (m : WasmModule) (f : Func) : bodyCost m f ≤ passCost m f := by
+  unfold passCost
+  split
+  · exact Nat.le_refl _
+  · exact Nat.le_max_left _ _
+
+theorem table_bodyCost_le_passCost {m : WasmModule} {f g : Func} {j : Nat}
+    (hmem : j ∈ m.table) (hfn : m.funcs[j]? = some g) : bodyCost m g ≤ passCost m f := by
+  have hne : m.table.isEmpty = false := by
+    cases ht : m.table with
+    | nil => simp [ht] at hmem
+    | cons _ _ => rfl
+  simp only [passCost, hne, Bool.false_eq_true, ↓reduceIte]
+  refine Nat.le_trans ?_ (Nat.le_max_right _ _)
+  exact List.le_max?_getD_of_mem (List.mem_filterMap.mpr ⟨j, hmem, by simp [hfn]⟩)
+
+structure MeteredGroup (m : WasmModule) (fuels : Nat → Option Nat) (k maxPass : Nat) : Prop where
+  member : ∀ j fn, j ∈ m.table → m.funcs[j]? = some fn → fuels j = some k →
+    fn.fuel? = some k ∧ fn.counter ≠ fn.fp ∧ callsReady (helperCosts m) fn = true ∧
+    fn.code = .get k :: .set fn.counter :: fn.code.drop 2 ∧
+    Metered fn.counter k fn.sig fn.frameBytes (tableMeterOk m fuels k) [] (fn.code.drop 2) ∧
+    bodyCost m fn ≤ maxPass
+
+private theorem run_gets {args : List Nat} {rest : List WasmInsn}
+    (layout : SafeWasmModule p m) (safe : SafeState p limits root result s)
+    (live : s.done = false) (code : s.todo = args.map WasmInsn.get ++ rest) :
+    ∃ vs : List Value, vs.length = args.length ∧
+      (∀ (i l : Nat), args[i]? = some l → vs[i]? = s.locals[l]?) ∧
+      steps m s args.length = .ok { s with todo := rest, stack := vs.reverse ++ s.stack } := by
+  induction args generalizing s with
+  | nil =>
+    exact ⟨[], rfl, fun _ _ h => by simp at h, by simp [steps]; cases s with | mk a _ _ _ => cases a; simpa using code⟩
+  | cons l ls ih =>
+    have head : s.todo.head? = some (.get l) := by simp [code]
+    have hraw : rawStep m s = execute m { s with todo := ls.map WasmInsn.get ++ rest } (.get l) := by
+      simp [rawStep, live, code, fetch, bind, Except.bind]
+    have hnoTrap : rawStep m s ≠ .error .explicit := by
+      rw [hraw]
+      simp only [execute, fetch, bind, Except.bind, pure, Except.pure]
+      cases s.locals[l]? <;> simp
+    rcases safe.raw_safe layout live with trap | ⟨t, rawOk, _, state'⟩
+    · exact (hnoTrap trap).elim
+    have hstep : step m s = .ok t := by simp [step, rawOk, resolveGuard]
+    rw [hraw] at rawOk
+    cases hl : s.locals[l]? with
+    | none => simp [execute, fetch, hl, bind, Except.bind] at rawOk
+    | some val =>
+      simp [execute, fetch, hl, bind, Except.bind, pure, Except.pure] at rawOk
+      subst t
+      obtain ⟨vs, hlen, hget, hsteps⟩ := ih state' live rfl
+      refine ⟨val :: vs, by simp [hlen], fun i j hij => ?_, ?_⟩
+      · cases i with
+        | zero => simp at hij; subst hij; simp [hl]
+        | succ i => exact hget i j hij
+      · rw [List.length_cons, show ls.length + 1 = 1 + ls.length by omega, steps_add]
+        simp only [steps, hstep, bind, Except.bind]
+        simpa [List.append_assoc] using hsteps
 
 private theorem spend {a b scale : Nat} (lt : a < b) :
     a * scale + scale ≤ b * scale := by
@@ -2925,14 +3491,20 @@ private theorem spend {a b scale : Nat} (lt : a < b) :
   exact Nat.mul_le_mul_right _ lt
 
 /-- A restart spends at most nine decoded steps including the branch.
-    Each call resumes at a shorter suffix within its precomputed cost. -/
-theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
-    (ne : f.counter ≠ f.fp) (ready : callsReady (helperCosts m) f) (n : Nat) (safe : SafeState p limits root result s)
-    (pos : Position f frame v s) (within : v.bits < 2^64)
+    Each call resumes at a shorter suffix within its precomputed cost.
+    Tail calls through the function table debit fuel before transferring
+    to any matching-signature target in the metered group. -/
+theorem finish_by {fuels : Nat → Option Nat} {k maxPass : Nat}
+    (layout : SafeWasmModule p m) (group : MeteredGroup m fuels k maxPass)
+    (meter : f.fuel?.isSome = true)
+    (ne : f.counter ≠ f.fp) (ready : callsReady (helperCosts m) f)
+    (hpass : bodyCost m f ≤ maxPass)
+    (n : Nat) (safe : SafeState p limits root result s)
+    (pos : Position k (tableMeterOk m fuels k) f frame v s) (within : v.bits < 2^64)
     (length : s.todo.length ≤ f.code.length)
-    (budget : passCost m f * v.bits + s.todo.length * stepCost (helperCosts m) f + 8 ≤ n) :
+    (budget : maxPass * v.bits + s.todo.length * stepCost (helperCosts m) f + 8 ≤ n) :
     ∃ z, steps m s n = .ok z ∧ z.done = true := by
-  induction n using Nat.strongRecOn generalizing s v with
+  induction n using Nat.strongRecOn generalizing f frame s v with
   | ind n ih =>
     cases n with
     | zero => omega
@@ -2940,70 +3512,321 @@ theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
       cases live : s.done with
       | true => exact ⟨s,stable m live _,live⟩
       | false =>
-        have met : returningGuard s = true := by
-          simp only [returningGuard,pos.1,meter,Bool.true_and,decide_eq_true_eq]
-          have code := pos.2.2.2.2.2
-          generalize s.todo = todo at code ⊢
-          cases code with
-          | nil => simp
-          | loop => simp
-          | cons op _ => intro eq; cases eq; contradiction
-        rcases safe.step_safe layout live with trap | ⟨t,next,effect,state⟩
-        · rw [step,step_fault trap] at trap
-          simp [resolveGuard,met,guardReturn,finish,pos.2.1,pure,Except.pure] at trap
-        simp only [steps,next,bind,Except.bind]
-        rcases effect with ⟨ok,_⟩ | ⟨_,_,eq,_⟩
-        · have scale : 0 < stepCost (helperCosts m) f := Nat.succ_pos _
-          rcases move pos length ne live ok with done | ⟨go,lt⟩ | ⟨xs,code,point,le⟩ |
-            ⟨k,fn,a,head,found,hf,ht,hzl,hc,back⟩
-          · exact ⟨t,stable m done _,done⟩
-          · have := spend (scale := stepCost (helperCosts m) f) lt
-            exact ih n (by omega) state go within (by omega) (by omega)
-          · cases h : t.done with
-            | true => exact ⟨t,stable m h _,h⟩
-            | false =>
-              obtain ⟨same,calls,src,links,matched,body⟩ := point
-              have enough : 8 ≤ n := by
-                have : s.todo.length > 0 := by
-                  apply Classical.byContradiction; intro no
-                  have nil : s.todo = [] := List.length_eq_zero_iff.mp (by omega)
-                  simp [rawStep,live,nil,fetch,bind,Except.bind] at ok
-                have := Nat.mul_pos this scale
-                omega
-              rw [← Nat.add_sub_of_le enough,steps_add]
-              by_cases zero : v.bits = 0
-              · obtain ⟨z,eq,done⟩ := exhaust m h calls src zero code
-                rw [eq]
-                exact ⟨z,stable m done _,done⟩
-              · let w := alu .w64 .sub v.bits 1
-                let u := {t with todo := xs,locals := t.locals.set f.counter w}
-                have eq : steps m t 8 = .ok u := debit h src zero code
-                rw [eq]
-                have idx : f.counter < t.locals.length := (List.getElem?_eq_some_iff.mp src).choose
-                have atU : Position f frame w u :=
-                  ⟨same,calls,by simp [u,idx],links,matched,body⟩
-                have sub : w.bits + 1 = v.bits := debit_bits zero within
-                rw [← sub,Nat.mul_succ] at budget
-                have := Nat.mul_le_mul_right (stepCost (helperCosts m) f) le
-                unfold passCost at budget
-                exact ih (n-8) (by omega) (after_steps layout state eq) atU
-                  (by omega) le (by
-                    change _ + xs.length * stepCost (helperCosts m) f + 8 ≤ n-8
-                    unfold passCost
-                    omega)
-          · have mem := (member_of_head safe live head).resolve_left (by simp)
-            rw [pos.1] at mem
-            obtain ⟨cost,hcost,lt⟩ := child_cost ready mem
-            obtain ⟨j,u,le,eq,vs,mem,rfl⟩ := costs_sound layout m.funcs.length hcost found state hf ht hzl hc
-            have ⟨go,short⟩ := back vs mem
-            have := spend (scale := stepCost (helperCosts m) f) short
-            rw [← Nat.add_sub_of_le (show j ≤ n by omega),steps_add,eq]
-            exact ih (n-j) (by omega) (after_steps layout state eq) go within
-              (by change a.todo.length ≤ _; omega)
-              (by change _ + a.todo.length * stepCost (helperCosts m) f + 8 ≤ n-j; omega)
-        · simp [guardReturn,finish,pos.2.1,pure,Except.pure] at eq
-          subst t
-          exact ⟨_,stable m rfl _,rfl⟩
+        have hsplit : (∃ args idxLocal typeIdx rest,
+            s.todo = tailSeq f.counter f.sig frame args idxLocal typeIdx ++ rest ∧
+            args[k]? = some f.counter ∧ tableMeterOk m fuels k typeIdx args.length = true) ∨
+            NonTail k (tableMeterOk m fuels k) f frame s := by
+          have aux : ∀ todo, Metered f.counter k f.sig frame (tableMeterOk m fuels k) (tags s.labels) todo →
+              s.todo = todo →
+              (∃ args idxLocal typeIdx rest,
+                s.todo = tailSeq f.counter f.sig frame args idxLocal typeIdx ++ rest ∧
+                args[k]? = some f.counter ∧ tableMeterOk m fuels k typeIdx args.length = true) ∨
+              NonTail k (tableMeterOk m fuels k) f frame s := by
+            intro todo hc ht
+            cases hc with
+            | nil => exact .inr (.inl ht)
+            | loop body => exact .inr (.inr (.inl ⟨_, ht, body⟩))
+            | cons op tail => exact .inr (.inr (.inr ⟨_, _, ht, op, tail⟩))
+            | tailCall hargk htab _ => exact .inl ⟨_, _, _, _, ht, hargk, htab⟩
+          exact aux s.todo pos.2.2.2.2.2 rfl
+        rcases hsplit with htail | hnotTail
+        · obtain ⟨args, idxLocal, typeIdx, rest, htodo, hargk, htab⟩ := htail
+          obtain ⟨hfeq, hcalls, hsrc, _, _, _⟩ := pos
+          subst f
+          have htodoLen : 11 + args.length + (if frame = 0 then 0 else 1) ≤ s.todo.length := by
+            rw [htodo]
+            by_cases hf : frame = 0
+            · have := fuelHeader_length s.f.counter s.f.sig 0
+              simp [tailSeq, hf]; omega
+            · have := fuelHeader_length s.f.counter s.f.sig frame
+              simp [tailSeq, hf]; omega
+          have hscale : 1 ≤ stepCost (helperCosts m) s.f := Nat.succ_pos _
+          have htodoScale : s.todo.length ≤ s.todo.length * stepCost (helperCosts m) s.f :=
+            Nat.le_mul_of_pos_right _ hscale
+          have h8 : 8 ≤ n + 1 := by omega
+          rw [← Nat.add_sub_of_le h8, steps_add]
+          by_cases zero : v.bits = 0
+          · have hcode : s.todo = fuelHeader s.f.counter s.f.sig frame ++
+                (args.map WasmInsn.get ++ [.get idxLocal] ++
+                 (if frame = 0 then [] else [.leave frame]) ++ [.returnCallIndirect typeIdx] ++ rest) := by
+              simpa [tailSeq, List.append_assoc] using htodo
+            obtain ⟨z, eq, done⟩ := exhaust m live hcalls hsrc zero hcode
+            rw [eq]
+            exact ⟨z, stable m done _, done⟩
+          · let w := alu .w64 .sub v.bits 1
+            have hcode : s.todo = fuelHeader s.f.counter s.f.sig frame ++
+                (args.map WasmInsn.get ++ [.get idxLocal] ++
+                 (if frame = 0 then [] else [.leave frame]) ++ [.returnCallIndirect typeIdx] ++ rest) := by
+              simpa [tailSeq, List.append_assoc] using htodo
+            let u0 := { s with
+              todo := args.map WasmInsn.get ++ [WasmInsn.get idxLocal] ++
+                (if frame = 0 then [] else [WasmInsn.leave frame]) ++ [WasmInsn.returnCallIndirect typeIdx] ++ rest,
+              locals := s.locals.set s.f.counter w }
+            have hdeb : steps m s 8 = .ok u0 := debit live hsrc zero hcode
+            have hsub : w.bits + 1 = v.bits := debit_bits zero within
+            have hsafe0 : SafeState p limits root result u0 := after_steps layout safe hdeb
+            have hcntLt : s.f.counter < s.locals.length := (List.getElem?_eq_some_iff.mp hsrc).choose
+            have hu0cnt : u0.locals[s.f.counter]? = some w := by simp [u0, hcntLt]
+            rw [hdeb]
+            simp only [bind, Except.bind]
+            -- Execute args.map .get
+            have hargStep : args.length ≤ n + 1 - 8 := by omega
+            rw [← Nat.add_sub_of_le hargStep, steps_add]
+            obtain ⟨vs, hvsLen, hvsGet, hgets⟩ := run_gets (args := args) layout hsafe0 live
+              (rest := [WasmInsn.get idxLocal] ++ (if frame = 0 then [] else [WasmInsn.leave frame]) ++
+                [WasmInsn.returnCallIndirect typeIdx] ++ rest) (by simp [u0, List.append_assoc])
+            let u1 := { u0 with
+              todo := [WasmInsn.get idxLocal] ++ (if frame = 0 then [] else [WasmInsn.leave frame]) ++
+                [WasmInsn.returnCallIndirect typeIdx] ++ rest,
+              stack := vs.reverse ++ u0.stack }
+            have hsafe1 : SafeState p limits root result u1 := after_steps layout hsafe0 hgets
+            rw [hgets]; simp only [bind, Except.bind]
+            -- Execute .get idxLocal
+            have hgetIdxStep : 1 ≤ n + 1 - 8 - args.length := by omega
+            rw [← Nat.add_sub_of_le hgetIdxStep, steps_add]
+            have hnoTrapIdx : rawStep m u1 ≠ .error .explicit := by
+              simp [rawStep, u1, u0, live, fetch, bind, Except.bind, execute]
+              cases u0.locals[idxLocal]? <;> simp [pure, Except.pure]
+            rcases hsafe1.raw_safe layout live with trap | ⟨u2, hraw2, _, hsafe2⟩
+            · exact (hnoTrapIdx trap).elim
+            have hstep2 : step m u1 = .ok u2 := by simp [step, hraw2, resolveGuard]
+            simp only [rawStep, u1, u0, live, List.cons_append, List.head?_cons, List.tail_cons,
+              fetch, bind, Except.bind, execute] at hraw2
+            cases hidxV : (s.locals.set s.f.counter w)[idxLocal]? with
+            | none => simp [hidxV] at hraw2
+            | some idxVal =>
+              simp [hidxV, pure, Except.pure] at hraw2
+              subst u2
+              have hst2 : steps m u1 1 = .ok { u1 with
+                  todo := (if frame = 0 then [] else [.leave frame]) ++ [.returnCallIndirect typeIdx] ++ rest,
+                  stack := idxVal :: u1.stack } := by
+                simp only [steps, hstep2, bind, Except.bind]
+                simp [u1, u0, live]
+              rw [hst2]
+              simp only [bind, Except.bind]
+              -- Execute optional .leave frame
+              let leaveLen := if frame = 0 then 0 else 1
+              have hlvStep : leaveLen ≤ n + 1 - 8 - args.length - 1 := by simp [leaveLen]; omega
+              rw [← Nat.add_sub_of_le hlvStep, steps_add]
+              have hleave : ∃ u3, steps m { u1 with
+                  todo := (if frame = 0 then [] else [.leave frame]) ++ [.returnCallIndirect typeIdx] ++ rest,
+                  stack := idxVal :: u1.stack } leaveLen = .ok u3 ∧
+                  u3.f = s.f ∧ u3.done = false ∧ u3.calls = [] ∧
+                  u3.todo = .returnCallIndirect typeIdx :: rest ∧
+                  u3.stack = idxVal :: (vs.reverse ++ s.stack) ∧
+                  SafeState p limits root result u3 := by
+                by_cases hf0 : frame = 0
+                · refine ⟨{ u1 with todo := .returnCallIndirect typeIdx :: rest, stack := idxVal :: u1.stack },
+                    by simp [leaveLen, hf0, steps], rfl, live, hcalls, rfl, rfl,
+                    by simpa [u1, u0, hf0, live] using hsafe2⟩
+                · simp only [leaveLen, hf0, ↓reduceIte]
+                  have hraw3 : rawStep m { u1 with
+                      todo := .leave frame :: .returnCallIndirect typeIdx :: rest,
+                      stack := idxVal :: u1.stack } =
+                      .ok { u1 with
+                        todo := .returnCallIndirect typeIdx :: rest,
+                        stack := idxVal :: u1.stack,
+                        mem.sp := u1.localBits s.f.fp + frame } := by
+                    simp [rawStep, u1, u0, live, fetch, bind, Except.bind, execute, pure, Except.pure,
+                      WasmMachine.localBits]
+                  have hstep3 : step m { u1 with
+                      todo := .leave frame :: .returnCallIndirect typeIdx :: rest,
+                      stack := idxVal :: u1.stack } =
+                      .ok { u1 with
+                        todo := .returnCallIndirect typeIdx :: rest,
+                        stack := idxVal :: u1.stack,
+                        mem.sp := u1.localBits s.f.fp + frame } := by
+                    simp [step, hraw3, resolveGuard]
+                  have hst3 : steps m { u1 with
+                      todo := .leave frame :: .returnCallIndirect typeIdx :: rest,
+                      stack := idxVal :: u1.stack } 1 =
+                      .ok { u1 with
+                        todo := .returnCallIndirect typeIdx :: rest,
+                        stack := idxVal :: u1.stack,
+                        mem.sp := u1.localBits s.f.fp + frame } := by
+                    simp [steps, hstep3, bind, Except.bind]
+                  exact ⟨_, hst3, rfl, live, hcalls, rfl, rfl,
+                    after_steps layout (by simpa [u1, u0, hf0, live] using hsafe2) hst3⟩
+              obtain ⟨u3, hlvOk, hu3f, hu3live, hu3calls, hu3todo, hu3stack, hsafe3⟩ := hleave
+              rw [hlvOk]; simp only [bind, Except.bind]
+              -- Execute .returnCallIndirect typeIdx
+              have hrcStep : 1 ≤ n + 1 - 8 - args.length - 1 - leaveLen := by simp [leaveLen]; omega
+              rw [← Nat.add_sub_of_le hrcStep, steps_add]
+              have hmet3 : returningGuard u3 = true := by
+                simp [returningGuard, hu3f, meter, hu3todo]
+              rcases hsafe3.step_safe layout hu3live with trap | ⟨u4, hstep4, heff4, hsafe4⟩
+              · rw [step, step_fault trap] at trap
+                simp [resolveGuard, hmet3, guardReturn, finish, hu3calls, pure, Except.pure] at trap
+              rw [show steps m u3 1 = .ok u4 by simp [steps, hstep4, bind, Except.bind]]
+              simp only [bind, Except.bind]
+              rcases heff4 with ⟨hraw4, _⟩ | ⟨_, _, heq4, _⟩
+              · simp only [rawStep, hu3live, hu3todo, Bool.false_eq_true, ↓reduceIte,
+                  List.head?_cons, List.tail_cons, fetch,
+                  bind, Except.bind, pure, Except.pure, execute, hu3stack] at hraw4
+                cases hslot : m.table[idxVal.bits]? with
+                | none => simp [hslot, throw, throwThe, MonadExceptOf.throw] at hraw4
+                | some fidx =>
+                  rw [hslot] at hraw4; dsimp only at hraw4
+                  cases hfn : m.funcs[fidx]? with
+                  | none => rw [hfn] at hraw4; cases hraw4
+                  | some fn =>
+                    rw [hfn] at hraw4; dsimp only at hraw4
+                    cases hproto : m.funcs[typeIdx]? with
+                    | none => rw [hproto] at hraw4; cases hraw4
+                    | some proto =>
+                      rw [hproto] at hraw4; dsimp only at hraw4
+                      cases hsigB : (fn.sig == proto.sig) with
+                      | false =>
+                        rw [hsigB] at hraw4
+                        simp [throw, throwThe, MonadExceptOf.throw] at hraw4
+                      | true =>
+                        have hsig : fn.sig = proto.sig := by
+                          rcases fn with ⟨⟨a1, r1⟩, _, _⟩
+                          rcases proto with ⟨⟨a2, r2⟩, _, _⟩
+                          change (a1 == a2 && r1 == r2) = true at hsigB
+                          simpa using hsigB
+                        rw [hsigB] at hraw4
+                        simp only [↓reduceIte, Except.ok.injEq] at hraw4
+                        subst u4
+                        simp only [tableMeterOk, hproto, Bool.and_eq_true, decide_eq_true_eq,
+                          List.all_eq_true] at htab
+                        have hfidxMem : fidx ∈ m.table := List.mem_of_getElem? hslot
+                        have hfnFuel : fuels fidx = some k := by
+                          have h := htab.2 fidx hfidxMem
+                          rw [hfn] at h
+                          simpa [hsigB, bne] using h
+                        obtain ⟨hfnFuelEq, hfnNe, hfnReady, hfnCode, hfnMet, hfnPass⟩ :=
+                          group.member fidx fn hfidxMem hfn hfnFuel
+                        have hargLenEq : fn.sig.args.length = args.length := by
+                          rw [hsig]; exact htab.1
+                        have hvsTake : (vs.reverse ++ s.stack).take fn.sig.args.length = vs.reverse := by
+                          rw [List.take_append_of_le_length (by simp [hvsLen, hargLenEq]),
+                            List.take_of_length_le (by simp [hvsLen, hargLenEq])]
+                        let u4' := tailCallState
+                          { f := u3.f, locals := u3.locals, stack := vs.reverse ++ s.stack,
+                            labels := u3.labels, frameSize := u3.frameSize,
+                            initialized := u3.initialized, todo := rest, mem := u3.mem, calls := u3.calls } fn
+                        have hu4Loc : u4'.locals = vs ++ fn.locals.map (fun t => Value.mk t 0) := by
+                          simp [u4', tailCallState, hvsTake]
+                        have hkLt : k < vs.length := by
+                          rw [hvsLen]; exact (List.getElem?_eq_some_iff.mp hargk).choose
+                        have hu4k : u4'.locals[k]? = some w := by
+                          rw [hu4Loc, List.getElem?_append_left hkLt, hvsGet k s.f.counter hargk, hu0cnt]
+                        have hfnCntLt : fn.counter < u4'.locals.length := by
+                          cases hsafe4 with
+                          | running a4 =>
+                            have h1 := congrArg List.length a4.locals
+                            simp only [List.length_map, List.length_append] at h1
+                            have h2 := a4.safe.fp.2
+                            change fn.fp - 1 < _
+                            change u4'.locals.length = fn.sig.args.length + fn.locals.length at h1
+                            change fn.fp < fn.sig.args.length + fn.locals.length at h2
+                            omega
+                          | returning _ hhead =>
+                            change fn.code.head? = some .ret at hhead
+                            rw [hfnCode] at hhead; cases hhead
+                          | tailCalling _ hhead =>
+                            change fn.code.head? = some (.returnCallIndirect _) at hhead
+                            rw [hfnCode] at hhead; cases hhead
+                          | finished hdone => simp [tailCallState] at hdone
+                        -- Execute 2-step callee prologue (.get k; .set fn.counter)
+                        have hproStep : 2 ≤ n + 1 - 8 - args.length - 1 - leaveLen - 1 := by
+                          have := hfnPass
+                          rw [← hsub, Nat.mul_succ] at budget
+                          simp only [bodyCost] at this
+                          have hscFn : 1 ≤ stepCost (helperCosts m) fn := Nat.succ_pos _
+                          have hfnLen : 2 ≤ fn.code.length := by rw [hfnCode]; simp
+                          have : 2 ≤ fn.code.length * stepCost (helperCosts m) fn :=
+                            Nat.le_trans hfnLen (Nat.le_mul_of_pos_right _ hscFn)
+                          simp [leaveLen]; omega
+                        rw [← Nat.add_sub_of_le hproStep, steps_add]
+                        let u5 := { u4' with locals := u4'.locals.set fn.counter w, todo := fn.code.drop 2 }
+                        have hpro : steps m u4' 2 = .ok u5 := by
+                          have hlive4 : u4'.done = false := rfl
+                          have htodo4 : u4'.todo = .get k :: .set fn.counter :: fn.code.drop 2 := hfnCode
+                          simp [steps, step, resolveGuard, rawStep, hlive4, htodo4, execute,
+                            fetch, bind, Except.bind, pure, Except.pure, hu4k, u5]
+                        change ∃ z, (steps m u4' 2 >>= fun t =>
+                          steps m t (n + 1 - 8 - args.length - 1 - leaveLen - 1 - 2)) = .ok z ∧ z.done = true
+                        rw [hpro]; simp only [bind, Except.bind]
+                        have hpos5 : Position k (tableMeterOk m fuels k) fn fn.frameBytes w u5 :=
+                          ⟨rfl, hu3calls, by simp [u5, hfnCntLt], trivial, trivial, hfnMet⟩
+                        have hremLt : n + 1 - 8 - args.length - 1 - leaveLen - 1 - 2 < n + 1 := by omega
+                        have hfnDropLe : (fn.code.drop 2).length ≤ fn.code.length := by simp
+                        have hfnBudget : maxPass * w.bits +
+                            (fn.code.drop 2).length * stepCost (helperCosts m) fn + 8 ≤
+                            n + 1 - 8 - args.length - 1 - leaveLen - 1 - 2 := by
+                          rw [← hsub, Nat.mul_succ] at budget
+                          have h1 := Nat.mul_le_mul_right (stepCost (helperCosts m) fn) hfnDropLe
+                          simp only [bodyCost] at hfnPass
+                          simp only [leaveLen]
+                          omega
+                        exact ih (n + 1 - 8 - args.length - 1 - leaveLen - 1 - 2) hremLt
+                          (show fn.fuel?.isSome = true by simp [hfnFuelEq]) hfnNe hfnReady hfnPass
+                          (after_steps layout hsafe4 hpro) hpos5 (by omega) hfnDropLe hfnBudget
+              · simp [guardReturn, finish, hu3calls, pure, Except.pure] at heq4
+                subst u4
+                exact ⟨_, stable m rfl _, rfl⟩
+        · have met : returningGuard s = true := by
+            simp only [returningGuard,pos.1,meter,Bool.true_and,decide_eq_true_eq]
+            rcases hnotTail with h | ⟨_, h, _⟩ | ⟨i, _, h, op, _⟩
+            · simp [h]
+            · simp [h]
+            · simp only [h, List.head?_cons]
+              intro eq; cases eq; contradiction
+          rcases safe.step_safe layout live with trap | ⟨t,next,effect,state⟩
+          · rw [step,step_fault trap] at trap
+            simp [resolveGuard,met,guardReturn,finish,pos.2.1,pure,Except.pure] at trap
+          simp only [steps,next,bind,Except.bind]
+          rcases effect with ⟨ok,_⟩ | ⟨_,_,eq,_⟩
+          · have scale : 0 < stepCost (helperCosts m) f := Nat.succ_pos _
+            rcases move pos hnotTail length ne live ok with done | ⟨go,lt⟩ | ⟨xs,code,point,le⟩ |
+              ⟨j,fn,a,head,found,hf,ht,hzl,hc,back⟩
+            · exact ⟨t,stable m done _,done⟩
+            · have := spend (scale := stepCost (helperCosts m) f) lt
+              exact ih n (by omega) meter ne ready hpass state go within (by omega) (by omega)
+            · cases h : t.done with
+              | true => exact ⟨t,stable m h _,h⟩
+              | false =>
+                obtain ⟨same,calls,src,links,matched,body⟩ := point
+                have enough : 8 ≤ n := by
+                  have : s.todo.length > 0 := by
+                    apply Classical.byContradiction; intro no
+                    have nil : s.todo = [] := List.length_eq_zero_iff.mp (by omega)
+                    simp [rawStep,live,nil,fetch,bind,Except.bind] at ok
+                  have := Nat.mul_pos this scale
+                  omega
+                rw [← Nat.add_sub_of_le enough,steps_add]
+                by_cases zero : v.bits = 0
+                · obtain ⟨z,eq,done⟩ := exhaust m h calls src zero code
+                  rw [eq]
+                  exact ⟨z,stable m done _,done⟩
+                · let w := alu .w64 .sub v.bits 1
+                  let u := {t with todo := xs,locals := t.locals.set f.counter w}
+                  have eq : steps m t 8 = .ok u := debit h src zero code
+                  rw [eq]
+                  have idx : f.counter < t.locals.length := (List.getElem?_eq_some_iff.mp src).choose
+                  have atU : Position k (tableMeterOk m fuels k) f frame w u :=
+                    ⟨same,calls,by simp [u,idx],links,matched,body⟩
+                  have sub : w.bits + 1 = v.bits := debit_bits zero within
+                  rw [← sub,Nat.mul_succ] at budget
+                  have := Nat.mul_le_mul_right (stepCost (helperCosts m) f) le
+                  simp only [bodyCost] at hpass
+                  exact ih (n-8) (by omega) meter ne ready hpass (after_steps layout state eq) atU
+                    (by omega) le (by change _ + xs.length * stepCost (helperCosts m) f + 8 ≤ n-8; omega)
+            · have mem := (member_of_head safe live head).resolve_left (by simp)
+              rw [pos.1] at mem
+              obtain ⟨cost,hcost,lt⟩ := child_cost ready mem
+              obtain ⟨j',u,le,eq,vs,mem,rfl⟩ := costs_sound layout m.funcs.length hcost found state hf ht hzl hc
+              have ⟨go,short⟩ := back vs mem
+              have := spend (scale := stepCost (helperCosts m) f) short
+              rw [← Nat.add_sub_of_le (show j' ≤ n by omega),steps_add,eq]
+              exact ih (n-j') (by omega) meter ne ready hpass (after_steps layout state eq) go within
+                (by change a.todo.length ≤ _; omega)
+                (by change _ + a.todo.length * stepCost (helperCosts m) f + 8 ≤ n-j'; omega)
+          · simp [guardReturn,finish,pos.2.1,pure,Except.pure] at eq
+            subst t
+            exact ⟨_,stable m rfl _,rfl⟩
 
 end Fuel
 

@@ -77,7 +77,9 @@ def encodeOp (mode : Option (Signature × Nat)) (fp : Nat) : WasmInsn → Bytes
   | .block => [Op.block, emptyBlock] | .loop => [Op.loop, emptyBlock] | .ifThen => [Op.ifThen, emptyBlock]
   | .otherwise => [Op.otherwise] | .end => [Op.endBlock] | .br d => Op.br :: uleb d | .brIf d => Op.brIf :: uleb d
   | .brTable ds d => Op.brTable :: uleb ds.length ++ ds.flatMap uleb ++ uleb d
-  | .ret => [Op.ret] | .call i => Op.call :: uleb i | .drop => [Op.drop] | .select => [Op.select]
+  | .ret => [Op.ret] | .call i => Op.call :: uleb i
+  | .returnCallIndirect i => Op.returnCallIndirect :: uleb i ++ [0]
+  | .drop => [Op.drop] | .select => [Op.select]
   | .get i => readLocal i | .set i => writeLocal i | .tee i => Op.localTee :: uleb i
   | .globalGet => [Op.globalGet, 0] | .globalSet => [Op.globalSet, 0]
   | .iconst w x => iconst w x
@@ -195,6 +197,10 @@ private def readInsn (fp : Nat) (ms : List (Bytes × WasmInsn)) : Reader WasmIns
     let ds ← many n readU
     return .brTable ds (← readU)
   if b == Op.call then return .call (← readU)
+  if b == Op.returnCallIndirect then
+    let idx ← readU
+    guard ((← byte) == 0)
+    return .returnCallIndirect idx
   if b == Op.localGet then return .get (← readU)
   if b == Op.localSet then return .set (← readU)
   if b == Op.localTee then return .tee (← readU)

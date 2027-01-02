@@ -124,6 +124,68 @@ theorem borrow_sound (he : Entry p im e) (h : Holds im e ν a s)
     rw [(fwd nb rb).2,← size]
     exact ⟨g,hg,base,len,live,free,perm ∘ wr⟩
 
+theorem tailBorrow_sound (he : Entry p im e) (h : Holds im e ν a s)
+    {q} {t : State} (ok : Borrow p a q) (ht : t = {s with pc := im.base + 4 * q.start}) :
+    Entry (p.forProc q) im t := by
+  subst ht
+  have fwd {l x : Loc} (hx : x.ok) (val : argVal a l = .ref x.id) :
+      l.ok ∧ l.read {s with pc := im.base + 4 * q.start} = x.read e := by
+    cases l with
+    | reg r =>
+      simp only [argVal] at val
+      split at val <;> try contradiction
+      rename_i hr
+      have ns : r ≠ .sp := by rintro rfl; contradiction
+      refine ⟨ns, ?_⟩
+      rw [Loc.read]
+      simpa [State.read, val, Value.den, env_loc e ν hx] using h.reg r ns
+    | stack off =>
+      simp only [argVal] at val
+      split at val <;> try contradiction
+      rename_i hr
+      refine ⟨hr, ?_⟩
+      cases hv : a.mem.lookup off with
+      | none => simp [hv] at val
+      | some v =>
+        simp [hv] at val
+        subst v
+        have slot := (h.mem _ (lookup_mem hv)).2
+        rw [Loc.read]
+        simpa [Value.den, env_loc e ν hx] using slot
+  obtain ⟨space, args, ss, ps, distinct⟩ := ok
+  have dep := h.depth
+  unfold Abs.depth at space
+  refine ⟨rfl, he.linked, h.stack, ?_, ?_, ?_, ?_, ?_, ?_, he.globals⟩
+  · change im.stackLo + q.stackBytes ≤ s.sp.toNat
+    have := he.space
+    omega
+  · intro i _
+    constructor
+    · simp [Arm64Policy.forProc, Interval.full, Interval.contains, BitVec.le_def]; omega
+    · change _ &&& ~~~(BitVec.allOnes 64) = 0
+      simp
+  · intro l hl r hr ne wr
+    obtain ⟨x, hx, y, hy, neq, w, ns, nt, h₁, h₂⟩ := distinct l hl r hr ne wr
+    rw [(fwd ns h₁).2, (fwd nt h₂).2]
+    exact he.distinct x hx y hy neq w
+  · intro l hl
+    obtain ⟨r, hr, rb, rc, stride, wr, gd⟩ := ss l hl
+    obtain ⟨nb, nc, hc', g, hg, base, len, live, free, perm, guardH⟩ := he.slices r hr
+    refine ⟨(fwd nb rb).1, (fwd nc rc).1, ?_⟩
+    rw [(fwd nb rb).2, (fwd nc rc).2, ← stride]
+    exact ⟨hc', g, hg, base, len, live, free, perm ∘ wr, guardH ∘ gd⟩
+  · intro arg ha
+    obtain ⟨fit, init⟩ := args arg ha
+    have := he.stack.2.1
+    change s.sp.toNat + arg.1 + arg.2 ≤ im.stackHi ∧ ∀ i < arg.2, s.initialized (s.sp.toNat + arg.1 + i) = true
+    exact ⟨by omega, hasInit_sound h init⟩
+  · intro l hl
+    obtain ⟨r, hr, rb, size, wr⟩ := ps l hl
+    obtain ⟨nb, g, hg, base, len, live, free, perm⟩ := he.ptrs r hr
+    refine ⟨(fwd nb rb).1, ?_⟩
+    rw [(fwd nb rb).2, ← size]
+    exact ⟨g, hg, base, len, live, free, perm ∘ wr⟩
+
 /-- The callee may overwrite caller-saved registers, but no byte at or above
     the SP at the call. Initialized bytes, spilled slots and bounds remain. -/
 def afterCall (a : Abs) : Abs :=
@@ -131,6 +193,27 @@ def afterCall (a : Abs) : Abs :=
 
 def Returned (im : Image) (entry u : State) (shared : Nat → Bool := fun _ => false) : Prop :=
   Preserved entry u ∧ ReadOnly im entry u.bytes shared ∧ Caller im entry u ∧ u.x .x18 = entry.x .x18
+
+theorem Preserved.refl (s : State) : Preserved s s :=
+  ⟨rfl, rfl, fun _ _ => rfl, fun _ _ => rfl⟩
+
+theorem Preserved.trans {a b c : State} (h1 : Preserved a b) (h2 : Preserved b c) : Preserved a c :=
+  ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1,
+   fun r hr => (h2.2.2.1 r hr).trans (h1.2.2.1 r hr),
+   fun r hr => (h2.2.2.2 r hr).trans (h1.2.2.2 r hr)⟩
+
+theorem Returned.refl (im : Image) (s : State) (shared : Nat → Bool := fun _ => false) :
+    Returned im s s shared :=
+  ⟨Preserved.refl s, fun _ _ _ _ _ _ _ => rfl, fun _ _ _ => ⟨rfl, id⟩, rfl⟩
+
+theorem Returned.trans {im : Image} {a b c : State} {shared}
+    (h1 : Returned im a b shared) (h2 : Returned im b c shared) :
+    Returned im a c shared := by
+  refine ⟨h1.1.trans h2.1, fun r hr wr i lo hi f => (h2.2.1 r hr wr i lo hi f).trans (h1.2.1 r hr wr i lo hi f), ?_, h2.2.2.2.trans h1.2.2.2⟩
+  intro i lo hi
+  have h1' := h1.2.2.1 i lo hi
+  have h2' := h2.2.2.1 i (h1.1.1 ▸ lo) hi
+  exact ⟨h2'.1.trans h1'.1, h2'.2 ∘ h1'.2⟩
 
 def resume (u : State) : State := {u with pc := (u.read .x30).toNat}
 
@@ -338,7 +421,15 @@ def edgesCore (p : Arm64Policy) (code : Array Arm64Insn) (pc : Nat) (a₀ : Abs)
   | .bl name =>
     guard (∃ q ∈ p.targets, q.name = name ∧ Borrow p a q)
     return [(pc+1,afterCall a)]
-  | .b k => return [← jump k.toInt a]
+  | .b k =>
+    let dst := (pc : Int) + k.toInt
+    guard (0 ≤ dst)
+    let target := dst.toNat
+    if (p.stop != 0 && (target < p.start || p.stop ≤ target)) ||
+        (target == p.start && decide (balanced a) && decide (∃ q ∈ p.targets, q.start = target ∧ Borrow p a q)) then
+      guard (balanced a ∧ ∃ q ∈ p.targets, q.start = target ∧ Borrow p a q)
+      return []
+    return [(target, a)]
   | .bCond c k =>
     let taken ← jump k.toInt (assume p a a.cmp c)
     return if known a c then liveBranch taken else if known a (inverse c) then [(pc+1,a)] else
@@ -374,8 +465,9 @@ def inspect (p : Arm64Policy) (code : Array Arm64Insn) (n : Node) : Option (List
   edges p code n.1 n.2 i
 
 def Backed (a : Abs) : Prop :=
-  ∀ r ∈ Arm64Reg.x30 :: savedX, a.reg r = .ref r.entryId ∨
-    ∃ uv ∈ a.pairs, r = uv.1 ∨ r = uv.2
+  (∀ r ∈ Arm64Reg.x30 :: savedX, a.reg r = .ref r.entryId ∨
+    ∃ uv ∈ a.pairs, r = uv.1 ∨ r = uv.2) ∧
+  (∀ uv ∈ a.pairs, uv.1 ∈ Arm64Reg.xzr :: .x30 :: savedX ∧ uv.2 ∈ Arm64Reg.xzr :: .x30 :: savedX)
 
 instance (a : Abs) : Decidable (Backed a) := by unfold Backed; infer_instance
 
@@ -388,11 +480,40 @@ def FrameSafe (e s : State) : Prop :=
     ∀ r ∈ Arm64Reg.x30 :: savedX, s.read r = e.read r ∨
       ∃ uv ∈ pairs, r = uv.1 ∨ r = uv.2
 
-theorem Holds.frameSafe (h : Holds im e ν a s) (backed : Backed a) : FrameSafe e s := by
-  refine ⟨h.vec,a.locals,a.pairs,h.depth,h.saved,?_⟩
+theorem Preserved.read_saved {e0 e : State} (hp : Preserved e0 e) {r : R}
+    (hr : r ∈ Arm64Reg.xzr :: .x30 :: savedX) : e.read r = e0.read r := by
+  simp only [List.mem_cons] at hr
+  rcases hr with rfl | rfl | hs
+  · rfl
+  · simpa [State.read] using hp.2.1
+  · have hsp : r ≠ .sp := by rintro rfl; simp [savedX] at hs
+    have hzr : r ≠ .xzr := by rintro rfl; simp [savedX] at hs
+    simpa [State.read, hsp, hzr] using hp.2.2.1 r hs
+
+theorem Saved.of_preserved {e0 e : State} {f : Nat → UInt8} {pos pairs}
+    (hp : Preserved e0 e)
+    (hdom : ∀ uv ∈ pairs, uv.1 ∈ Arm64Reg.xzr :: .x30 :: savedX ∧ uv.2 ∈ Arm64Reg.xzr :: .x30 :: savedX)
+    (h : Saved e f pos pairs) : Saved e0 f pos pairs := by
+  induction pairs generalizing pos with
+  | nil => trivial
+  | cons uv tail ih =>
+    simp only [Saved] at h ⊢
+    have h1 := hdom uv (by simp)
+    refine ⟨?_, ih (fun x hx => hdom x (by simp [hx])) h.2⟩
+    rw [← hp.read_saved h1.1, ← hp.read_saved h1.2]
+    exact h.1
+
+theorem Holds.frameSafe_from {e0 : State} (hp : Preserved e0 e)
+    (h : Holds im e ν a s) (backed : Backed a) : FrameSafe e0 s := by
+  refine ⟨fun r hr => (h.vec r hr).trans (hp.2.2.2 r hr), a.locals, a.pairs,
+    h.depth.trans (congrArg BitVec.toNat hp.1), Saved.of_preserved hp backed.2 h.saved, ?_⟩
   intro r hr
   have sp : r ≠ .sp := by rintro rfl; simp [savedX] at hr
-  exact (backed r hr).imp_left (h.pristine sp)
+  exact (backed.1 r hr).imp_left fun eq =>
+    (h.pristine sp eq).trans (hp.read_saved (by simp [hr]))
+
+theorem Holds.frameSafe (h : Holds im e ν a s) (backed : Backed a) : FrameSafe e s :=
+  h.frameSafe_from (Preserved.refl e) backed
 
 /-- The table is inductive: it covers the entry and every successor of each of
     its assertions. How inference found it is irrelevant. -/

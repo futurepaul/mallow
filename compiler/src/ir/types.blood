@@ -234,8 +234,16 @@ pub struct IrPred {
     pub text: str
 }
 
+/// Frozen closed static dispatch table for indirect tail calls.
+pub struct FrozenTable {
+    pub name: str
+    pub targets: Vec<str>
+    pub span: mallow.diag.Span
+}
+
 /// Frozen procedure signature (Parallel Compiler Rule #1).
 pub struct FrozenProcSig {
+    pub fuel: Option<str> = .None
     pub ret_distinct: str = ""
     pub id: u32
     pub name: str
@@ -340,6 +348,8 @@ pub struct ModuleIndex {
     pub global_by_name: Map<str, u64>
     pub procs: Vec<FrozenProcSig>
     pub proc_by_name: Map<str, u64>
+    pub tables: Vec<FrozenTable> = []
+    pub table_by_name: Map<str, u64> = Map.new()
     pub consts: Map<str, i64>
     pub const_types: Map<str, mallow.syntax.PrimType>
     pub unsigned_consts: Set<str> = Set.new()
@@ -1136,6 +1146,7 @@ pub fn freeze_module(
 
         idx.proc_by_name.insert(pr.name.clone(), idx.procs.len())
         idx.procs.push(FrozenProcSig {
+            fuel: pr.fuel.clone()
             id: proc_id
             name: pr.name.clone()
             ret_distinct: if pr.ret_ty is .Some(tid) { distinct_name(m, idx, tid) } else { "" }
@@ -1218,6 +1229,43 @@ pub fn freeze_module(
         proc_id += 1
     }
 
+    // 3c. Freeze closed static dispatch tables (`table name = [p0, p1, ...];`)
+    for t in m.tables {
+        if idx.table_by_name.contains(t.name) {
+            diags.push(mallow.diag.Diag.at("E0301", t.span, "duplicate dispatch table '${t.name}'"))
+            continue
+        }
+        if t.entries.is_empty() || t.entries.len() > 4096 {
+            diags.push(mallow.diag.Diag.at("E0302", t.span, "dispatch table '${t.name}' must have between 1 and 4096 entries (got ${t.entries.len()})"))
+            continue
+        }
+        let first_sig: Option<FrozenProcSig> = .None
+        for entry in t.entries {
+            let .Some(pi) = idx.proc_by_name.get_cloned(entry) else {
+                diags.push(mallow.diag.Diag.at("E0301", t.span, "dispatch table '${t.name}' references undefined procedure '$entry'"))
+                continue
+            }
+            let sig = idx.procs[pi]
+            if sig.is_extern || !(sig.kind is .Safe | .Io) {
+                diags.push(mallow.diag.Diag.at("E0302", t.span, "dispatch table '${t.name}' entry '$entry' must be a same-module safe or io procedure"))
+                continue
+            }
+            if !sig_fits_tailcall_regs(sig, target) {
+                diags.push(mallow.diag.Diag.at("E0302", t.span, "dispatch table '${t.name}' entry '$entry' requires stack arguments, which are forbidden in table tail calls"))
+                continue
+            }
+            if first_sig is .Some(base) {
+                if !sigs_abi_identical(base, sig) {
+                    diags.push(mallow.diag.Diag.at("E0302", t.span, "dispatch table '${t.name}' entry '$entry' ABI signature does not match '${base.name}'"))
+                }
+            } else {
+                first_sig = .Some(sig.clone())
+            }
+        }
+        idx.table_by_name.insert(t.name.clone(), idx.tables.len())
+        idx.tables.push(FrozenTable { name: t.name.clone(), targets: t.entries.clone(), span: t.span })
+    }
+
     // Integer difference constraints cannot model unordered float comparisons.
     if target is .X86_64 {
         for sig in idx.procs {
@@ -1242,6 +1290,52 @@ pub fn freeze_module(
         }
     }
     FreezeResult { index: idx, diags }
+}
+
+/// Fuel parameter ordinal (`0..params.len()`) for a `bounded(fuel)` signature.
+pub fn sig_fuel_index(sig: FrozenProcSig) -> Option<u64> {
+    let .Some(fname) = sig.fuel else { return .None }
+    for i in 0..sig.params.len() {
+        if sig.params[i].name == fname { return .Some(i) }
+    }
+    .None
+}
+
+/// True if two same-module proc signatures have the exact same ABI contract for `table_tailcall`.
+pub fn sigs_abi_identical(a: FrozenProcSig, b: FrozenProcSig) -> bool {
+    if a.kind != b.kind || a.params.len() != b.params.len() { return false }
+    if a.ret_ty != b.ret_ty || a.ret_distinct != b.ret_distinct { return false }
+    if sig_fuel_index(a) != sig_fuel_index(b) { return false }
+    for i in 0..a.params.len() {
+        let pa = a.params[i]
+        let pb = b.params[i]
+        if pa.ty != pb.ty || pa.distinct_name != pb.distinct_name
+            || pa.is_secret != pb.is_secret || pa.is_volatile != pb.is_volatile
+            || pa.is_guarded_u32 != pb.is_guarded_u32 {
+            return false
+        }
+    }
+    true
+}
+
+/// True if all ABI arguments fit in registers on `target` (zero stack arguments).
+pub fn sig_fits_tailcall_regs(sig: FrozenProcSig, target: mallow.syntax.TargetArch) -> bool {
+    if target is .Wasm32 { return true }
+    if target.is_gpu() { return false }
+    let max_gpr: u32 = if target is .X86_64 { 6 } else { 8 }
+    let max_fp: u32 = 8
+    let gpr: u32 = 0
+    let fp: u32 = 0
+    for p in sig.params {
+        if p.ty.is_fat_handle() {
+            gpr += 2
+        } else if p.ty.is_float() || (target is .Arm64 && p.ty is .Prim(.V128)) {
+            fp += 1
+        } else {
+            gpr += 1
+        }
+    }
+    gpr <= max_gpr && fp <= max_fp
 }
 
 /// Check Constitution rules E0357 (bare ptr) and E0358 (pointer-containing layout / ptr in memory)

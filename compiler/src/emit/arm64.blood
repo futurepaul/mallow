@@ -44,6 +44,7 @@ priv struct Arm64Builder {
     next_block: u64 = 0
     reversed_views: Set<u64>
     label_seq: u32
+    fuel_charged: bool = false
     recording: bool
     ints: RegFlow
     fps: RegFlow
@@ -56,6 +57,7 @@ pub struct Arm64Code {
     insns: Vec<mallow.isa.Arm64Insn>
     labels: Vec<(u64, str)>
     targets: Map<u64, str>
+    tail_branches: Map<u64, str> = Map.new()
     // Assembler text without a typed form. Only the GAS printer accepts it.
     raw: Map<u64, str>
     // Physical pass only. No liveness facts cross the wire.
@@ -77,6 +79,11 @@ pub fn Arm64Code.push(mut c: Arm64Code, move insn: mallow.isa.Arm64Insn) {
 pub fn Arm64Code.jump(mut c: Arm64Code, move insn: mallow.isa.Arm64Insn, label: str) {
     c.targets.insert(c.insns.len(), label.clone())
     c.insns.push(move insn)
+}
+
+pub fn Arm64Code.tail_branch(mut c: Arm64Code, symbol: str) {
+    c.tail_branches.insert(c.insns.len(), symbol.clone())
+    c.insns.push(.B { delta: 0 })
 }
 
 pub fn Arm64Code.label(mut c: Arm64Code, name: str) {
@@ -140,7 +147,12 @@ pub fn Arm64Code.text(c: Arm64Code) -> str {
         }
         if pc == c.insns.len() { break }
         if c.raw.get_view(pc) is .Some(text) { out.push("  $text\n"); continue }
-        out.push("  ${c.insns[pc].text(c.targets.get_cloned(pc))}\n")
+        // Bind tail branches locally, even when the target is exported.
+        // A global branch would leave a linker relocation in the table.
+        let lbl: Option<str> = if c.tail_branches.get_view(pc) is .Some(name) {
+            .Some(".Ltt.$name.entry")
+        } else { c.targets.get_cloned(pc) }
+        out.push("  ${c.insns[pc].text(lbl)}\n")
     }
     out
 }
@@ -576,8 +588,10 @@ pub fn arm64_proc_lowering_telemetry(
 // emission path. In particular --allow-unsafe cannot waive a fuel contract.
 priv fn arm64_invalid_bounded(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, helper: bool = false) -> bool {
     if helper {
-        // A second fuel initialization would overwrite the caller's X15.
-        if pr.fuel_reg().is_some() || pr.blocks.any({ b => fuel_body(b.label) }) { return true }
+        // A second fuel initialization would overwrite the caller's X15,
+        // and an unmetered helper cannot tail-call into a cyclic dispatch table.
+        if pr.fuel_reg().is_some() || pr.blocks.any({ b => fuel_body(b.label) })
+            || pr.ops.any({ op => op is .TailCallTable { .. } }) { return true }
     } else {
         if pr.blocks.is_empty() || !pr.blocks[0].label.starts_with("bounded(") { return false }
         let .Some(r) = pr.fuel_reg() else { return true }
@@ -1081,7 +1095,7 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
             b.code.labels = b.code.labels.filter { l => used.contains(l.1) }
         }
     }
-    if charged {
+    if charged || b.fuel_charged {
         b.code.label(exhaust)
         emit_arm64_mov_imm(mut b, .X0, 0)
         emit_arm64_epilogue_ret(mut b)
@@ -1184,6 +1198,7 @@ priv fn emit_arm64_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided
     out.push(".type ${pr.name}, @function\n")
     out.push(".p2align 2\n")
     out.push("${pr.name}:\n")
+    if !idx.tables.is_empty() { out.push(".Ltt.${pr.name}.entry:\n") }
     out.push(arm64_code(idx, pr, elided, reversed_views, false, helper).text())
     out.push(".size ${pr.name}, .-${pr.name}\n")
     out
@@ -1527,7 +1542,7 @@ priv fn arm64_move(mut b: Arm64Builder, m: Arm64Move) {
     }
 }
 
-priv fn emit_arm64_epilogue_ret(mut b: Arm64Builder) {
+priv fn emit_arm64_epilogue(mut b: Arm64Builder) {
     if b.frame_bytes > 0 {
         emit_arm64_sp_adj(mut b, b.frame_bytes, false)
     }
@@ -1538,6 +1553,10 @@ priv fn emit_arm64_epilogue_ret(mut b: Arm64Builder) {
         b.code.push(.Ldp { a: pair.0, b: pair.1 })
     }
     for k in 0..b.saved_fps.len() { b.code.verbatim("ldr d${b.saved_fps[b.saved_fps.len() - 1 - k]}, [sp], #16") }
+}
+
+priv fn emit_arm64_epilogue_ret(mut b: Arm64Builder) {
+    emit_arm64_epilogue(mut b)
     b.code.push(.Ret)
 }
 
@@ -2604,6 +2623,75 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
                 }
             }
             emit_arm64_epilogue_ret(mut b)
+        }
+        .TailCallTable { index, default_proc, targets, args, .. } => {
+            let locs = mallow.ir.abi_place_params(arm64_abi(b.darwin), arm64_call_shapes(b.index, b.pr, default_proc, args))
+            let fuel_reg: Option<mallow.isa.Arm64Reg> = if b.pr.fuel_reg() is .Some(fr) {
+                .Some(mallow.isa.aapcs64_arg_reg(fr) ?? .X0)
+            } else { .None }
+            let moves: Vec<Arm64Move> = []
+            for k in 0..args.len() {
+                let a = args[k].idx
+                let fp = arm64_is_fp_val(b.pr, a)
+                for part in 0..2u64 {
+                    let loc = if part == 0 { arm64_loc(locs[k].primary) } else if locs[k].aux is .Some(l) { arm64_loc(l) } else { continue }
+                    let src = if part == 0 { arm64_source(b, a) } else if b.homes[a.to_u64()].aux is .Some(h) { h } else { continue }
+                    match loc {
+                        .Reg(r) => {
+                            if fp {
+                                moves.push(Arm64Move { dst: .FpReg(mallow.isa.arm64_vreg(r) ?? .V0), src, kind: arm64_fp_move(b.pr, a) })
+                            } else {
+                                let dst_r = mallow.isa.aapcs64_arg_reg(r) ?? .X0
+                                if fuel_reg == .Some(dst_r) { continue }
+                                moves.push(Arm64Move { dst: .Reg(dst_r), src, kind: .Word })
+                            }
+                        }
+                        .StackArg(_) => {
+                            b.code.verbatim(".error \"table tailcall does not support ARM64 stack arguments\"")
+                            return
+                        }
+                    }
+                }
+            }
+            // X17 is scratch, outside the fixed ABI vregs tracked by RegFlow.
+            arm64_load_home(mut b, arm64_source(b, index.idx), .X17)
+            if !b.recording && fuel_reg.is_some() {
+                let exhaust = ".L_${b.pr.name}_exhaust"
+                b.code.jump(.Cbz { w: .W64, n: .X15, delta: 0 }, exhaust)
+                b.code.push(.AddImm { sub: true, w: .W64, d: .X15, n: .X15, k: 1 })
+                b.fuel_charged = true
+            }
+            arm64_moves(mut b, moves)
+            arm64_step(mut b)
+            if b.recording {
+                for m in moves {
+                    if m.dst is .Reg(r) && r.code() < 8 { b.ints.read(r.code()) }
+                    if m.dst is .FpReg(r) && r.code() < 8 { b.fps.read(r.code()) }
+                }
+                return
+            }
+            if fuel_reg is .Some(rf) {
+                b.code.push(.Mov { w: .W64, d: rf, n: .X15 })
+            }
+            emit_arm64_epilogue(mut b)
+            b.label_seq += 1
+            let def_lbl = ".L_${b.pr.name}_tt_def_${b.label_seq}"
+            let n32 = targets.len().to_u32()
+            if n32 < 4096 {
+                b.code.push(.CmpImm { w: .W64, n: .X17, k: n32 })
+            } else {
+                b.code.push(.Movz { w: .W64, d: .X16, k: n32.to_u16(), hw: 0 })
+                b.code.push(.Cmp { w: .W64, n: .X17, m: .X16 })
+            }
+            b.code.jump(.BCond { c: .Hs, delta: 0 }, def_lbl)
+            b.code.push(.Adr { d: .X16, delta: 12 })
+            b.code.push(.AddShift { w: .W64, d: .X16, n: .X16, m: .X17, shift: 2 })
+            b.code.push(.Br { n: .X16 })
+            for tgt in targets {
+                b.code.tail_branch(tgt)
+            }
+            b.code.label(def_lbl)
+            b.code.tail_branch(default_proc)
         }
         .ViewCall { .. } | .ViewCheck { .. } => {}
         .SimdLoad { mnemonic: "ldr", dst_vec: key, bytes: 16, base, index, scale, disp, .. }

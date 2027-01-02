@@ -1176,6 +1176,19 @@ test "Lean checks direct ELF bytes for the full safe corpus" {
         assert check_cert_wire_inproc(policy, report.cert_wire) is .Ok
         let elf = mallow.emit.emit_x86_elf64(xm)?
         assert check_object_wire_inproc(policy, report.cert_wire, elf) is .Ok
+        let dispatch = mallow.ir.compile_to_ir("""
+            target x86_64;
+            table entries = [step];
+            export proc step(x: u64) -> u64 {
+                if x == 0 { return 1; }
+                return tailcall entries[x else step](x - 1);
+            }
+            """, .None)
+        assert dispatch.diags.is_empty()
+        let tail = mallow.emit.lower_to_x86(dispatch.ir, analyze_callgraph(dispatch.ir, 0))?
+        assert check_both(dispatch.ir, tail)? is .Ok
+        let .Safe(insns) = tail.procs[0].body else { assert false; return }
+        record_object_tags(mut tags, insns)
         assert tags.len() == mallow.isa.MACH_INSN_COUNT
         std.sys.Stdio.eprintln("$modules modules, $procs procs, $decoded instructions, ${tags.len()} tags including supplement")
     }

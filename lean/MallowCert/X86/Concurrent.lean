@@ -142,7 +142,8 @@ private theorem masked_effect {maxRid wr lane reg k z m n s t}
       · have e := ih h; exact e
 
 private def stepEffect (s : MachineState) (ins : Option Insn) : StepResult → Prop
-  | .halted => ins = some .ret
+  | .halted => ins = some .ret ∨
+      ∃ idx sc ba d ts io args, ins = some (.tailCallTable idx sc ba d ts io args)
   | .next t => t.entry = s.entry ∧ MemEffect s.mem t.mem
   | .trap | .fault => True
 
@@ -162,7 +163,8 @@ private theorem concrete_effect (prog s maxRid) :
       repeat' first
         | exact True.intro
         | exact ⟨rfl, fun _ => RegionEffect.refl _⟩
-        | exact rfl
+        | exact Or.inl rfl
+        | exact Or.inr ⟨_, _, _, _, _, _, _, rfl⟩
         | split
     all_goals
       first
@@ -223,7 +225,10 @@ private theorem ready_return {m q k} (cert : certifyModule m = true) (h : Ready 
     (return_sound hp ha hs checks.1.1 (checks.2 _ hp) ret)
 
 private theorem local_preserves {m root initial q} (cert : certifyModule m = true)
-    (h : StackInvariant m root initial q) : ResultInvariant m root initial (localStep q) := by
+    (h : StackInvariant m root initial q)
+    (notTail : ∀ idx sc ba d ts io args,
+      q.cur.prog[q.active.pc]? ≠ some (.tailCallTable idx sc ba d ts io args)) :
+    ResultInvariant m root initial (localStep q) := by
   obtain ⟨hp, a, env, ha, hs⟩ := h.inv
   have step := step_preserves_certified q.cur.prog q.cur.cert (checkedProc cert h.member).1.1
     q.active hp env ⟨a, ha, hs⟩
@@ -234,8 +239,10 @@ private theorem local_preserves {m root initial q} (cert : certifyModule m = tru
   case trap => trivial
   case next => exact h.advance step (.next h.path h.inv hx) eff.1 eff.2
   case halted =>
-    have done := ready_return cert h eff
-    cases hf : q.frames <;> rw [hf] at done <;> exact done
+    rcases eff with hret | ⟨idx, sc, ba, d, ts, io, args, htail⟩
+    · have done := ready_return cert h hret
+      cases hf : q.frames <;> rw [hf] at done <;> exact done
+    · exact absurd htail (notTail idx sc ba d ts io args)
 
 private theorem depth_bound {m root initial q} (cert : certifyModule m = true)
     (h : StackInvariant m root initial q) : q.stackDepth ≤ m.stackBound := by
@@ -244,6 +251,7 @@ private theorem depth_bound {m root initial q} (cert : certifyModule m = true)
   apply (certifyModule_stack cert _ h.member h.inv.1 h.inv.2).1
   split
   · exact .call (by assumption)
+  · exact .tailTable (by assumption)
   · exact .here
 
 private theorem enter_preserves {m root initial q c a env name io args tailCall result}
@@ -303,6 +311,80 @@ private theorem enter_preserves {m root initial q c a env name io args tailCall 
         rw [finishTail_extend]
         exact ready_return cert (resumeOK t entry eff clean) ret
 
+private theorem enterTail_preserves {m root initial q a env idx scratch base defName targets io args}
+    (cert : certifyModule m = true) (h : StackInvariant m root initial q)
+    (ha : q.cur.cert.invs[q.active.pc]? = some a)
+    (hs : Satisfies q.cur.cert.maxRid q.cur.cert.globals q.active a env)
+    (ins : q.cur.prog[q.active.pc]? = some (.tailCallTable idx scratch base defName targets io args))
+    (bytes) :
+    let name := targets[(q.active.regs.get idx).toNat]?.getD defName
+    ∃ c e, m.procs.find? (·.name == name) = some c ∧ c.cert.invs[0]? = some e ∧
+      StackInvariant m root initial
+        (enterModule { q with active := dispatchState q.active scratch base } c
+          (regionMap (a.writeScalars scratch base) e c) true bytes) := by
+  intro name
+  have hp := h.inv.1
+  have checks := checkedProc cert h.member
+  have link := checks.2 _ hp
+  have hmem : name ∈ defName :: targets.toList := by
+    simp only [name]
+    cases hg : targets[(q.active.regs.get idx).toNat]? with
+    | none => simp
+    | some t =>
+      simp only [Option.getD_some, List.mem_cons]
+      exact Or.inr (Array.mem_toList_iff.mpr (Array.mem_of_getElem? hg))
+  cases h0 : q.cur.cert.invs[0]? with
+  | none => simp [checkLink, h0] at link
+  | some e0 =>
+    simp only [checkLink, ins, ha, h0, Bool.and_eq_true, beq_iff_eq, List.all_eq_true,
+      Bool.or_eq_true] at link
+    obtain ⟨⟨⟨⟨⟨⟨hsp0, hsc⟩, hba⟩, _⟩, hlive⟩, hglob⟩, hall⟩ := link
+    have hname := hall name hmem
+    cases find : m.procs.find? (·.name == name) with
+    | none => simp [find] at hname
+    | some c =>
+      simp only [find] at hname
+      have hc := List.mem_of_find?_eq_some find
+      have ⟨pos, shape⟩ := (checkedProc cert hc).1
+      cases he : c.cert.invs[0]? with
+      | none => simp [checkTailTarget, he] at hname
+      | some e =>
+        refine ⟨c, e, rfl, he, ?_⟩
+        have hwf : a.wf = true := by
+          have hck := List.all_eq_true.mp (Bool.and_eq_true_iff.mp checks.1.1).2 q.active.pc (List.mem_range.mpr hp)
+          rw [ins, ha] at hck
+          have hci := (Bool.and_eq_true_iff.mp hck).2
+          cases h1 : a.wf
+          · simp [checkInsn, ha, h1] at hci
+          · rfl
+        obtain ⟨env', hs'⟩ := dispatchState_satisfies scratch base hwf hs
+        have ht := hname
+        simp only [checkTailTarget, he, Bool.and_eq_true] at ht
+        obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, req⟩, sep⟩, avail⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := ht
+        have view := buildCalleeMem_frameView_of_sep (b := q.cur) (c := c) hs' sep avail
+        simp only [checkEntry, he, Bool.and_eq_true] at shape
+        simp only [certifyProgram, Bool.and_eq_true, decide_eq_true_eq] at pos
+        let a' := a.writeScalars scratch base
+        let s' := dispatchState q.active scratch base
+        let ρ := regionMap a' e c
+        have init : AtInvariant c (invoke s' (buildCalleeMem ρ s'.mem) bytes) :=
+          ⟨pos.1.1, e, _, he, transferEntry (s := s') shape.1 (checkRequires_sound hs' sep req)
+            (globalsAvailable_sound (b := q.cur) hs' avail) view⟩
+        have cost := (stackChecks cert h.member).2 _ hp
+        simp only [checkStackAt, ins, ha, Bool.and_eq_true, List.all_eq_true] at cost
+        have hcb := cost.2.2 name hmem
+        simp only [find, decide_eq_true_eq] at hcb
+        have bound : frameDepth q.frames + c.totalStackBound ≤ m.stackBound :=
+          Nat.le_trans (Nat.add_le_add_left hcb _) h.budget
+        refine ⟨hc, init, .start rfl, bound, ?_⟩
+        intro t entry eff clean
+        change Pending m root initial q.frames (finishTail (extendTail q.path q.cur s' ρ) t)
+        rw [finishTail_extend]
+        have hclean := tailReturn_clean checks.1.1 hp h0 ha hs ins he hsp0 hsc hba hlive hglob hname entry clean
+        have heff : MemEffect q.active.mem (resume q.cur s' ρ t).mem :=
+          writeBack_effect eff
+        exact h.cont _ rfl heff hclean
+
 private theorem stepModule_preserves {m root initial q} (cert : certifyModule m = true)
     (h : StackInvariant m root initial q) (bytes) :
     ResultInvariant m root initial (stepModule m q bytes) := by
@@ -310,13 +392,19 @@ private theorem stepModule_preserves {m root initial q} (cert : certifyModule m 
   split
   · rename_i name io args tailCall result ins
     split
-    · exact local_preserves cert h
+    · exact local_preserves cert h (by intro _ _ _ _ _ _ _ ht; rw [ins] at ht; cases ht)
     · rename_i c find
       obtain ⟨_, a, _, ha, hs⟩ := h.inv
       obtain ⟨e, he, ready⟩ := enter_preserves cert h ha hs ins find bytes
       rw [ha, he]
       exact ready
-  · exact local_preserves cert h
+  · rename_i idx sc ba defName targets io args ins
+    obtain ⟨_, a, _, ha, hs⟩ := h.inv
+    obtain ⟨c, e, find, he, ready⟩ := enterTail_preserves cert h ha hs ins bytes
+    simp only [find, ha, he]
+    exact ready
+  · rename_i hnot1 hnot2
+    exact local_preserves cert h (fun idx sc ba d ts io args ht => hnot2 idx sc ba d ts io args ht)
 
 theorem safe {m b s} (cert : certifyModule m = true) (member : b ∈ m.procs)
     (init : AtInvariant b s) (pc : s.pc = 0) (shared : Region → Bool) (n : Nat) :

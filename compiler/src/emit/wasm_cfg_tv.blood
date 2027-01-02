@@ -66,7 +66,7 @@ priv fn wasm_cfg_reason(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided
                 return (CFG_TV_WASM_SKIP_POOL_INDEX, "indexed pool field")
             }
             .Const { .. } | .UnOp { .. } | .BinOp { .. } | .ScalarBitOp { .. } | .Select { .. }
-            | .Cast { .. } | .Copy { .. } | .PoolTagCast { .. } | .Return { .. }
+            | .Cast { .. } | .Copy { .. } | .PoolTagCast { .. } | .Return { .. } | .TailCallTable { .. }
             | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. }
             | .LoadLayoutField { .. } | .StoreLayoutField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
             | .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
@@ -189,6 +189,7 @@ priv fn wasm_cfg_op(mut out: Vec<u8>, ctx: WasmProcCtx, op: mallow.ir.IrOp) fail
                 }
             }
         }
+        .TailCallTable { .. } => out.push(CFG_TV_OP_NOP)
         .GlobalAddr { dst, gid, .. } => {
             out.push(CFG_TV_OP_GLOBAL_ADDR)
             out.push_u32_le(dst.idx * 2)
@@ -263,13 +264,42 @@ priv fn wasm_cfg_proc(mut report: WasmCfgReport, ctx: WasmProcCtx, mi: u64, elid
         cfg_ids(mut out, wasm_cfg_project(pr, b.params, b.params.map { v => pr.vals[v.idx.to_u64()].ty.is_float() }))
         out.push_u32_le(b.op_len)
         let returned: Option<Option<mallow.ir.ValId>> = .None
+        let tail_table: Option<(u32, str, Vec<str>, Vec<mallow.ir.ValId>)> = .None
         for oi in b.op_start.to_u64()..(b.op_start + b.op_len).to_u64() {
             out.push_u32_le(ctx.op_ends[oi])
             let op = pr.ops[oi]
             wasm_cfg_op(mut out, ctx, op)?
             if op is .Return { value } { returned = .Some(value) }
+            if op is .TailCallTable { index, default_proc, targets, args, .. } {
+                tail_table = .Some((index.idx, default_proc.clone(), targets.clone(), args.clone()))
+            }
         }
-        if returned is .Some(ret) {
+        if tail_table is .Some((idx_v, def_p, tgts, targs)) {
+            let .Some(def_id) = ctx.proc_indices.get_cloned(def_p) else {
+                fail ElfEmitError { message: "wasm32 CFG-TV unknown tailcall default '$def_p'" }
+            }
+            let .Some(pi) = ctx.index.proc_by_name.get_cloned(def_p) else {
+                fail ElfEmitError { message: "wasm32 CFG-TV missing signature for '$def_p'" }
+            }
+            let sig = ctx.index.procs[pi]
+            let actuals = targs.map { a => mallow.ir.ValId { idx: ctx.roots.get_cloned(a.idx) ?? a.idx } }
+            require_encoding(actuals.len() == sig.params.len(), "wasm32 CFG-TV tailcall arity in '$def_p'")?
+            out.push(CFG_TV_EXIT_TAIL_CALL_TABLE)
+            out.push_u32_le(idx_v * 2)
+            out.push_u32_le(def_id)
+            out.push_u32_le(tgts.len().to_u32())
+            for t in tgts {
+                let .Some(tid) = ctx.proc_indices.get_cloned(t) else {
+                    fail ElfEmitError { message: "wasm32 CFG-TV unknown tailcall target '$t'" }
+                }
+                out.push_u32_le(tid)
+            }
+            cfg_ids(mut out, wasm_cfg_project(pr, actuals, sig.params.map { p => p.ty.is_float() }))
+            for p in sig.params {
+                out.push(wasm_cfg_type(p.ty))
+                if p.ty.is_fat_handle() { out.push(CFG_TV_TY_U32) }
+            }
+        } else if returned is .Some(ret) {
             if ret is .Some(v) {
                 out.push(CFG_TV_EXIT_VALUE)
                 out.push_u32_le(v.idx * 2)

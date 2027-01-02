@@ -178,6 +178,7 @@ def observe (s : WasmMachine) : CtEvent :=
   | some (.quot ..) => {pc, division := some (arg 1, arg 0)}
   | some (.divConst w _ k) => {pc, division := some (arg 0, (word w k).bits)}
   | some (.call k) => {pc, addresses := [k]}
+  | some (.returnCallIndirect _) => {pc, addresses := [arg 0]}
   | _ => {pc}
 
 def next (m : WasmModule) (s : WasmMachine) : Option WasmMachine :=

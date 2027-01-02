@@ -142,6 +142,11 @@ priv fn cfg_reason(pr: mallow.ir.IrProc) -> (u8, str) {
     }
     for op in pr.ops {
         match op {
+            .TailCallTable { args, .. } => {
+                if args.any({ v => cfg_vector(pr, v) }) {
+                    return (CFG_TV_SKIP_TYPE, "FP or SIMD table tailcall arguments")
+                }
+            }
             .Call { .. } | .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .PoolTagCast { .. }
             | .Cast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. } | .Return { .. } => {}
             .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
@@ -186,7 +191,7 @@ priv fn cfg_global(mut out: Vec<u8>, store: bool, d: u32, name: str, signed: boo
 priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp,
     scope: Option<ArmScope>, mi: u64) fails { ElfEmitError } {
     match op {
-        .Return { .. } | .CheckAssert { is_static: true, .. } | .SimdPure { .. }
+        .Return { .. } | .TailCallTable { .. } | .CheckAssert { is_static: true, .. } | .SimdPure { .. }
         | .MaskAlu { .. } | .SimdMaskOp { .. } => out.push(CFG_TV_OP_NOP)
         .SimdLoad { base, index, scale, disp, bytes, mask, mnemonic, .. }
         | .SimdStore { base, index, scale, disp, bytes, mask, mnemonic, .. } => {
@@ -535,6 +540,7 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
         out.push_u32_le(b.op_len)
         let end = (b.op_start + b.op_len).to_u64()
         let returned: Option<Option<mallow.ir.ValId>> = .None
+        let tail_table: Option<(u32, str, Vec<str>, Vec<mallow.ir.ValId>)> = .None
         for oi in b.op_start.to_u64()..end {
             out.push_u32_le(if oi + 1 < end { code.op_pc[oi+1] } else { code.exit_pc[bi] })
             let op = pr.ops[oi]
@@ -547,8 +553,22 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
             cfg_neon(mut out, pr, code, op)?
             cfg_op(mut out, idx, pr, op, scope, mi)?
             if op is .Return { value } { returned = .Some(value) }
+            if op is .TailCallTable { index, default_proc, targets, args, .. } {
+                tail_table = .Some((index.idx, default_proc.clone(), targets.clone(), args.clone()))
+            }
         }
-        if returned is .Some(ret) {
+        if tail_table is .Some((idx_v, def_p, tgts, targs)) {
+            out.push(CFG_TV_EXIT_TAIL_CALL_TABLE)
+            out.push_u32_le(idx_v * 2)
+            let def_name = if scope is .Some(sc) { sc.calls.get_cloned(def_p) ?? def_p.clone() } else { def_p.clone() }
+            cfg_name(mut out, def_name)
+            out.push_u32_le(tgts.len().to_u32())
+            for t in tgts {
+                let tname = if scope is .Some(sc) { sc.calls.get_cloned(t) ?? t.clone() } else { t.clone() }
+                cfg_name(mut out, tname)
+            }
+            cfg_ids(mut out, cfg_values(pr, targs, true))
+        } else if returned is .Some(ret) {
             if ret is .Some(v) && !cfg_vector(pr, v) {
                 out.push(CFG_TV_EXIT_VALUE)
                 out.push_u32_le(v.idx * 2)

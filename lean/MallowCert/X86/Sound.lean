@@ -335,23 +335,32 @@ private theorem fuel_regular_step (prog : Array Insn) (s : MachineState) (n : Na
         | split
   · simp [stepConcrete, hi, h, regularResult]
 
-private def credit (r : Reg) (p : Array Insn) (s : MachineState) : Nat :=
+def fuelCredit (r : Reg) (p : Array Insn) (s : MachineState) : Nat :=
   if s.pc < 2 then (s.regs.get r).toNat
-  else if p[s.pc]? = some .ret then 0 else (s.regs.get .rbp).toNat
+  else match p[s.pc]? with
+    | some .ret => 0
+    | some (.tailCallTable ..) => (s.regs.get r).toNat + 1
+    | _ => (s.regs.get .rbp).toNat
 
-private theorem credit_le {s : MachineState} {r p} (h : 2 ≤ s.pc) :
-    credit r p s ≤ (s.regs.get .rbp).toNat := by
-  simp only [credit, Nat.not_lt.mpr h, ↓reduceIte]
-  split <;> omega
+private theorem credit_le {s : MachineState} {r p} (h : 2 ≤ s.pc)
+    (nt : p[s.pc]?.any isTailCallTable = false) :
+    fuelCredit r p s ≤ (s.regs.get .rbp).toNat := by
+  simp only [fuelCredit, Nat.not_lt.mpr h, ↓reduceIte]
+  cases hi : p[s.pc]? with
+  | none => simp
+  | some ins =>
+    rw [hi] at nt
+    cases ins <;> simp [isTailCallTable] at nt ⊢ <;> omega
 
 private def fuelResult (r : Reg) (p : Array Insn) (s : MachineState) (i : Insn) : StepResult → Prop
   | .fault => True
   | .trap => False
   | .halted => i = .ret
-  | .next t => t.pc ∈ fuelSucc s.pc i ∧ credit r p t ≤ credit r p s ∧
-      (i = fuelSub → credit r p t < credit r p s)
+  | .next t => t.pc ∈ fuelSucc s.pc i ∧ fuelCredit r p t ≤ fuelCredit r p s ∧
+      (i = fuelSub → fuelCredit r p t < fuelCredit r p s)
 
 private theorem fuel_step {r p ranks s i a n g e calls}
+    (hr : [.rdi, .rsi, .rdx, .rcx, .r8, .r9].contains r = true)
     (hi : p[s.pc]? = some i) (hs : Satisfies n g s a e)
     (check : checkFuelAt r p ranks s.pc i a calls = true)
     (localOp : (calls && fuelCall i) = false) :
@@ -366,17 +375,18 @@ private theorem fuel_step {r p ranks s i a n g e calls}
       Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     split
     · trivial
-    simp [fuelResult, fuelSucc, fuelSub, credit, hpc]
+    simp [fuelResult, fuelSucc, fuelSub, fuelCredit, hpc]
   split at op
   · rename_i hpc
     have eq := of_decide_eq_true op
     subst i
+    have nt := (edges (s.pc + 1) (by simp [fuelSucc])).2.2.resolve_left (by intro h; cases h)
     simp only [stepConcrete, hi]
     by_cases ok : (Insn.movReg .w64 .rbp r).stackSafe = true
     · simp only [ok, Bool.not_true, Bool.false_eq_true, ↓reduceIte, show (Reg.rbp == Reg.rsp) = false by decide]
       refine ⟨List.mem_singleton_self _, ?_, by simp [fuelSub]⟩
-      apply Nat.le_trans (credit_le (by dsimp; omega))
-      simp [credit, hpc, RegFile.write, RegFile.set, writeBits]
+      apply Nat.le_trans (credit_le (by dsimp; omega) nt)
+      simp [fuelCredit, hpc, RegFile.write, RegFile.set, writeBits]
     · simp [ok, fuelResult]
   have hp : 2 ≤ s.pc := by omega
   split at op
@@ -391,16 +401,18 @@ private theorem fuel_step {r p ranks s i a n g e calls}
       simp only [evalAlu, readBits_w64, writeBits_w64, BitVec.toNat_sub_of_le ge]
       change _ - 1 < _
       omega
+    have nt := (edges (s.pc + 1) (by simp [fuelSucc, fuelSub])).2.2.resolve_left (by decide)
     simp only [stepConcrete, hi, fuelSub, Insn.stackSafe, show (Reg.rbp == Reg.rsp) = false by decide,
       Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     refine ⟨List.mem_singleton_self _, ?_⟩
-    suffices ∀ t : MachineState, 2 ≤ t.pc → (t.regs.get .rbp).toNat < (s.regs.get .rbp).toNat →
-        credit r p t ≤ credit r p s ∧ (fuelSub = fuelSub → credit r p t < credit r p s) by
-      apply this _ (by dsimp; omega)
+    suffices ∀ t : MachineState, 2 ≤ t.pc → p[t.pc]?.any isTailCallTable = false →
+        (t.regs.get .rbp).toNat < (s.regs.get .rbp).toNat →
+        fuelCredit r p t ≤ fuelCredit r p s ∧ (fuelSub = fuelSub → fuelCredit r p t < fuelCredit r p s) by
+      apply this _ (by dsimp; omega) nt
       exact lt
-    intro t ht hlt
-    have left := Nat.lt_of_le_of_lt (credit_le (r := r) (p := p) ht) hlt
-    simp [credit, Nat.not_lt.mpr hp, hi, fuelSub, Nat.not_lt.mpr ht] at left ⊢
+    intro t ht hnt hlt
+    have left := Nat.lt_of_le_of_lt (credit_le (r := r) (p := p) ht hnt) hlt
+    simp [fuelCredit, Nat.not_lt.mpr hp, hi, fuelSub, Nat.not_lt.mpr ht] at left ⊢
     exact ⟨Nat.le_of_lt left, left⟩
   split at op
   · subst i
@@ -409,17 +421,36 @@ private theorem fuel_step {r p ranks s i a n g e calls}
     · trivial
     split
     · trivial
-    simp [fuelResult, fuelSucc, fuelSub, credit, Nat.not_lt.mpr (show 2 ≤ s.pc + 1 by omega),
-      of_decide_eq_true op]
+    cases hnext : p[s.pc + 1]? with
+    | none => simp [hnext] at op
+    | some nxt =>
+      cases nxt <;> simp only [hnext, Bool.false_eq_true] at op <;> try contradiction
+      · simp only [Bool.and_eq_true] at op
+        have hslack := checkSlack_sound hs op.2
+        rw [← hs.regVals r, ← hs.regVals .rbp] at hslack
+        have hne : r ≠ .rbp := by
+          intro heq; subst heq; simp at hr
+        simp only [fuelResult, fuelSucc, fuelSub, fuelCredit, Nat.not_lt.mpr (show 2 ≤ s.pc + 1 by omega),
+          Nat.not_lt.mpr hp, hi, hnext, ↓reduceIte, RegFile.set, hne,
+          List.mem_singleton, true_and, reduceCtorEq, false_implies, and_true]
+        exact hslack
+      · simp [fuelResult, fuelSucc, fuelSub, fuelCredit, Nat.not_lt.mpr (show 2 ≤ s.pc + 1 by omega), hnext]
   rename_i ne restore
   have step := fuel_regular_step p s n i hi (by simpa [localOp] using op)
   cases h : stepConcrete p s n <;> rw [h] at step
   case next t =>
     obtain ⟨edge, eq⟩ := step
     have ht := (edges t.pc edge).1.resolve_left (Nat.not_lt.mpr hp)
+    have hnt := (edges t.pc edge).2.2.resolve_left restore
     have nr : i ≠ .ret := by intro h; simp [h, fuelSucc] at edge
-    refine ⟨edge, Nat.le_trans (credit_le ht) ?_, fun h => (ne h).elim⟩
-    simp [credit, Nat.not_lt.mpr hp, hi, eq, nr]
+    have ntt : ∀ a b c d ts io args, i ≠ .tailCallTable a b c d ts io args := by
+      intro a b c d ts io args h; simp [h, fuelSucc] at edge
+    refine ⟨edge, Nat.le_trans (credit_le ht hnt) ?_, fun h => (ne h).elim⟩
+    have hc : fuelCredit r p s = (s.regs.get .rbp).toNat := by
+      simp only [fuelCredit, Nat.not_lt.mpr hp, ↓reduceIte, hi]
+      cases i <;> first | rfl | exact (nr rfl).elim | exact (ntt _ _ _ _ _ _ _ rfl).elim
+    rw [hc, eq]
+    exact Nat.le_refl _
   all_goals exact step
 
 /-- `none` is the acyclic helper case. Only the bounded caller has a
@@ -431,12 +462,27 @@ def checkFuelBody (mode : Option Reg) (p : Array Insn) (invs : Array AbsState) :
 
 def localFuelSteps (mode : Option Reg) (p : Array Insn) (s : MachineState) : Nat :=
   let rank := (fuelRanks p mode.isSome).getD s.pc p.size
-  (match mode with | some r => credit r p s | none => 0) * p.size + (p.size - rank)
+  (match mode with | some r => fuelCredit r p s | none => 0) * p.size + (p.size - rank)
+
+def scaledFuelSteps (M scale : Nat) (mode : Option Reg) (p : Array Insn) (s : MachineState) : Nat :=
+  let rank := (fuelRanks p mode.isSome).getD s.pc p.size
+  (match mode with | some r => fuelCredit r p s | none => 0) * M + (p.size - rank) * scale
 
 theorem localFuelSteps_entry {mode p s} (pc : s.pc = 0) :
     localFuelSteps mode p s ≤
       ((match mode with | some r => (s.regs.get r).toNat | none => 0) + 1) * p.size := by
-  cases mode <;> simp [localFuelSteps, credit, pc, Nat.succ_mul]
+  cases mode <;> simp [localFuelSteps, fuelCredit, pc, Nat.succ_mul]
+
+theorem scaledFuelSteps_entry {M scale mode p s} (pc : s.pc = 0) (hM : p.size * scale ≤ M) :
+    scaledFuelSteps M scale mode p s ≤
+      (match mode with | some r => (s.regs.get r).toNat * M + M | none => p.size * scale) := by
+  cases mode with
+  | none =>
+    simp only [scaledFuelSteps, Nat.zero_mul, Nat.zero_add]
+    exact Nat.mul_le_mul_right scale (Nat.sub_le ..)
+  | some r =>
+    simp only [scaledFuelSteps, fuelCredit, pc, show (0 : Nat) < 2 by decide, ↓reduceIte]
+    exact Nat.add_le_add_left (Nat.le_trans (Nat.mul_le_mul_right scale (Nat.sub_le ..)) hM) _
 
 private theorem fuelAt {s : MachineState} {p invs i a r}
     (ok : checkFuelProgram r p invs true = true)
@@ -464,6 +510,27 @@ theorem localFuelSteps_pos {mode p invs s i a}
     exact Nat.add_pos_right _ (Nat.sub_pos_of_lt (of_decide_eq_true
       (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp chk).1).1))
 
+theorem scaledFuelSteps_pos {M scale mode p invs s i a}
+    (ok : checkFuelBody mode p invs = true)
+    (hi : p[s.pc]? = some i) (ha : invs[s.pc]? = some a) :
+    scale ≤ scaledFuelSteps M scale mode p s := by
+  cases mode with
+  | none =>
+    have hlt := (acyclicAt ok hi).1.2
+    dsimp only at hlt
+    simp only [scaledFuelSteps, Option.isSome_none, Nat.zero_mul, Nat.zero_add]
+    have h1 : 1 ≤ p.size - (fuelRanks p false).getD s.pc p.size := by omega
+    simpa using Nat.mul_le_mul_right scale h1
+  | some r =>
+    have chk := fuelAt (s := s) ok hi ha
+    have hlt := of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp chk).1).1
+    dsimp only at hlt
+    simp only [scaledFuelSteps, Option.isSome_some]
+    have h1 : 1 ≤ p.size - (fuelRanks p true).getD s.pc p.size := by omega
+    have h2 : scale ≤ (p.size - (fuelRanks p true).getD s.pc p.size) * scale := by
+      simpa using Nat.mul_le_mul_right scale h1
+    omega
+
 private def acyclicResult (pc : Nat) (i : Insn) : StepResult → Prop
   | .fault | .halted => True
   | .trap => False
@@ -488,14 +555,17 @@ private theorem acyclic_step {p : Array Insn} {s : MachineState} {i n}
         | solve | simp [acyclicResult, fuelSucc]
         | split
 
-theorem localFuelSteps_step {mode p invs s i a n g e}
+theorem scaledFuelSteps_step {M scale mode p invs s i a n g e}
+    (hscale : 0 < scale) (hM : p.size * scale ≤ M)
     (ok : checkFuelBody mode p invs = true)
     (hi : p[s.pc]? = some i) (ha : invs[s.pc]? = some a) (hs : Satisfies n g s a e)
-    (localOp : ∀ name io args tailCall result, i ≠ .callSafe name io args tailCall result) :
+    (localOp : ∀ name io args tailCall result, i ≠ .callSafe name io args tailCall result)
+    (noTail : ∀ idx sc ba d ts io args, i ≠ .tailCallTable idx sc ba d ts io args) :
     match stepConcrete p s n with
     | .fault | .halted => True
     | .trap => False
-    | .next t => localFuelSteps mode p t < localFuelSteps mode p s := by
+    | .next t => scaledFuelSteps M scale mode p t + scale ≤ scaledFuelSteps M scale mode p s ∨
+        scaledFuelSteps M scale mode p t < scaledFuelSteps M scale mode p s := by
   cases mode with
   | none =>
     have chk := acyclicAt ok hi
@@ -505,54 +575,76 @@ theorem localFuelSteps_step {mode p invs s i a n g e}
       have edge := chk.2 t.pc step
       have bound := chk.1.2
       dsimp only at edge bound
-      simp only [localFuelSteps, Option.isSome_none, Nat.zero_mul, Nat.zero_add]
-      omega
+      simp only [scaledFuelSteps, Option.isSome_none, Nat.zero_mul, Nat.zero_add]
+      left
+      have hle : p.size - (fuelRanks p false).getD t.pc p.size + 1 ≤ p.size - (fuelRanks p false).getD s.pc p.size := by omega
+      have hmul := Nat.mul_le_mul_right scale hle
+      rw [Nat.add_mul, Nat.one_mul] at hmul
+      exact hmul
   | some r =>
     have chk := fuelAt (s := s) ok hi ha
-    have step := fuel_step hi hs chk (by
-      cases i <;> first | rfl | exact (localOp _ _ _ _ _ rfl).elim)
+    have hr := (Bool.and_eq_true_iff.mp ok).1
+    have step := fuel_step hr hi hs chk (by
+      cases i <;> first | rfl | exact (localOp _ _ _ _ _ rfl).elim | exact (noTail _ _ _ _ _ _ _ rfl).elim)
     cases h : stepConcrete p s n <;> rw [h] at step
     case next t =>
       obtain ⟨edge, le, sub⟩ := step
       have bound := of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp chk).1).1
-      have ord := (of_decide_eq_true (List.all_eq_true.mp (Bool.and_eq_true_iff.mp chk).2 t.pc edge)).2
-      simp only [localFuelSteps, Option.isSome_some]
+      have ord := (of_decide_eq_true (List.all_eq_true.mp (Bool.and_eq_true_iff.mp chk).2 t.pc edge)).2.1
+      simp only [scaledFuelSteps, Option.isSome_some]
       dsimp only at ord bound
       rcases ord with debit | lt
-      · have drop := Nat.mul_le_mul_right p.size (sub debit)
+      · right
+        have drop := Nat.mul_le_mul_right M (sub debit)
         rw [Nat.succ_mul] at drop
+        have hrem : (p.size - (fuelRanks p true).getD t.pc p.size) * scale ≤ M :=
+          Nat.le_trans (Nat.mul_le_mul_right scale (Nat.sub_le ..)) hM
+        have hpos : 0 < (p.size - (fuelRanks p true).getD s.pc p.size) * scale :=
+          Nat.mul_pos (by omega) hscale
         omega
-      · have mono := Nat.mul_le_mul_right p.size le
+      · left
+        have mono := Nat.mul_le_mul_right M le
+        have hle : p.size - (fuelRanks p true).getD t.pc p.size + 1 ≤ p.size - (fuelRanks p true).getD s.pc p.size := by omega
+        have hmul := Nat.mul_le_mul_right scale hle
+        rw [Nat.add_mul, Nat.one_mul] at hmul
         omega
     all_goals first | trivial | exact step
 
 /-- A call spends one local instruction once the actual callee returns.
     No property of caller-saved registers or the call oracle is needed. -/
-theorem localFuelSteps_resume {mode p invs s a name io args tailCall result t}
+theorem scaledFuelSteps_resume {M scale mode p invs s a name io args tailCall result t}
     (ok : checkFuelBody mode p invs = true)
     (hi : p[s.pc]? = some (.callSafe name io args tailCall result)) (ha : invs[s.pc]? = some a)
     (pc : t.pc = s.pc + 1) (saved : t.regs.get .rbp = s.regs.get .rbp) :
-    localFuelSteps mode p t < localFuelSteps mode p s := by
+    scaledFuelSteps M scale mode p t + scale ≤ scaledFuelSteps M scale mode p s := by
   cases mode with
   | none =>
     have chk := acyclicAt ok hi
     have edge := chk.2 t.pc (by simp [fuelSucc, pc])
     have bound := chk.1.2
     dsimp only at edge bound
-    simp only [localFuelSteps, Option.isSome_none, Nat.zero_mul, Nat.zero_add]
-    omega
+    simp only [scaledFuelSteps, Option.isSome_none, Nat.zero_mul, Nat.zero_add]
+    have hle : p.size - (fuelRanks p false).getD t.pc p.size + 1 ≤ p.size - (fuelRanks p false).getD s.pc p.size := by omega
+    have hmul := Nat.mul_le_mul_right scale hle
+    rw [Nat.add_mul, Nat.one_mul] at hmul
+    exact hmul
   | some r =>
     have chk := fuelAt (s := s) ok hi ha
     simp only [checkFuelAt, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, fuelSucc,
       List.mem_singleton, beq_iff_eq, fuelSub, reduceCtorEq, false_or] at chk
     obtain ⟨⟨bound, op⟩, edges⟩ := chk
     have hp : 2 ≤ s.pc := by split at op <;> simp_all <;> omega
-    have edge := (edges t.pc pc).2
-    have le : credit r p t ≤ credit r p s := by
-      apply Nat.le_trans (credit_le (by omega))
-      simp [credit, Nat.not_lt.mpr hp, hi, saved]
-    have mono := Nat.mul_le_mul_right p.size le
-    simp only [localFuelSteps, Option.isSome_some]
+    have he := edges t.pc pc
+    have edge := he.2.1
+    have hnt := he.2.2
+    have le : fuelCredit r p t ≤ fuelCredit r p s := by
+      apply Nat.le_trans (credit_le (by omega) hnt)
+      simp [fuelCredit, Nat.not_lt.mpr hp, hi, saved]
+    have mono := Nat.mul_le_mul_right M le
+    simp only [scaledFuelSteps, Option.isSome_some]
+    have hle : p.size - (fuelRanks p true).getD t.pc p.size + 1 ≤ p.size - (fuelRanks p true).getD s.pc p.size := by omega
+    have hmul := Nat.mul_le_mul_right scale hle
+    rw [Nat.add_mul, Nat.one_mul] at hmul
     omega
 
 /-- Counts the RET itself. Neither a fault nor a trap has a constructor. -/
@@ -573,9 +665,10 @@ theorem bounded_fuel_terminates (code : Array Insn) (cert : Certificate) (fuelRe
     ReturnsWithin code cert.maxRid (((s.regs.get fuelReg).toNat + 1) * code.size) s := by
   let rank := fun pc => (fuelRanks code).getD pc code.size
   have checked := List.all_eq_true.mp (Bool.and_eq_true_iff.mp bounded).2
+  have hfr := (Bool.and_eq_true_iff.mp bounded).1
   have go : ∀ k t, t.pc < code.size →
       (∃ a env, cert.invs[t.pc]? = some a ∧ Satisfies cert.maxRid cert.globals t a env) →
-      credit fuelReg code t * code.size + (code.size - rank t.pc) ≤ k →
+      fuelCredit fuelReg code t * code.size + (code.size - rank t.pc) ≤ k →
       ReturnsWithin code cert.maxRid k t := by
     intro k
     induction k with
@@ -591,7 +684,7 @@ theorem bounded_fuel_terminates (code : Array Insn) (cert : Certificate) (fuelRe
       have hi := Array.getElem?_eq_getElem hp
       have chk := checked _ (List.mem_range.mpr hp)
       rw [hi, ha] at chk
-      have action := fuel_step hi hs chk rfl
+      have action := fuel_step hfr hi hs chk rfl
       have step := step_preserves_certified code cert safe t hp env ⟨a, ha, hs⟩
       cases h : stepConcrete code t cert.maxRid <;> rw [h] at step action
       case fault => exact False.elim step
@@ -603,7 +696,7 @@ theorem bounded_fuel_terminates (code : Array Insn) (cert : Certificate) (fuelRe
         have bound : rank t.pc < code.size := of_decide_eq_true
           (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp chk).1).1
         have ord : code[t.pc] = fuelSub ∨ rank t.pc < rank u.pc :=
-          (of_decide_eq_true (List.all_eq_true.mp (Bool.and_eq_true_iff.mp chk).2 u.pc edge)).2
+          (of_decide_eq_true (List.all_eq_true.mp (Bool.and_eq_true_iff.mp chk).2 u.pc edge)).2.1
         rcases ord with debit | lt
         · have drop := Nat.mul_le_mul_right code.size (sub debit)
           rw [Nat.succ_mul] at drop
@@ -613,7 +706,7 @@ theorem bounded_fuel_terminates (code : Array Insn) (cert : Certificate) (fuelRe
   have pos : 0 < code.size := of_decide_eq_true
     (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp safe).1).1
   apply go _ s (by omega) (by rw [pc]; exact entry)
-  simp only [credit, pc, show 0 < 2 by decide, ↓reduceIte, Nat.succ_mul]
+  simp only [fuelCredit, pc, show 0 < 2 by decide, ↓reduceIte, Nat.succ_mul]
   omega
 
 end MallowCert

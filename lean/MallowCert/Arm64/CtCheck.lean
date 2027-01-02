@@ -13,7 +13,10 @@ def successors (p : Arm64Policy) (code : Array Arm64Insn) (pc : Nat) (a : Flow) 
   match i with
   | .ret => guard (zeroizeSpills a); return []
   | .brk _ => return []
-  | .b k => return [← jump k.toInt]
+  | .b k =>
+    let (dst, a') ← jump k.toInt
+    guard (p.targets.isEmpty || dst != p.start)
+    return [(dst, a')]
   | .bCond _ k | .cbz _ _ k | .cbnz _ _ k => return [← jump k.toInt,(pc+1,a)]
   | .tb _ _ _ k | .tbnz63 _ k => return [← jump k.toInt,(pc+1,a)]
   | .br n =>

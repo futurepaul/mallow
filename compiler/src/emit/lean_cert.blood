@@ -147,6 +147,22 @@ pub fn serialize_lean_cert(
                 calls_import = true
                 if seen_ext_imp.insert(name.clone()) { extern_imports.push((name.clone(), is_io)) }
                 tot = std.num.max(tot, pr.local_stack_bytes + 8)
+            } else if ins is .TailCallTable { default_callee, targets, io: is_io, .. } {
+                if is_io { tr = true }
+                let .Some(dname) = pr.callee_symbols.get_view(default_callee.to_u64()) else {
+                    return .Err(CertError { message: "proc '${pr.name}': unknown tail-table default callee ID $default_callee" })
+                }
+                if !local_safe.contains(dname) {
+                    return .Err(CertError { message: "proc '${pr.name}': tail-table default '$dname' is not a local safe procedure" })
+                }
+                for tid in targets {
+                    let .Some(tname) = pr.callee_symbols.get_view(tid.to_u64()) else {
+                        return .Err(CertError { message: "proc '${pr.name}': unknown tail-table callee ID $tid" })
+                    }
+                    if !local_safe.contains(tname) {
+                        return .Err(CertError { message: "proc '${pr.name}': tail-table target '$tname' is not a local safe procedure" })
+                    }
+                }
             }
         }
         proc_transfers.insert(pr.name.clone(), tr)
@@ -161,33 +177,45 @@ pub fn serialize_lean_cert(
         }
         proc_globals_map.insert(pr.name.clone(), gids)
     }
-    // Fixed-point propagate `transfers`, `total_stack_bytes`, and `used_globals` across internal calls
+    // Fixed-point propagate `transfers`, `total_stack_bytes`, and `used_globals` across internal calls.
+    // Tail calls reuse the caller frame (`spDelta == 0`) so they take `max`, never adding `local + 8`.
     for _ in 0..xm.procs.len() + 1 {
         let changed = false
         for pr in xm.procs {
-            if pr.body is .Unsafe { .. } { continue }
+            let .Safe(insns) = pr.body else { continue }
             let tr = proc_transfers.get_cloned(pr.name) ?? false
             let tot = proc_total_stack.get_cloned(pr.name) ?? pr.total_stack_bytes
             let gids = proc_globals_map.get_cloned(pr.name) ?? []
-            for name in pr.callee_symbols {
-                if proc_transfers.get_cloned(name) is .Some(ctr) {
-                    if ctr && !tr {
-                        tr = true
-                        changed = true
+            for ins in insns {
+                if ins is .CallSafe { callee, tail_call, .. } {
+                    let name = pr.callee_symbols[callee.to_u64()]
+                    if proc_transfers.get_cloned(name) is .Some(ctr) && ctr && !tr {
+                        tr = true; changed = true
                     }
-                }
-                if proc_total_stack.get_cloned(name) is .Some(ctot) {
-                    let need = pr.local_stack_bytes + 8 + ctot
-                    if need > tot {
-                        tot = need
-                        changed = true
+                    if proc_total_stack.get_cloned(name) is .Some(ctot) {
+                        let need = if tail_call { ctot } else { pr.local_stack_bytes + 8 + ctot }
+                        if need > tot { tot = need; changed = true }
                     }
-                }
-                if proc_globals_map.get_cloned(name) is .Some(cgids) {
-                    for cg in cgids {
-                        if !gids.contains(cg) {
-                            gids.push(cg)
-                            changed = true
+                    if proc_globals_map.get_cloned(name) is .Some(cgids) {
+                        for cg in cgids {
+                            if !gids.contains(cg) { gids.push(cg); changed = true }
+                        }
+                    }
+                } else if ins is .TailCallTable { default_callee, targets, .. } {
+                    let all_ids: Vec<u32> = [default_callee]
+                    for tid in targets { all_ids.push(tid) }
+                    for cid in all_ids {
+                        let name = pr.callee_symbols[cid.to_u64()]
+                        if proc_transfers.get_cloned(name) is .Some(ctr) && ctr && !tr {
+                            tr = true; changed = true
+                        }
+                        if proc_total_stack.get_cloned(name) is .Some(ctot) && ctot > tot {
+                            tot = ctot; changed = true
+                        }
+                        if proc_globals_map.get_cloned(name) is .Some(cgids) {
+                            for cg in cgids {
+                                if !gids.contains(cg) { gids.push(cg); changed = true }
+                            }
                         }
                     }
                 }

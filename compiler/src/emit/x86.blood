@@ -191,6 +191,8 @@ priv struct X86ProcBuilder {
     lazy_cond_vals: Set<u32>
     store_only_cast: Vec<bool>
     slice_idx_fold: Vec<Option<(u32, u64)>>
+    fuel_reg: Option<mallow.isa.MachReg> = .None
+    fuel_exhausted: Vec<u64> = []
 }
 
 /// Lower a verified `IrModule` (`x86_64`) into structured `X86Module` for GAS & Lean cert.
@@ -235,35 +237,74 @@ pub fn lower_to_x86(
         procs.push(move xp)
     }
 
-    // Propagate exact post-regalloc local + spill + outgoing-arg stack depths across calls (P2-10)
+    // Propagate exact post-regalloc local + spill + outgoing-arg stack depths across calls (P2-10).
+    // Tail-call edges reuse the caller frame (`spDelta == 0`) so they take `max`, never adding `+ 8`!
     let proc_idx: Map<str, u64> = Map.new()
     for i in 0..procs.len() {
         proc_idx.insert(procs[i].name.clone(), i)
     }
+    let non_tail_edges: Vec<Vec<u64>> = []
+    let tail_edges: Vec<Vec<u64>> = []
     for i in 0..procs.len() {
         let tot = procs[i].total_stack_bytes
         if procs[i].local_stack_bytes > tot {
             tot = procs[i].local_stack_bytes
         }
-        for name in procs[i].callee_symbols {
-            if !proc_idx.contains(name) {
-                let need = procs[i].local_stack_bytes + 8
-                if need > tot { tot = need }
+        let nts: Vec<u64> = []
+        let ts: Vec<u64> = []
+        if procs[i].body is .Safe(insns) {
+            for ins in insns {
+                if ins is .CallSafe { callee, tail_call, .. } {
+                    let name = procs[i].callee_symbols[callee.to_u64()]
+                    if proc_idx.get_cloned(name) is .Some(ci) {
+                        if tail_call {
+                            if !ts.contains(ci) { ts.push(ci) }
+                        } else {
+                            if !nts.contains(ci) { nts.push(ci) }
+                        }
+                    } else {
+                        let need = procs[i].local_stack_bytes + 8
+                        if need > tot { tot = need }
+                    }
+                } else if ins is .TailCallTable { default_callee, targets, .. } {
+                    let dname = procs[i].callee_symbols[default_callee.to_u64()]
+                    if proc_idx.get_cloned(dname) is .Some(ci) && !ts.contains(ci) { ts.push(ci) }
+                    for tid in targets {
+                        let tname = procs[i].callee_symbols[tid.to_u64()]
+                        if proc_idx.get_cloned(tname) is .Some(ci) && !ts.contains(ci) { ts.push(ci) }
+                    }
+                }
+            }
+        } else {
+            for name in procs[i].callee_symbols {
+                if proc_idx.get_cloned(name) is .Some(ci) {
+                    if !nts.contains(ci) { nts.push(ci) }
+                } else {
+                    let need = procs[i].local_stack_bytes + 8
+                    if need > tot { tot = need }
+                }
             }
         }
+        non_tail_edges.push(move nts)
+        tail_edges.push(move ts)
         procs[i].total_stack_bytes = tot
     }
     for _ in 0..(procs.len() + 1) {
         let changed = false
         for i in 0..procs.len() {
             let tot = procs[i].total_stack_bytes
-            for name in procs[i].callee_symbols {
-                if proc_idx.get_cloned(name) is .Some(ci) {
-                    let need = procs[i].local_stack_bytes + 8 + procs[ci].total_stack_bytes
-                    if need > tot {
-                        tot = need
-                        changed = true
-                    }
+            for ci in non_tail_edges[i] {
+                let need = procs[i].local_stack_bytes + 8 + procs[ci].total_stack_bytes
+                if need > tot {
+                    tot = need
+                    changed = true
+                }
+            }
+            for ci in tail_edges[i] {
+                let need = procs[ci].total_stack_bytes
+                if need > tot {
+                    tot = need
+                    changed = true
                 }
             }
             procs[i].total_stack_bytes = tot
@@ -868,6 +909,9 @@ priv fn lower_proc_x86(
         if op is .Call { callee, args, .. } && !is_inline_math(idx, callee) {
             for arg in args { let _ = call_inputs.insert(arg.idx) }
         }
+        if op is .TailCallTable { args, .. } {
+            for arg in args { let _ = call_inputs.insert(arg.idx) }
+        }
         if op is .BinOp { op: .Sub, lhs, .. } { let _ = sub_lhs.insert(lhs.idx) }
         if op is .BinOp { op: .Shl | .Shr, rhs, .. } { let _ = shift_inputs.insert(rhs.idx) }
         if op is .BinOp { op: .Lt | .Le | .Gt | .Ge, lhs, rhs, .. } {
@@ -1237,6 +1281,7 @@ priv fn lower_proc_x86(
     b.frame_bytes = frame_bytes
     b.has_stack_args = has_stack_args
     b.vectors.args = vec_args
+    if fuel is .Some(fi) { b.fuel_reg = mallow.isa.sysv_arg_reg(fi) }
 
     // Guards read the incoming ABI before even a private push or spill.
     let req_fail_jumps: Vec<u64> = []
@@ -1398,6 +1443,7 @@ priv fn lower_proc_x86(
         }
     }
 
+    for e in b.fuel_exhausted { exhausted.push(e) }
     if !exhausted.is_empty() {
         let exit_pc = b.insns.len().to_u32()
         patch_jcc_list(mut b, exhausted, exit_pc)
@@ -1579,7 +1625,7 @@ priv fn fold_zero_idioms(mut insns: Vec<mallow.isa.MachInsn>) {
     while pc > 0 {
         pc -= 1
         match insns[pc] {
-            .Jmp { .. } | .Jcc { .. } | .JmpTable { .. } | .CmovReg { .. } => live = true
+            .Jmp { .. } | .Jcc { .. } | .JmpTable { .. } | .TailCallTable { .. } | .CmovReg { .. } => live = true
             .CmpImm { w, lhs, imm: 0 } => {
                 insns[pc] = .TestReg { w, lhs, rhs: lhs }
                 live = false
@@ -1900,7 +1946,7 @@ priv fn store_reg_to_home(mut b: X86ProcBuilder, src: mallow.isa.MachReg, home: 
     }
 }
 
-priv fn emit_epilogue_and_ret(mut b: X86ProcBuilder) {
+priv fn emit_epilogue(mut b: X86ProcBuilder) {
     // Private allocator slots can hold confidential words. Declared slots
     // and outgoing arguments remain subject to their own CT checks.
     if b.wipe_spills is .Some((start, end)) {
@@ -1920,6 +1966,10 @@ priv fn emit_epilogue_and_ret(mut b: X86ProcBuilder) {
         i -= 1
         b.insns.push(.StackLoad { reg: b.saved_regs[i], disp: 0, is_pop: true })
     }
+}
+
+priv fn emit_epilogue_and_ret(mut b: X86ProcBuilder) {
+    emit_epilogue(mut b)
     b.insns.push(.Ret)
 }
 
@@ -2332,6 +2382,15 @@ priv fn emit_cmp_pair(mut b: X86ProcBuilder, lhs: u32, rhs: u32) {
     b.insns.push(.CmpReg { w: .W64, lhs: lr, rhs: rr })
 }
 
+priv fn intern_callee(mut b: X86ProcBuilder, name: str) -> u32 {
+    for i in 0..b.callee_symbols.len() {
+        if b.callee_symbols[i] == name { return i.to_u32() }
+    }
+    let id = b.callee_symbols.len().to_u32()
+    b.callee_symbols.push(name.clone())
+    id
+}
+
 priv fn emit_call(mut b: X86ProcBuilder, name: str, io: bool, move args: Vec<mallow.isa.MachCallArg>, stack: bool) {
     if b.recording {
         b.gp.flow.op(true)
@@ -2339,13 +2398,7 @@ priv fn emit_call(mut b: X86ProcBuilder, name: str, io: bool, move args: Vec<mal
         b.vectors.flow.op(true)
         return
     }
-    let callee = for i in 0..b.callee_symbols.len() {
-        if b.callee_symbols[i] == name { break i.to_u32() }
-    } else {
-        let id = b.callee_symbols.len().to_u32()
-        b.callee_symbols.push(name.clone())
-        id
-    }
+    let callee = intern_callee(mut b, name)
     if stack { let _ = b.stack_callees.insert(callee) }
     b.insns.push(.CallSafe { callee, io, args, tail_call: false })
 }
@@ -3638,6 +3691,84 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             }
             emit_epilogue_and_ret(mut b)
         }
+        .TailCallTable { index, default_proc, targets, args, .. } => {
+            let def_sig_idx = b.index.proc_by_name.get_cloned(default_proc)
+            let callee_is_io = if def_sig_idx is .Some(pi) { b.index.procs[pi].kind is .Io } else { false }
+            let locations = mallow.ir.abi_place_params(.SysvX64, sysv_call_shapes(b.pr, args))
+            let call_args: Vec<mallow.isa.MachCallArg> = []
+            let arg_moves: Vec<(ValHome, ValHome)> = []
+            let stack_stores: Vec<(ValHome, i64)> = []
+            for ai in 0..args.len() {
+                let a = args[ai]
+                let ah = b.homes[a.idx.to_u64()]
+                let aty = b.pr.vals[a.idx.to_u64()].ty
+                let param_ty = if def_sig_idx is .Some(pi) && ai < b.index.procs[pi].params.len() {
+                    b.index.procs[pi].params[ai].ty
+                } else {
+                    aty
+                }
+                let loc = locations[ai]
+                let primary = place_call_word(loc.primary, ah.primary, mut arg_moves, mut stack_stores)?
+                if loc.aux is .Some(aux) {
+                    let .Some(length) = ah.aux else { fail X86LowerError { message: "missing handle length" } }
+                    let secondary = place_call_word(aux, length, mut arg_moves, mut stack_stores)?
+                    if primary is .Some(r0) {
+                        let (esz, wr) = slice_spec(b.index, param_ty)? ?? (1, false)
+                        if esz == 0 { call_args.push(.Ptr { reg: r0, min_bytes: 0, writable: wr }) }
+                        else if secondary is .Some(r1) {
+                            call_args.push(.Slice { ptr_reg: r0, len_reg: r1, elem_size: esz, writable: wr })
+                        }
+                    }
+                } else if primary is .Some(r0) {
+                    if param_ty is .Ptr { target_name, is_mut, is_bare: false } {
+                        let mb = x86_pointee_size(b.index, target_name)?
+                        call_args.push(.Ptr { reg: r0, min_bytes: mb, writable: is_mut })
+                    } else {
+                        call_args.push(.Scalar)
+                    }
+                }
+            }
+            if !stack_stores.is_empty() {
+                fail X86LowerError { message: "table tailcall does not support stack arguments" }
+            }
+            if !b.recording && b.fuel_reg is .Some(r_fuel) {
+                b.insns.push(.CmpImm { w: .W64, lhs: .Rbp, imm: 0 })
+                b.fuel_exhausted.push(b.insns.len())
+                b.insns.push(.Jcc { cond: .Eq, target_pc: 0 })
+                arg_moves = arg_moves.filter { m => !(m.1 is .Reg(dr) && dr == r_fuel) }
+            }
+            let has_xmm_dst = arg_moves.any { m => m.1 is .Xmm(_) }
+            let idx_home = b.homes[index.idx.to_u64()].primary
+            if has_xmm_dst {
+                load_home_into(mut b, idx_home, .R11)
+                emit_parallel_moves(mut b, move arg_moves)
+                if !b.recording && b.fuel_reg is .Some(r_fuel) {
+                    b.insns.push(.MovReg { w: .W64, dst: r_fuel, src: .Rbp })
+                    b.insns.push(.AluImm { op: .Sub, w: .W64, dst: r_fuel, imm: 1 })
+                }
+                if !b.recording {
+                    b.insns.push(.MovReg { w: .W64, dst: .Rax, src: .R11 })
+                }
+            } else {
+                load_home_into(mut b, idx_home, .Rax)
+                emit_parallel_moves(mut b, move arg_moves)
+                if !b.recording && b.fuel_reg is .Some(r_fuel) {
+                    b.insns.push(.MovReg { w: .W64, dst: r_fuel, src: .Rbp })
+                    b.insns.push(.AluImm { op: .Sub, w: .W64, dst: r_fuel, imm: 1 })
+                }
+            }
+            if !b.recording {
+                emit_epilogue(mut b)
+                let def_id = intern_callee(mut b, default_proc)
+                let tgt_ids: Vec<u32> = Vec.with_capacity(targets.len())
+                for t in targets { tgt_ids.push(intern_callee(mut b, t)) }
+                b.insns.push(.TailCallTable {
+                    idx: .Rax, scratch: .R10, base: .R11,
+                    default_callee: def_id, targets: move tgt_ids,
+                    io: callee_is_io, args: move call_args
+                })
+            }
+        }
         .VecLoad4 { .. } | .VecStore4 { .. } | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier => {
             fail X86LowerError { message: "GPU instruction in x86 procedure" }
         }
@@ -4457,6 +4588,13 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64, globals:
         .JmpTable { idx, scratch, base, default_pc, targets } => {
             let out = "cmp ${idx.name64()}, ${targets.len()}\n  jae ${gas_label(pr, default_pc)}\n  lea ${base.name64()}, [rip + .Ljt]\n  movsxd ${scratch.name64()}, dword ptr [${base.name64()} + ${idx.name64()}*4]\n  add ${base.name64()}, ${scratch.name64()}\n  jmp ${base.name64()}\n.Ljt:"
             for t in targets { out.push("\n  .long ${gas_label(pr, t)} - .Ljt") }
+            out
+        }
+        .TailCallTable { idx, scratch, base, default_callee, targets, .. } => {
+            let def_name = pr.callee_symbols[default_callee.to_u64()]
+            let lbl = ".Ltt_${pr.name}_${pc}"
+            let out = "cmp ${idx.name64()}, ${targets.len()}\n  jae $def_name\n  lea ${base.name64()}, [rip + $lbl]\n  movsxd ${scratch.name64()}, dword ptr [${base.name64()} + ${idx.name64()}*4]\n  add ${base.name64()}, ${scratch.name64()}\n  jmp ${base.name64()}\n$lbl:"
+            for t in targets { out.push("\n  .long ${pr.callee_symbols[t.to_u64()]} - $lbl") }
             out
         }
         .StackStore { reg, disp, is_push } => {

@@ -7,13 +7,13 @@ open Core.CfgTv
 def scalar (op : Bin) (localId : Nat) :=
   let f : Func := ⟨⟨[.i32,.i32],some .i32⟩,[],[.get 0,.get localId,.bin .w32 op,.ret,.end]⟩
   let ir : Proc := ⟨[0,1],#[⟨[],[.binop 2 (.bin .w32 .add) 0 1],.ret (some 2)⟩]⟩
-  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir ⟨0,5,#[⟨0,abi ir.params⟩],#[]⟩
+  checkWasmCfgTv ⟨1,[f],[],[],[]⟩ f ir ⟨0,5,#[⟨0,abi ir.params⟩],#[]⟩
 
 def memory (store : Nat) :=
   let f : Func := ⟨⟨[.i32,.i32],none⟩,[],
     [.get 0,.get store,.mem .store32 0 none,.ret,.end]⟩
   let ir : Proc := ⟨[0,1],#[⟨[],[.const 2 0,.store 4 0 2 0 0 1],.ret none⟩]⟩
-  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir ⟨0,5,#[⟨0,abi ir.params⟩],#[]⟩
+  checkWasmCfgTv ⟨1,[f],[],[],[]⟩ f ir ⟨0,5,#[⟨0,abi ir.params⟩],#[]⟩
 
 -- A float load and calculation flow through a tee to a store. The same
 -- procedure returns an independent integer expression.
@@ -24,7 +24,7 @@ def doubles (off : Nat) (op : Bin) :=
   let ir : Proc := ⟨[0,1],#[⟨[],[.const 2 0,.load 3 8 false 0 2 0 0,
     .binop 4 (.fp .w64 .add) 3 2,.store 8 0 2 0 0 4,
     .binop 5 (.bin .w32 .add) 0 1],.ret (some 5)⟩]⟩
-  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir ⟨0,f.code.length,#[⟨0,abi ir.params⟩],#[]⟩
+  checkWasmCfgTv ⟨1,[f],[],[],[]⟩ f ir ⟨0,f.code.length,#[⟨0,abi ir.params⟩],#[]⟩
 
 def floatBranch (cmp : FBin) :=
   let f : Func := ⟨⟨[.f32,.i32,.i32],some .i32⟩,[],
@@ -32,7 +32,7 @@ def floatBranch (cmp : FBin) :=
   let ir : Proc := ⟨[0,1,2],#[
     ⟨[],[.const 3 0,.binop 4 (.fp .w32 .lt) 0 3],.condBr 4 ⟨1,[]⟩ ⟨2,[]⟩⟩,
     ⟨[],[],.ret (some 1)⟩,⟨[],[],.ret (some 2)⟩]⟩
-  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir
+  checkWasmCfgTv ⟨1,[f],[],[],[]⟩ f ir
     ⟨0,f.code.length,#[⟨0,abi ir.params⟩,⟨4,[(1,.reg 1)]⟩,⟨7,[(2,.reg 2)]⟩],#[]⟩
 
 def castPair (signed : Bool) :=
@@ -40,7 +40,7 @@ def castPair (signed : Bool) :=
     [.get 0,.unary (.convert .w64 .w64 true),.unary (.sat .w64 .w64 signed),.ret,.end]⟩
   let ir : Proc := ⟨[0],#[⟨[],[.unop 1 (.un (.convert .w64 .w64 true)) 0,
     .unop 2 (.un (.sat .w64 .w64 true)) 1],.ret (some 2)⟩]⟩
-  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir ⟨0,f.code.length,#[⟨0,abi ir.params⟩],#[]⟩
+  checkWasmCfgTv ⟨1,[f],[],[],[]⟩ f ir ⟨0,f.code.length,#[⟨0,abi ir.params⟩],#[]⟩
 
 def jumpTable (swap : Bool) :=
   let d2 := if swap then 3 else 2
@@ -70,8 +70,21 @@ def jumpTable (swap : Bool) :=
     ⟨[],[.const 3 30],.ret (some 3)⟩,
     ⟨[],[.const 4 40],.ret (some 4)⟩,
     ⟨[],[.const 5 99],.ret (some 5)⟩]⟩
-  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir
+  checkWasmCfgTv ⟨1,[f],[],[],[]⟩ f ir
     ⟨0,f.code.length,#[⟨0,abi ir.params⟩,⟨14,[]⟩,⟨17,[]⟩,⟨20,[]⟩,⟨23,[]⟩,⟨26,[]⟩],#[]⟩
+
+def tailTable (swap : Bool) :=
+  let sig : Signature := ⟨[.i64, .i64], some .i64⟩
+  let stub : Func := ⟨sig, [], [.get 1, .ret, .end]⟩
+  let f : Func := ⟨sig, [], [
+    .get 0, .get 1,
+    .get 0, .unary .wrap, .iconst .w32 3, .get 0, .iconst .w64 3, .cmp .w64 .ltU, .select,
+    .returnCallIndirect 0, .end]⟩
+  let ir : Proc := ⟨[0, 1], #[
+    ⟨[], [], .tailCallTable 0 "3" ["1", "2", "3"] [0, 1]⟩]⟩
+  let tbl := if swap then [1, 3, 2, 3] else [1, 2, 3, 3]
+  checkWasmCfgTv ⟨1, [f, stub, stub, stub], [], [], tbl⟩ f ir
+    ⟨0, f.code.length, #[⟨0, abi ir.params⟩], #[]⟩
 
 set_option maxRecDepth 8192
 theorem accepts_add : scalar .add 1 = true := by decide +kernel
@@ -89,6 +102,8 @@ theorem accepts_cast_pair : castPair true = true := by decide +kernel
 theorem rejects_cast_sign : castPair false = false := by decide +kernel
 theorem accepts_jump_table : jumpTable false = true := by decide +kernel
 theorem rejects_swapped_jump_table : jumpTable true = false := by decide +kernel
+theorem accepts_tail_table : tailTable false = true := by decide +kernel
+theorem rejects_swapped_tail_table : tailTable true = false := by decide +kernel
 
 end MallowCert.Wasm.Cfg.Audit
 

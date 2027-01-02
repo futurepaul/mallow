@@ -74,6 +74,7 @@ def wasmVersion : UInt8 := 1
 def wasmProtectedVersion : UInt8 := 2
 def wasmHermetic : UInt8 := 8
 def wasmConstTime : UInt8 := 16
+def wasmTable : UInt8 := 32
 @[match_pattern] def wasmSlice : UInt8 := 0
 @[match_pattern] def wasmPtr : UInt8 := 1
 @[match_pattern] def wasmStatic : UInt8 := 2

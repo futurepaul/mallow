@@ -41,7 +41,10 @@ private theorem progress {i z a} (cert : certifyProgram b.prog b.cert = true)
   have shape := step_shape hi b.cert.maxRid
   cases he : stepConcrete b.prog s b.cert.maxRid <;> rw [he] at shape step
   case fault => exact step.elim
-  case halted => exact (nr shape).elim
+  case halted =>
+    rcases shape with hr | ⟨_,_,_,_,_,_,_,hc⟩
+    · exact (nr hr).elim
+    · subst i; contradiction
   case trap =>
     rcases shape with ht | ⟨n,io,args,tail,res,hc⟩
     · contradiction
@@ -49,7 +52,7 @@ private theorem progress {i z a} (cert : certifyProgram b.prog b.cert = true)
   case next u => exact ⟨u,rfl,step,shape⟩
 
 private theorem successors {i z a} (h : Low a s t) (pc : s.pc = t.pc)
-    (obs : observed a z i = .pub) (nr : i ≠ .ret) (nt : i ≠ .trap) :
+    (ok : allowed a z i = true) (obs : observed a z i = .pub) (nr : i ≠ .ret) (nt : i ≠ .trap) :
     i.successor s = i.successor t ∧ i.successor s ∈ edges s.pc i := by
   cases i <;> try contradiction
   case jcc c j =>
@@ -93,7 +96,7 @@ theorem lockstep (cert : certifyProgram b.prog b.cert = true)
   have low : Low a l r := {h with}
   have bases : Bases l r := pair.bases
   have preserve := low.advance bases (h.oracle pair.pc fn z) hi hj allow obs hs ht
-  have ⟨same,edge⟩ := successors low (show l.pc = r.pc from pair.pc) obs nr nt
+  have ⟨same,edge⟩ := successors low (show l.pc = r.pc from pair.pc) allow obs nr nt
   have cover' := cover _ edge
   rw [← pu] at cover'
   right

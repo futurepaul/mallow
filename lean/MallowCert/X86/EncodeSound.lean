@@ -28,6 +28,7 @@ open Mach
 inductive Target where
   | global (rid : Nat)
   | callee (id : Nat)
+  | tableCallee (id : Nat)
   deriving DecidableEq
 
 structure Fixup where
@@ -41,6 +42,7 @@ structure TableFixup where
   tblOffset : Nat
   defaultPc : Nat
   targets : Array Nat
+  isCallee : Bool := false
   deriving DecidableEq
 
 structure Encoding where
@@ -57,6 +59,7 @@ inductive Annotation where
   | ordinary
   | caller (sp : Int)
   | call (io : Bool) (args : Array CallArg)
+  | tailTable (io : Bool) (args : Array CallArg)
   | order (x y : Reg) (strict : Bool)
   | submit (r : Reg)
   | reclaim (r : Reg)
@@ -65,6 +68,7 @@ inductive Annotation where
 def annotation (sp : Int) : MachInsn → Annotation
   | .callerStackLoad .. => .caller sp
   | .callSafe _ io args _ => .call io args
+  | .tailCallTable _ _ _ _ _ io args => .tailTable io args
   | .assertOrder x y strict => .order x y strict
   | .ioSubmit r => .submit r
   | .ioReclaim r => .reclaim r
@@ -310,6 +314,7 @@ private def candidates (index : Index) (f : Fields) : Annotation → List Patter
   | .caller sp => [Width.w32,.w64].map fun w _ =>
     .callerStackLoad w (gp f.r) (sp + f.address.disp.toInt - 8).toNat.toUInt32
   | .call io args => [false,true].map fun tail _ => .callSafe f.callee io args tail
+  | .tailTable .. => []
   | .order x y strict => [fun _ => .assertOrder x y strict]
   | .submit r => [fun _ => .ioSubmit r]
   | .reclaim r => [fun _ => .ioReclaim r]
@@ -317,13 +322,22 @@ private def candidates (index : Index) (f : Fields) : Annotation → List Patter
 def decode (emit : Emitter) (index : Index) (a : Annotation) (e : Encoding) : Option MachInsn :=
   match e.table with
   | some tf =>
-    if a != .ordinary then none else
     let b := e.bytes
     let idx := gp ((byte b 0 % 2) * 8 + byte b 2 % 8)
     let base := gp ((byte b 13 / 4 % 2) * 8 + byte b 15 / 8 % 8)
     let scratch := gp ((byte b 20 / 4 % 2) * 8 + byte b 22 / 8 % 8)
-    let i := MachInsn.jmpTable idx scratch base tf.defaultPc.toUInt32 (tf.targets.map Nat.toUInt32)
-    if i.wellFormed && decide (emit 0 i = some e) then some i else none
+    let i? : Option MachInsn :=
+      if tf.isCallee then
+        match a with
+        | .tailTable io args =>
+          some (.tailCallTable idx scratch base tf.defaultPc.toUInt32 (tf.targets.map Nat.toUInt32) io args)
+        | _ => none
+      else if a == .ordinary then
+        some (.jmpTable idx scratch base tf.defaultPc.toUInt32 (tf.targets.map Nat.toUInt32))
+      else none
+    match i? with
+    | some i => if i.wellFormed && decide (emit 0 i = some e) then some i else none
+    | none => none
   | none =>
     let f := fields e
     let sp := match a with | .caller sp => sp | _ => 0

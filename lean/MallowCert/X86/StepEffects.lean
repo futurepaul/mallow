@@ -266,6 +266,20 @@ theorem stepEffects_sound (ins : Insn) (family : ins.stepFamily = .effects) : St
           rcases hcap with ⟨h1, _, _, rg, h2, h3, h4, _, h5, hw, _, _⟩
           exact hReclaimCase rid ⟨h1, rg, h2, h3, h4, h5, hw rfl⟩ hchk
   | trap => trivial
+  | tailCallTable idx scratch base defName targets io argChecks =>
+      rw [h_ins] at hchk
+      simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq, decide_eq_true_eq,
+        Bool.not_eq_true', List.all_eq_true] at hchk
+      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, _⟩, _⟩, hne⟩, hle⟩, _⟩, hsp0⟩, hsaved⟩, hargs⟩ := hchk
+      have hsp_s : s.mem.spDelta = 0 := hs.spDelta.trans hsp0
+      have hsave : (Reg.saved.all fun r => s.regs.get r == s.entry.get r) = true := by
+        apply List.all_eq_true.mpr
+        intro r hr
+        rw [hs.regVals r, hsaved r hr, hs.saved r (Reg.mem_all r)]
+        simp
+      have hargOk : (argChecks.all (CallArgCheck.holds s.mem cert.maxRid s.regs)) = true :=
+        List.all_eq_true.mpr (fun a ha => checkCallArg_sound hs (hargs a ha))
+      simp [h1, h2, h3, h4, h5, h6, hne, show ¬(targets.size > 4096) by omega, hsp_s, hsave, hargOk]
   | ret =>
       rw [h_ins] at hchk
       simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hchk
@@ -309,7 +323,7 @@ def Insn.successor (i : Insn) (s : MachineState) : Nat :=
 
 def StepShape (i : Insn) (s : MachineState) : StepResult → Prop
   | .next t => t.pc = i.successor s
-  | .halted => i = .ret
+  | .halted => i = .ret ∨ ∃ idx sc ba d ts io args, i = .tailCallTable idx sc ba d ts io args
   | .trap => i = .trap ∨ ∃ name io args tail bound, i = .callSafe name io args tail bound
   | .fault => True
 
@@ -324,6 +338,7 @@ theorem step_shape {p : Array Insn} {s : MachineState} {i} (hi : p[s.pc]? = some
         | exact rfl
         | exact Or.inl rfl
         | exact Or.inr ⟨_,_,_,_,_,rfl⟩
+        | exact Or.inr ⟨_,_,_,_,_,_,_,rfl⟩
         | solve | simp [StepShape, Insn.successor, *]
         | split
   · simp [stepConcrete,hi,ok,StepShape]

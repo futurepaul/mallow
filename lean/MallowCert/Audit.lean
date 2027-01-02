@@ -49,7 +49,7 @@ private theorem noCycle {mode p invs pc} (ok : checkFuelBody mode p invs = true)
     | some r =>
       obtain ⟨a, chk⟩ := atBounded ok hi
       have ord := of_decide_eq_true (List.all_eq_true.mp (Bool.and_eq_true_iff.mp chk).2 j next)
-      exact ord.2.resolve_left (regular rfl)
+      exact ord.2.1.resolve_left (regular rfl)
     | none =>
       have chk := List.all_eq_true.mp ok _ (List.mem_range.mpr (Array.getElem?_eq_some_iff.mp hi).choose)
       simp only [hi, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at chk

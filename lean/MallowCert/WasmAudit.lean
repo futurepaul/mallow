@@ -46,7 +46,7 @@ private def simdPolicy := simple "twice"
   { sig := ⟨[.i32,.i32], none⟩, grants := [⟨.slice 0 1 16,true⟩] }
 
 private def sample (code : List WasmInsn) : WasmModule :=
-  ⟨16, [⟨⟨[],some .i32⟩, [.i32,.i32,.i32,.i64,.f32,.i64,.f64,.i64,.i64], code ++ [.end]⟩], [("sample",0)], []⟩
+  ⟨16, [⟨⟨[],some .i32⟩, [.i32,.i32,.i32,.i64,.f32,.i64,.f64,.i64,.i64], code ++ [.end]⟩], [("sample",0)], [], []⟩
 
 private def privateArg (code : List WasmInsn) : Bool :=
   let c := scalar [.i32] .i32
@@ -186,7 +186,7 @@ private def fuelSig : Signature := ⟨[.i64],some .i64⟩
 private def debit := fuelHeader 1 fuelSig 0
 private def meteredSample (header : List WasmInsn) : WasmModule :=
   let code := [.get 0,.set 1,.loop] ++ header ++ [.br 0,.end,.iconst .w64 9,.end]
-  ⟨16,[⟨fuelSig,.i64 :: scratchTypes,code⟩],[("x",0)],[]⟩
+  ⟨16,[⟨fuelSig,.i64 :: scratchTypes,code⟩],[("x",0)],[],[]⟩
 
 private def meterStatus (header : List WasmInsn) :=
   let m := meteredSample header
@@ -221,7 +221,7 @@ private def callsWire : ByteArray :=
 private def callsSample (target : Nat) (body : List WasmInsn) : WasmModule :=
   ⟨16,[⟨fuelSig,.i64 :: scratchTypes,[.get 0,.set 1,.get 0,.call target,.end]⟩,
     ⟨fuelSig,scratchTypes,[.get 0,.call 2,.end]⟩,
-    ⟨fuelSig,scratchTypes,body⟩],[("x",0)],[]⟩
+    ⟨fuelSig,scratchTypes,body⟩],[("x",0)],[],[]⟩
 
 private def callsStatus (body : List WasmInsn) (target := 1) :=
   let m := callsSample target body
@@ -272,7 +272,69 @@ private def sharedWire (row : Bytes) :=
 
 private def sharedSample : WasmModule :=
   let load := WasmInsn.mem .load8U 0 (some (.slice 0 1 1,1))
-  ⟨16,[⟨readHandle.sig,scratchTypes,[.get 0,load,.get 0,load,.bin .w32 .add,.end]⟩],[("x",0)],[]⟩
+  ⟨16,[⟨readHandle.sig,scratchTypes,[.get 0,load,.get 0,load,.bin .w32 .add,.end]⟩],[("x",0)],[],[]⟩
+
+-- Cyclic return_call_indirect: unmetered safety, metered cyclic termination, and CT rejection.
+private def tailSig : Signature := ⟨[.i64, .i64], some .i64⟩
+private def tailContract : Contract := { sig := tailSig }
+private def tailPingBody : List WasmInsn := [
+  .get 0, .unary (.eqz .w64), .ifThen, .get 1, .ret, .end,
+  .get 0, .iconst .w64 1, .bin .w64 .sub,
+  .get 1, .iconst .w64 10, .bin .w64 .add,
+  .iconst .w32 1, .returnCallIndirect 0, .end]
+private def tailPongBody : List WasmInsn := [
+  .get 0, .unary (.eqz .w64), .ifThen, .get 1, .ret, .end,
+  .get 0, .iconst .w64 1, .bin .w64 .sub,
+  .get 1, .iconst .w64 1, .bin .w64 .add,
+  .iconst .w32 0, .returnCallIndirect 0, .end]
+private def tailMod : WasmModule :=
+  ⟨16, [⟨tailSig, scratchTypes, tailPingBody⟩, ⟨tailSig, scratchTypes, tailPongBody⟩],
+   [("ping", 0), ("pong", 1)], [], [0, 1]⟩
+private def tailPol : WasmPolicy :=
+  { funcs := [tailContract, tailContract], exports := [("ping", 0), ("pong", 1)], table := [0, 1] }
+
+#guard checkWasmObject tailPol tailMod (encode tailMod)
+#guard !checkWasmObject { tailPol with table := [0, 2] } { tailMod with table := [0, 2] } (encode { tailMod with table := [0, 2] })
+#guard !checkTailSlots {tailMod with table := []} ⟨tailSig, scratchTypes, tailPingBody⟩
+#guard !checkTailSlots {tailMod with table := [0]} ⟨tailSig, scratchTypes, tailPingBody⟩
+#guard !checkTailSlots {tailMod with funcs := [⟨tailSig, scratchTypes, tailPingBody⟩, ⟨fuelSig, [], []⟩]} ⟨tailSig, scratchTypes, tailPingBody⟩
+#guard !Ct.check tailPingBody ⟨[0]⟩
+#guard (do
+  let s ← start tailMod (initialMemory tailMod) "ping" [word .w64 4, word .w64 0]
+  run tailMod s 200) matches .ok (some { stack := [⟨.i64, 22⟩], calls := [], done := true, .. })
+
+-- Metered cyclic return_call_indirect: terminates on fuel exhaustion and returns value when fuel suffices.
+private def mTailSig : Signature := ⟨[.i64, .i64], some .i64⟩
+private def mTailDebit := fuelHeader 4 mTailSig 0
+private def mTailPing (deb : List WasmInsn) : List WasmInsn :=
+  [.get 0, .set 4,
+   .get 1, .iconst .w64 10, .bin .w64 .add, .set 2,
+   .iconst .w32 1, .set 3] ++ deb ++
+  [.get 4, .get 2, .get 3, .returnCallIndirect 0, .end]
+private def mTailPong : List WasmInsn :=
+  [.get 0, .set 4,
+   .get 1, .iconst .w64 1, .bin .w64 .add, .set 2,
+   .iconst .w32 0, .set 3] ++ mTailDebit ++
+  [.get 4, .get 2, .get 3, .returnCallIndirect 0, .end]
+private def mTailLocals : List WasmValType := [.i64, .i32, .i64] ++ scratchTypes
+private def mTailMod (deb : List WasmInsn) : WasmModule :=
+  ⟨16, [⟨mTailSig, mTailLocals, mTailPing deb⟩, ⟨mTailSig, mTailLocals, mTailPong⟩],
+   [("mping", 0), ("mpong", 1)], [], [0, 1]⟩
+private def mTailPol : WasmPolicy :=
+  { funcs := [{ sig := mTailSig }, { sig := mTailSig }],
+    exports := [("mping", 0), ("mpong", 1)],
+    table := [0, 1],
+    protection := [{ fuel := some 0 }, { fuel := some 0 }] }
+
+#guard checkWasmObject mTailPol (mTailMod mTailDebit) (encode (mTailMod mTailDebit))
+#guard !checkTailSlots (mTailMod mTailDebit)
+  ⟨mTailSig, mTailLocals, (mTailPing mTailDebit).map fun i =>
+    if i == .iconst .w32 1 then .iconst .w32 2 else i⟩
+#guard !checkWasmObject mTailPol (mTailMod []) (encode (mTailMod []))
+#guard (do
+  let m := mTailMod mTailDebit
+  let s ← start m (initialMemory m) "mping" [word .w64 3, word .w64 0]
+  run m s (Fuel.passCost m s.f * 4)) matches .ok (some { stack := [⟨.i64, 0⟩], calls := [], done := true, .. })
 
 #guard checkWasmObjectStatus (sharedWire [0,1,0]) (certWire sharedSample) (encode sharedSample true) == 0
 #guard checkWasmObjectStatus (sharedWire [0,1,0]) (certWire sharedSample) (encode sharedSample) == 1

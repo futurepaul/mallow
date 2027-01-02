@@ -265,7 +265,7 @@ private structure Edge where
 private def edges (globals : List GlobalSpec) (pc : Nat) (a : Expanded) (i : Insn) :
     Option (List Edge) := do
   match i with
-  | .ret | .trap => return []
+  | .ret | .trap | .tailCallTable .. => return []
   | .jmp t => return [⟨t, true, a⟩]
   | .jcc c t =>
     -- Refinement can change register capabilities.

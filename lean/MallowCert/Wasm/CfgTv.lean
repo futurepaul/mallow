@@ -53,7 +53,7 @@ theorem apply_eval (v r : Values) (o : Op) (x y t : E) :
   unfold applyOp
   split <;> rfl
 
-def switchPlan (x : E) (d : Plan Op) (cs : List (Nat × Terms Op)) : Plan Op :=
+def switchPlan (x : E) (d : Plan Op) (cs : List (PlanTarget Op)) : Plan Op :=
   let n : E := .lit (BitVec.ofNat 64 cs.length)
   .switch (.app .select (.app (.cmp .w64 .ltU) x n z) (.app (.un .wrap) x z z) n) d cs
 
@@ -180,6 +180,27 @@ def jumpPC (c : Context) (ls : List Nat) (d : Nat) : Option Nat := do
     return j
   | _ => none
 
+private def splitBase : E → Nat × E
+  | .app (.bin .w32 .add) slotRel (.lit b) _ => (b.toNat, slotRel)
+  | x => (0, x)
+
+private theorem splitBase_spec (e : E) :
+    (e = (splitBase e).2 ∧ (splitBase e).1 = 0) ∨
+    ∃ b t0, e = .app (.bin .w32 .add) (splitBase e).2 (.lit b) t0 ∧ (splitBase e).1 = b.toNat := by
+  unfold splitBase; split
+  · right; exact ⟨_, _, rfl, rfl⟩
+  · left; exact ⟨rfl, rfl⟩
+
+private def liftTailTable (m : WasmModule) (base : Nat) (rel : E) (args : List E) : Option Out :=
+  match rel with
+  | .app .select (.app (.cmp .w64 .ltU) x (.lit nLit) _) (.app (.un .wrap) x' _ _) (.lit nLit') => do
+    let k := nLit.toNat
+    guard (x == x' && nLit == nLit' && 0 < k && k ≤ 4096 && base + k < m.table.length && base + k < 2^32)
+    let defFidx ← m.table[base + k]?
+    let targets ← (List.range k).mapM fun j => m.table[base + j]?
+    return .tailCallTable rel (toString defFidx) (targets.map toString) args
+  | _ => failure
+
 def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
     (req : Nat × Nat) : Option Out := do
   let ls := c.levels pc
@@ -209,12 +230,20 @@ def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
     guard (c.levels (pc+1) = ls.tail)
     return .next (pc+1) a
   | .ret => return .ret
+  | .returnCallIndirect typeIdx =>
+    let idxTerm :: rest := a.stack | failure
+    let proto ← m.funcs[typeIdx]?
+    let n := proto.sig.args.length
+    guard (n ≤ rest.length)
+    let args := (rest.take n).reverse
+    let (base, rel) := splitBase idxTerm
+    liftTailTable m base rel args
   | _ =>
     guard (c.levels (pc+1) = ls)
     ordinary m a (pc+1) i req.1
 
 def silent : WasmInsn → Prop
-  | .mem .. | .call .. | .ret => False
+  | .mem .. | .call .. | .returnCallIndirect .. | .ret => False
   | .unary o => fpUnary o = false
   | _ => True
 
@@ -231,6 +260,15 @@ def observe (m : WasmModule) (s : WasmMachine) (i : WasmInsn) (e : Event) (args 
   | .call idx, .call name =>
     ∃ f, m.funcs[idx]? = some f ∧ name = toString idx ∧
       args = ((s.stack.take f.sig.args.length).reverse.map bits)
+  | .returnCallIndirect typeIdx, .tailCall name =>
+    ∃ idx rest fidx fn proto,
+      s.stack = idx :: rest ∧
+      m.table[idx.bits]? = some fidx ∧
+      m.funcs[fidx]? = some fn ∧
+      m.funcs[typeIdx]? = some proto ∧
+      fn.sig = proto.sig ∧
+      name = toString fidx ∧
+      args = ((rest.take proto.sig.args.length).reverse.map bits)
   | _, _ => False
 
 def response (_ : WasmMachine) (_ : WasmInsn) (t : WasmMachine) : W :=
@@ -703,6 +741,93 @@ theorem lift_ok {i req tr} (h : Agrees v r a s) (addr : At c s pc)
       subst t
       exact ⟨trivial,⟨ht,by simp [levels]⟩,h.same rfl rfl⟩
   · cases ok; exact Or.inl rfl
+  · rename_i typeIdx
+    split at ok
+    · rename_i idxTerm rest he
+      simp [guard, Option.bind_eq_some_iff] at ok
+      obtain ⟨proto, hproto, hlen, hrestOk⟩ := ok
+      have run := step.2.2.2
+      obtain ⟨tail, stack⟩ := h.stack
+      simp only [he, List.map_cons, List.cons_append] at stack
+      obtain ⟨y, ys, st, eqY, restStack⟩ := pop stack
+      have yNum : (idxTerm.eval eval v r).toNat = y.bits := nat_eq eqY (step.2.1 y (by simp [st]))
+      simp only [execute, st, List.head?_cons, List.tail_cons, fetch, bind, Except.bind] at run
+      cases hslot : m.table[y.bits]? with
+      | none => simp [hslot, throw] at run
+      | some fidx =>
+        simp only [hslot] at run
+        cases hfn : m.funcs[fidx]? with
+        | none => simp [hfn] at run
+        | some fn =>
+          simp only [hfn, hproto] at run
+          cases hsigB : (fn.sig == proto.sig) with
+          | false => simp [hsigB, throw, throwThe, MonadExceptOf.throw] at run
+          | true =>
+            have hsig : fn.sig = proto.sig := by
+              rcases fn with ⟨⟨a1, r1⟩, _, _⟩
+              rcases proto with ⟨⟨a2, r2⟩, _, _⟩
+              change (a1 == a2 && r1 == r2) = true at hsigB
+              simpa using hsigB
+            have hbase : ∀ (base : Nat) (rel : E),
+                (idxTerm = rel ∧ base = 0 ∨
+                  ∃ b : W, ∃ t0 : E, idxTerm = .app (.bin .w32 .add) rel (.lit b) t0 ∧ base = b.toNat) →
+                liftTailTable m base rel (rest.take proto.sig.args.length).reverse = some tr →
+                Accurate (model m c) v r s (.returnCallIndirect typeIdx) t req.1 tr := by
+              intro base rel hrel hmatch
+              unfold liftTailTable at hmatch
+              split at hmatch <;> try contradiction
+              rename_i x nLit t1 x' t2 t3 nLit'
+              simp [guard, Option.bind_eq_some_iff] at hmatch
+              obtain ⟨⟨rfl, rfl, hpos, hkLe, htb, h32⟩, defFidx, hdef, targets, htargets, rfl⟩ := hmatch
+              have hrelEval : (Term.eval eval v r
+                  (.app .select (.app (.cmp .w64 .ltU) x (.lit nLit) t1) (.app (.un .wrap) x t2 t3) (.lit nLit))).toNat =
+                  min (x.eval eval v r).toNat nLit.toNat := by
+                simp only [Term.eval, eval, comparison, unary, word, bits, truth, Word.bits]
+                by_cases hlt : (x.eval eval v r).toNat < nLit.toNat
+                · have hmod : (((x.eval eval v r).toNat : Int) % (2^32 : Int)).toNat = (x.eval eval v r).toNat := by omega
+                  have h64 : (x.eval eval v r).toNat % 2^64 = (x.eval eval v r).toNat := Nat.mod_eq_of_lt (by omega)
+                  simp only [hlt, decide_true, ↓reduceIte, BitVec.toNat_ofNat,
+                    show (1 : Nat) % 2^64 = 1 by decide, show (1 == 0) = false by decide, Bool.false_eq_true]
+                  rw [hmod, h64]; omega
+                · simp only [hlt, decide_false, Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat,
+                    show (0 : Nat) % 2^64 = 0 by decide, beq_self_eq_true]
+                  omega
+              have ⟨htLen, htGet⟩ := mapM_getElem? htargets
+              have hyBits : y.bits = base + min (x.eval eval v r).toNat nLit.toNat := by
+                rcases hrel with ⟨rfl, rfl⟩ | ⟨b, t0, rfl, rfl⟩
+                · rw [← yNum, hrelEval, Nat.zero_add]
+                · rw [← yNum]
+                  change (BitVec.ofNat 64 ((((Term.eval eval v r
+                    (.app .select (.app (.cmp .w64 .ltU) x (.lit nLit) t1) (.app (.un .wrap) x t2 t3) (.lit nLit))).toNat +
+                    b.toNat : Nat) : Int) % (2^32 : Int)).toNat).toNat = _
+                  rw [BitVec.toNat_ofNat, hrelEval]
+                  have hmod : (((min (x.eval eval v r).toNat nLit.toNat + b.toNat : Nat) : Int) % (2^32 : Int)).toNat =
+                      b.toNat + min (x.eval eval v r).toNat nLit.toNat := by omega
+                  rw [hmod, Nat.mod_eq_of_lt (by omega)]
+              have hname : (targets.map toString)[min (x.eval eval v r).toNat nLit.toNat]?.getD (toString defFidx) = toString fidx := by
+                by_cases hlt : (x.eval eval v r).toNat < nLit.toNat
+                · have hmin : min (x.eval eval v r).toNat nLit.toNat = (x.eval eval v r).toNat := by omega
+                  rw [hmin] at hyBits ⊢
+                  have htg := htGet (x.eval eval v r).toNat
+                  rw [List.getElem?_range hlt, Option.bind_some, ← hyBits, hslot] at htg
+                  simp [List.getElem?_map, ← htg]
+                · have hmin : min (x.eval eval v r).toNat nLit.toNat = nLit.toNat := by omega
+                  rw [hmin] at hyBits ⊢
+                  rw [hyBits, hdef] at hslot
+                  cases hslot
+                  have hnone : (targets.map toString)[nLit.toNat]? = none :=
+                    List.getElem?_eq_none (by simp [htLen])
+                  simp [hnone]
+              have hleArg : proto.sig.args.length ≤ (rest.map (Term.eval eval v r)).length := by simpa using hlen
+              refine ⟨y, ys, fidx, fn, proto, st, hslot, hfn, hproto, hsig, ?_, ?_⟩
+              · change ((targets.map toString)[(Term.eval eval v r
+                  (.app .select (.app (.cmp .w64 .ltU) x (.lit nLit) t1) (.app (.un .wrap) x t2 t3) (.lit nLit))).toNat]?.getD (toString defFidx)) = toString fidx
+                rw [hrelEval]
+                exact hname
+              · simp only [model, lang, List.map_reverse, List.map_take, restStack,
+                  List.take_append_of_le_length hleArg]
+            exact hbase (splitBase idxTerm).1 (splitBase idxTerm).2 (splitBase_spec idxTerm) hrestOk
+    · contradiction
   · simp [guard,Option.bind_eq_some_iff] at ok
     exact ordinary_ok h addr ok.1 ok.2 step
 

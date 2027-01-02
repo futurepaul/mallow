@@ -328,6 +328,11 @@ def callState (s : WasmMachine) (f : Func) : WasmMachine :=
   let locals := (s.stack.take n).reverse ++ f.locals.map (fun t => Value.mk t 0)
   { f, locals, todo := f.code, mem := s.mem, calls := a :: s.calls }
 
+def tailCallState (s : WasmMachine) (f : Func) : WasmMachine :=
+  let n := f.sig.args.length
+  let locals := (s.stack.take n).reverse ++ f.locals.map (fun t => Value.mk t 0)
+  { f, locals, todo := f.code, mem := s.mem, calls := s.calls }
+
 /-- Operand stack is top-first. The certified subset uses empty block
     signatures, empty stacks at branches and a single mutable global. -/
 def execute (m : WasmModule) (s : WasmMachine) (i : WasmInsn) : Exec WasmMachine := do
@@ -354,6 +359,13 @@ def execute (m : WasmModule) (s : WasmMachine) (i : WasmInsn) : Exec WasmMachine
     branch { s with stack := s.stack.tail } (ds[k]?.getD d)
   | .ret => finish s
   | .call idx => return callState s (← fetch m.funcs[idx]?)
+  | .returnCallIndirect typeIdx =>
+    let k := (← fetch x).bits
+    let some fidx := m.table[k]? | throw .explicit
+    let fn ← fetch m.funcs[fidx]?
+    let proto ← fetch m.funcs[typeIdx]?
+    unless fn.sig == proto.sig do throw .explicit
+    return tailCallState { s with stack := s.stack.tail } fn
   | .drop => return { s with stack := s.stack.tail }
   | .select =>
     let v ← fetch (if (← fetch x).bits == 0 then y else s.stack[2]?)

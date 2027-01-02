@@ -45,7 +45,7 @@ private def edge (n blocks : Nat) : WireDecode Edge := do
   for _ in [:(← count)] do moves := (← idField n,← idField n) :: moves
   return ⟨dest,moves.reverse⟩
 
-private def exitField (n blocks : Nat) : WireDecode Exit := do
+private def exitField (n blocks : Nat) (ren : Std.HashMap String String) : WireDecode Exit := do
   match ← byte with
   | exitVoid => return .ret none
   | exitValue => return .ret (some (← idField n))
@@ -59,6 +59,18 @@ private def exitField (n blocks : Nat) : WireDecode Exit := do
     let mut cs := []
     for _ in [:k] do cs := (← edge n blocks) :: cs
     return .switch idx defEdge cs.reverse
+  | exitTailCallTable =>
+    let idx ← idField n
+    let defRaw ← name
+    let defName := ren.getD defRaw defRaw
+    let k ← count 4096
+    guard (0 < k)
+    let mut ts := []
+    for _ in [:k] do
+      let raw ← name
+      ts := (ren.getD raw raw) :: ts
+    let args ← ids n 6
+    return .tailCallTable idx defName ts.reverse args
   | exitUnreachable => return .unreachable
   | _ => failure
 
@@ -544,6 +556,9 @@ private def pruneRenames (ir : Proc) : Option Proc := do
       | _ => for id in (dependencies op).2 do todo := todo.push id
     match b.exit with
     | .condBr id .. | .switch id .. | .ret (some id) => todo := todo.push id
+    | .tailCallTable id _ _ xs =>
+      todo := todo.push id
+      for a in xs do todo := todo.push a
     | _ => pure ()
     for e in edges b.exit do
       for (d,a) in e.moves do deps := deps.insert d (a :: deps.getD d [])
@@ -581,6 +596,9 @@ private def imports (ir : Proc) : Option (Array (Std.HashSet Nat)) := do
     match b.exit with
     | .ret (some x) => todo := todo.push (bi,x)
     | .condBr x .. | .switch x .. => todo := todo.push (bi,x)
+    | .tailCallTable x _ _ xs =>
+      todo := todo.push (bi,x)
+      for a in xs do todo := todo.push (bi,a)
     | _ => pure ()
     for e in edges b.exit do pred := pred.modify e.target ((bi,e) :: ·)
   -- Bound total work even for adversarial graphs. Exhaustion rejects the
@@ -806,7 +824,7 @@ private def readProc (nm : String) (lo hi : Nat) (code : Array MachInsn) : WireD
               ops := [.const n 0]
               sizes := {}
               budget := 4194304
-    let piece := Block.mk (if first then ps else []) ops.reverse (← exitField n nb)
+    let piece := Block.mk (if first then ps else []) ops.reverse (← exitField n nb ren)
     if first then blocks := blocks.push piece else extra := extra.push (start,piece)
   guard (blocks.size + extra.size ≤ 8192)
   for (pc,b) in extra do

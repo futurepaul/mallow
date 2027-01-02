@@ -213,6 +213,12 @@ priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> (u8, str) {
             .BinOp { lhs, op: .Le | .Lt | .Gt | .Ge, .. } => if b.slice_idx_fold[lhs.idx.to_u64()].is_some() {
                 return (CFG_TV_X86_SKIP_GUARDED_END, "guarded end")
             }
+            .TailCallTable { args, .. } => {
+                if args.any({ a => cfg_vector(pr, a) || pr.vals[a.idx.to_u64()].ty.is_float() })
+                    || x86_cfg_values(pr, args).len() > 6 {
+                    return (CFG_TV_SKIP_EXTENDED, "extended IR")
+                }
+            }
             .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .PoolTagCast { .. }
             | .Cast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. } | .Return { .. }
             | .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
@@ -272,6 +278,7 @@ priv fn x86_cfg_op(mut out: Vec<u8>, mut offsets: Vec<u64>, b: X86ProcBuilder, o
             out.push_u32_le(elem_size)
             out.push_u32_le(0)
         }
+        .TailCallTable { .. } => out.push(CFG_TV_OP_NOP)
         .SimdFromGpr { mnemonic: "vbroadcastss", src, .. } | .Return { value: .Some(src) } => {
             if b.pr.vals[src.idx.to_u64()].ty.is_float() && b.homes[src.idx.to_u64()].primary is .FrameSlot(_) {
                 out.push(CFG_TV_X86_OP_RELOAD)
@@ -539,6 +546,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             cfg_ids(mut out, spills)
         }
         let returned: Option<Option<mallow.ir.ValId>> = .None
+        let tail_table: Option<(u32, str, Vec<str>, Vec<mallow.ir.ValId>)> = .None
         for oi in block.op_start.to_u64()..(block.op_start + block.op_len).to_u64() {
             let end_pc = if tramp[bi].to_u64() == bi { b.op_end_pc[oi] } else { pc }
             out.push_u32_le(end_pc)
@@ -557,9 +565,19 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
                 out.push(CFG_TV_OP_NOP)
             } else { x86_cfg_op(mut out, mut offsets, b, op)? }
             if op is .Return { value } { returned = .Some(value) }
+            if op is .TailCallTable { index, default_proc, targets, args, .. } {
+                tail_table = .Some((index.idx, default_proc.clone(), targets.clone(), args.clone()))
+            }
         }
         x86_cfg_patch_count(mut out, op_count_pos, op_count)
-        if returned is .Some(ret) {
+        if tail_table is .Some((idx_v, def_p, tgts, targs)) {
+            out.push(CFG_TV_EXIT_TAIL_CALL_TABLE)
+            out.push_u32_le(idx_v * 2)
+            cfg_name(mut out, def_p)
+            out.push_u32_le(tgts.len().to_u32())
+            for t in tgts { cfg_name(mut out, t) }
+            cfg_ids(mut out, x86_cfg_values(pr, targs))
+        } else if returned is .Some(ret) {
             if ret is .Some(v) && !cfg_vector(pr, v) && !pr.vals[v.idx.to_u64()].ty.is_float() {
                 out.push(CFG_TV_EXIT_VALUE)
                 out.push_u32_le(v.idx * 2)

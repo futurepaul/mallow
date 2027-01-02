@@ -497,7 +497,7 @@ priv fn eval_op(mut mem: InterpMem, mut f: InterpFrame, idx: ModuleIndex, pr: Ir
         | .PrefixMask { .. } | .MaskFromGpr { .. } | .MaskToGpr { .. } | .MaskAlu { .. }
         | .SimdMaskOp { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. } | .UnpackF16x2 { .. }
         | .WarpShflDown { .. } | .Barrier | .IoSubmit { .. } | .ViewCheck { .. } | .ViewCall { .. } | .IoReclaim { .. }
-        | .GpuSubmit { .. } | .GpuWait | .InlineAsm { .. } | .Call { .. } | .Return { .. } => fail .UnsupportedOp
+        | .GpuSubmit { .. } | .GpuWait | .InlineAsm { .. } | .Call { .. } | .TailCallTable { .. } | .Return { .. } => fail .UnsupportedOp
     }
     mem.transfer(mut f, pr, pair.0, store, pair.1)?
 }
@@ -654,6 +654,49 @@ priv fn execute(mut mem: InterpMem, ir: IrModule, entry: u64, inputs: Vec<Interp
             let .Ok(parent) = try stack.pop() else { fail .MissingReturn }
             f = parent
             if dst is .Some(id) { f.write(id, result)? }
+        } else if op is .TailCallTable { index, default_proc, targets, args } {
+            let idx_val = f.read(index)?.integer()?
+            let values: Vec<InterpVal> = []
+            for id in args { values.push(f.read(id)?) }
+            if pr.fuel_reg().is_some() {
+                let fuel_pos: Option<u64> = .None
+                for pi in 0..pr.abi_params.len() {
+                    if pr.blocks[0].label == "bounded(${pr.abi_params[pi].name})" {
+                        fuel_pos = .Some(pi)
+                        break
+                    }
+                }
+                if fuel_pos is .Some(fi) && fi < values.len() {
+                    let rem = values[fi].integer()?
+                    if rem == 0 {
+                        let result: InterpVal = if pr.ret_ty is .Prim(.Void) { .Void } else { .Int(0) }
+                        if stack.is_empty() { return result }
+                        for sl in pr.slots { mem.free_bytes += sl.size.to_u64() }
+                        mem.buffers.truncate(f.slot_base)
+                        mem.initialized.truncate(f.slot_base)
+                        let dst = f.return_dst
+                        let .Ok(parent) = try stack.pop() else { fail .MissingReturn }
+                        f = parent
+                        if dst is .Some(id) { f.write(id, result)? }
+                        continue
+                    }
+                    values[fi] = .Int(rem - 1)
+                }
+            }
+            let callee = if idx_val < targets.len() { targets[idx_val] } else { default_proc }
+            let pi = interp_proc(ir, callee)?
+            let child = ir.procs[pi]
+            if child.abi_params.len() != values.len() { fail .TypeMismatch }
+            for i in 0..values.len() {
+                let v = convert_val(values[i], reg_ty(pr, args[i])?, child.abi_params[i].ty)?
+                values[i] = v
+            }
+            // Tail call reuses the caller's stack frame (O(1) stack depth).
+            for sl in pr.slots { mem.free_bytes += sl.size.to_u64() }
+            mem.buffers.truncate(f.slot_base)
+            mem.initialized.truncate(f.slot_base)
+            let dst = f.return_dst
+            f = enter_frame(mut mem, child, pi, values, dst)?
         } else if op is .Call { dst, callee, args } {
             let values: Vec<InterpVal> = []
             for id in args { values.push(f.read(id)?) }

@@ -281,6 +281,7 @@ def Shape.bits (k : Shape) (path : Path) : Term → BitSummary
   | .num n => ⟨Bits.mask Bits.unknown n⟩
   | .low x => k.bits path x
   | .bin .band x (.num n) => ⟨Bits.mask (k.bits path x).read n⟩
+  | .bin .xor32 x (.num n) => ⟨Bits.xorMask (k.bits path x).read n⟩
   | .bin .shl x (.num n) => ⟨Bits.left (k.bits path x).read (min 32 n)⟩
   | .bin .shr x (.num n) => ⟨Bits.right (k.bits path x).read (min 32 n)⟩
   | .bin .mul32 x (.num n) => ⟨Bits.scale (k.bits path x).read n⟩
@@ -308,6 +309,7 @@ theorem Shape.bits_sound {k : Shape} {u path} (su : k.sound u) (h : Holds u path
       (Bits.opaque_valid (v := coords u.cta u.tid k.lanes) (x := n)).mask n
   · rename_i x ih; exact ih.low
   · rename_i x n ih; exact (ih.mask n).low
+  · rename_i x n ih; exact (ih.xorMask n).low
   · rename_i x n ih; exact (ih.left (min 32 n)).low
   · rename_i x n ih; exact ih.right (min 32 n)
   · rename_i x n ih; exact (ih.scale n).low
@@ -326,8 +328,8 @@ def Shape.partition (k : Shape) (s : Site) : Option Layout := do
   return Bits.layout (k.bits s.path i).read (k.bound s.path .cta) k.lanes (k.bound s.path k.gid)
 
 def partitioned (k : Shape) (g : List Site) (localOnly : Bool) : Bool :=
-  (g.head?.bind k.partition).any fun l =>
-    l.check (decide (k.grid*k.lanes ≤ 2^32)) localOnly && g.all (fun s => k.partition s == some l)
+  (g.mapM k.partition).any fun ls => ls.head?.any fun l =>
+    ls.all (·.within l) && (l.common ls).check (decide (k.grid*k.lanes ≤ 2^32)) localOnly
 
 theorem Shape.partition_sound {k : Shape} {u l} {s : Site} (su : k.sound u) (h : Holds u s.path)
     (ok : k.partition s = some l) :
@@ -347,10 +349,12 @@ theorem partitioned_sound {k g u v localOnly} {s t : Site} (ok : partitioned k g
     (ms : s ∈ g) (mt : t ∈ g) (su : k.sound u) (sv : k.sound v)
     (hs : Holds u s.path) (ht : Holds v t.path) (ne : (u.cta,u.tid) ≠ (v.cta,v.tid)) :
     s.offset.val u + s.width ≤ t.offset.val v ∨ t.offset.val v + t.width ≤ s.offset.val u := by
-  simp only [partitioned,Option.any_eq_true,Bool.and_eq_true,List.all_eq_true,beq_iff_eq] at ok
-  obtain ⟨l,_,check,all⟩ := ok
-  obtain ⟨i,c,hi,ei,ci⟩ := Shape.partition_sound su hs (all s ms)
-  obtain ⟨j,d,hj,ej,dj⟩ := Shape.partition_sound sv ht (all t mt)
+  simp only [partitioned,Option.any_eq_true,Bool.and_eq_true,List.all_eq_true] at ok
+  obtain ⟨ls,mapped,l,_,all,check⟩ := ok
+  obtain ⟨a,ma,ha⟩ := mapM_get mapped ms
+  obtain ⟨b,mb,hb⟩ := mapM_get mapped mt
+  obtain ⟨i,c,hi,ei,ci⟩ := Shape.partition_sound su hs ha
+  obtain ⟨j,d,hj,ej,dj⟩ := Shape.partition_sound sv ht hb
   have fits {w : Input} (h : k.sound w) (bound : k.grid*k.lanes ≤ 2^32) :
       w.cta*k.lanes+w.tid < 2^32 := by
     have := Nat.mul_le_mul_right k.lanes h.cta
@@ -359,9 +363,207 @@ theorem partitioned_sound {k g u v localOnly} {s t : Site} (ok : partitioned k g
     omega
   have diff : i ≠ j := by
     rintro rfl
-    exact ne (l.unique hi hj check cta su.tid sv.tid fun h =>
+    exact ne ((l.common ls).unique (hi.common ma (all a ma)) (hj.common mb (all b mb))
+      check cta su.tid sv.tid fun h =>
       ⟨fits su (of_decide_eq_true h),fits sv (of_decide_eq_true h)⟩)
+  rw [ei,ej]
+  exact Core.RaceFree.cells_apart diff ci dj
+
+namespace Packed
+/-- The split need not assume a perfect rectangle. Two equal quotients
+    and two equal modular residuals determine the original group. -/
+def major (p : Term) : Term := .low (.bin .div32 (.low .cta) p)
+def minor (p : Term) : Term := .low (.bin .sub32 (.low .cta) (.bin .mul32 (major p) p))
+end Packed
+
+/- A vector tile uses 16 columns of four words, advancing 64 token rows
+    per quotient. Both the divisor and pitch may vary between launches. -/
+namespace Grid
+open Core.RaceFree (gridRank gridRank_unique grid_inner_lt)
+open Packed (major minor)
+
+def short : Bin → Bool
+  | .sub64 | .xor64 | .add64 | .wide | .mul64 => false
+  | _ => true
+
+theorem short_lt {op : Bin} (h : short op) (x y : Nat) : op.eval x y < 2^32 := by
+  cases op <;> simp only [short,Bool.false_eq_true] at h <;> simp only [Bin.eval]
+  case shr =>
+    rw [Nat.shiftRight_eq_div_pow]
+    exact Nat.lt_of_le_of_lt (Nat.div_le_self ..) (Nat.mod_lt _ (by decide))
+  case div32 => exact Nat.lt_of_le_of_lt (Nat.div_le_self ..) (Nat.mod_lt _ (by decide))
+  case rem32 => exact Nat.lt_of_le_of_lt (Nat.mod_le ..) (Nat.mod_lt _ (by decide))
+  all_goals first | (split <;> decide) | omega
+
+/-- A named lease adds a move, and a move adds a truncation. Drop it when
+    the operation already gives a u32, so inlining a lease changes nothing. -/
+def plain : Term → Term
+  | .low x => match plain x with
+    | .bin op a b => if short op then .bin op a b else .low (.bin op a b)
+    | y => .low y
+  | .bin op x y => .bin op (plain x) (plain y)
+  | x => x
+
+theorem plain_val (x : Term) (u : Input) : (plain x).val u = x.val u := by
+  unfold Term.val
+  induction x with
+  | low x ih =>
+    rw [plain,Term.eval,← ih]
+    generalize plain x = y
+    split
+    · split
+      · rename_i h
+        exact (Nat.mod_eq_of_lt (short_lt h ..)).symm
+      · rfl
+    · rfl
+  | bin op x y ih jh => rw [plain,Term.eval,Term.eval,ih,jh]
+  | _ => rfl
+
+def has (path : Path) (x : Term) : Bool := path.any (plain · == plain x)
+
+theorem has_sound {path x u} (hs : Holds u path) (ok : has path x) : x.val u ≠ 0 := by
+  obtain ⟨y,mem,eq⟩ := List.any_eq_true.mp ok
+  rw [← plain_val,← beq_iff_eq.mp eq,plain_val]
+  exact hs y mem
+
+structure Tile where
+  divisor : Term
+  pitch : Term
+
+def Tile.token (r : Tile) : Term :=
+  .low (.bin .add32 (.bin .shl (major r.divisor) (.num 6)) (.low (.bin .shr (.low .tid) (.num 4))))
+
+def Tile.offset (r : Tile) : Term :=
+  .bin .wide (.low (.bin .shl (.bin .add32
+    (.bin .add32 (.bin .mul32 r.token r.pitch) (.bin .shl (minor r.divisor) (.num 4)))
+    (.low (.bin .band (.low .tid) (.num 15)))) (.num 2))) (.num 4)
+
+/-- Read the dimensions off a plain offset. `Tile.check` compares all of it. -/
+def parse : Term → Option Tile
+  | .bin .wide (.bin .shl (.bin .add32 (.bin .add32
+      (.bin .mul32 (.bin .add32 (.bin .shl (.bin .div32 _ m) _) _) pitch) _) _) _) _ =>
+    some ⟨narrow m,narrow pitch⟩
+  | _ => none
+
+/-- Either both dimensions come from the same row count, or a path
+    comparison proves enough room for all remainder tiles, including padding. -/
+def Tile.room (r : Tile) (k : Shape) (path : Path) : Bool :=
+  (match r.divisor with
+   | .low (.bin .shr x (.num 6)) => r.pitch == .low (.bin .shr x (.num 2))
+   | _ => false) ||
+  (k.bound path r.divisor ≤ 2^28 &&
+    has path (.bin .le (.bin .shl r.divisor (.num 4)) r.pitch))
+
+theorem Tile.room_sound {r : Tile} {k path u} (su : k.sound u) (hs : Holds u path)
+    (mw : word r.divisor) (ok : r.room k path) : r.divisor.val u * 16 ≤ r.pitch.val u := by
+  rcases Bool.or_eq_true_iff.mp ok with same | guard
+  · split at same <;> try contradiction
+    rename_i x h
+    rw [h,beq_iff_eq.mp same]
+    simp only [Term.val,Term.eval,Bin.eval,Nat.shiftRight_eq_div_pow,
+      show min 32 6 = 6 by decide,show min 32 2 = 2 by decide]
+    omega
+  · obtain ⟨bound,mem⟩ := Bool.and_eq_true_iff.mp guard
+    have lt := Nat.lt_of_lt_of_le (bound_sound su hs) (of_decide_eq_true bound)
+    rw [Nat.mod_eq_of_lt (word_sound u mw)] at lt
+    have h : (r.divisor.val u <<< 4) % 2^32 ≤ r.pitch.val u := test_true (has_sound hs mem)
+    rw [Nat.shiftLeft_eq] at h
+    omega
+
+/-- Bound the full product *before* truncation. A bound on the final
+    shifted address cannot distinguish a wrapped write from a low one.
+    The path must give a nonzero divisor `m`, `16*m ≤ pitch` (or both as
+    shifts of one row count), and `Q*64*P ≤ 2^30` for `⌊cta/m⌋ < Q` and
+    `pitch ≤ P`. Then every word index `4*rank` is below `2^32`. For
+    `pitch = rows/4`, `rows ≤ 65536` with `⌊cta/m⌋ < 1024` is enough. -/
+def Tile.check (r : Tile) (k : Shape) (s : Site) :=
+  plain s.offset == plain r.offset && s.width ≤ 16 && k.lanes ≤ 1024 &&
+  r.divisor.const && r.pitch.const && word r.divisor && word r.pitch &&
+  has s.path (.bin .ne r.divisor (.num 0)) && r.room k s.path &&
+  k.bound s.path (major r.divisor) * 64 * (k.bound s.path r.pitch - 1) ≤ 2^30
+
+theorem digits {m : Term} {u : Input} (g : u.cta < 2^32) (mw : word m) :
+    (major m).val u = u.cta / m.val u ∧ (minor m).val u = u.cta % m.val u := by
+  have q : (major m).val u = u.cta / m.val u := by
+    change (u.cta % 2^32 % 2^32 / (m.val u % 2^32)) % 2^32 = _
+    rw [Nat.mod_mod,Nat.mod_eq_of_lt g,Nat.mod_eq_of_lt (word_sound u mw),
+      Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self ..) g)]
+  refine ⟨q,?_⟩
+  change ((u.cta % 2^32 % 2^32 + 2^32 - ((major m).val u * m.val u) % 2^32 % 2^32) % 2^32) % 2^32 = _
+  rw [q,Nat.mod_eq_sub_div_mul (x := u.cta) (k := m.val u)]
+  have := Nat.div_mul_le_self u.cta (m.val u)
   omega
+
+theorem Tile.offset_val {r : Tile} {u : Input} (g : u.cta < 2^32) (t : u.tid < 1024)
+    (mw : word r.divisor) :
+    r.offset.val u = (gridRank (r.divisor.val u) (r.pitch.val u) 64 16 u.cta u.tid * 4 % 2^32) * 4 := by
+  obtain ⟨q,rem⟩ := digits g mw
+  have row : (Term.low (.bin .shr (.low .tid) (.num 4))).val u = u.tid / 16 := by
+    change ((u.tid % 2^32 % 2^32) >>> 4) % 2^32 = _
+    rw [Nat.shiftRight_eq_div_pow]
+    omega
+  have col : (Term.low (.bin .band (.low .tid) (.num 15))).val u = u.tid % 16 := by
+    change (u.tid % 2^32 &&& 2^4-1) % 2^32 % 2^32 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod]
+    omega
+  have tok : r.token.val u = (u.cta / r.divisor.val u * 64 + u.tid / 16) % 2^32 := by
+    change (((major r.divisor).val u <<< 6) % 2^32 +
+      (Term.low (.bin .shr (.low .tid) (.num 4))).val u) % 2^32 % 2^32 = _
+    rw [row,q,Nat.shiftLeft_eq,Nat.mod_mod,Nat.mod_add_mod]
+  change (((((r.token.val u * r.pitch.val u) % 2^32 +
+    ((minor r.divisor).val u <<< 4) % 2^32) % 2^32 +
+    (Term.low (.bin .band (.low .tid) (.num 15))).val u) % 2^32) <<< 2) % 2^32 % 2^32 % 2^32 * 4 = _
+  simp only [tok,rem,col,gridRank,Nat.shiftLeft_eq,Nat.mod_mod,Nat.mod_mul_mod,
+    Nat.mod_add_mod,Nat.add_mod_mod,Nat.add_assoc]
+
+structure Tile.Owns (r : Tile) (s : Site) (u : Input) : Prop where
+  fixedM : r.divisor.const
+  fixedP : r.pitch.const
+  pos : 0 < r.divisor.val u
+  room : r.divisor.val u * 16 ≤ r.pitch.val u
+  lane : u.tid / 16 < 64
+  width : s.width ≤ 16
+  addr : s.offset.val u = gridRank (r.divisor.val u) (r.pitch.val u) 64 16 u.cta u.tid * 16
+
+theorem Tile.check_sound {r : Tile} {s k u} (su : k.sound u) (hs : Holds u s.path)
+    (ok : r.check k s) : r.Owns s u := by
+  simp only [check,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨addr,width⟩,lanes⟩,fm⟩,fp⟩,mw⟩,pw⟩,nz⟩,space⟩,bound⟩ := ok
+  have pos : r.divisor.val u ≠ 0 := test_true (has_sound hs nz)
+  have room := room_sound su hs mw space
+  have g := Nat.lt_of_lt_of_le su.cta su.grid
+  have t := Nat.lt_of_lt_of_le su.tid lanes
+  refine ⟨fm,fp,Nat.pos_of_ne_zero pos,room,by omega,width,?_⟩
+  have q := bound_sound (x := major r.divisor) su hs
+  rw [Nat.mod_eq_of_lt (word_sound u (x := major r.divisor) rfl),(digits (by omega) mw).1] at q
+  have p := bound_sound (x := r.pitch) su hs
+  rw [Nat.mod_eq_of_lt (word_sound u pw)] at p
+  have token : u.cta / r.divisor.val u * 64 + u.tid / 16 < k.bound s.path (major r.divisor) * 64 := by omega
+  have high := Nat.mul_le_mul token (show r.pitch.val u ≤ k.bound s.path r.pitch - 1 by omega)
+  rw [Nat.succ_mul] at high
+  have inner := grid_inner_lt (Nat.pos_of_ne_zero pos) (by decide) room u.cta u.tid
+  have fit : gridRank (r.divisor.val u) (r.pitch.val u) 64 16 u.cta u.tid * 4 < 2^32 := by
+    unfold gridRank
+    omega
+  rw [← plain_val,addr,plain_val,offset_val (by omega) t mw,Nat.mod_eq_of_lt fit,Nat.mul_assoc]
+
+def check (k : Shape) (g : List Site) :=
+  (g.head?.bind (parse <| plain ·.offset)).any fun r => g.all (r.check k)
+
+theorem check_sound {k g u v} {s t : Site} (ok : check k g)
+    (ms : s ∈ g) (mt : t ∈ g) (su : k.sound u) (sv : k.sound v) (same : u.launch = v.launch)
+    (hs : Holds u s.path) (ht : Holds v t.path) (ne : (u.cta,u.tid) ≠ (v.cta,v.tid)) :
+    Core.RaceFree.Apart (s.offset.val u) s.width (t.offset.val v) t.width := by
+  simp only [check,Option.any_eq_true,List.all_eq_true] at ok
+  obtain ⟨r,_,all⟩ := ok
+  have a := Tile.check_sound su hs (all s ms)
+  have b := Tile.check_sound sv ht (all t mt)
+  rw [a.addr,b.addr,← const_val a.fixedM same,← const_val a.fixedP same]
+  exact Core.RaceFree.cells_apart (a := 0) (b := 0)
+    (fun eq => ne (gridRank_unique a.pos (by decide) a.room a.lane b.lane eq))
+    (by simpa using a.width) (by simpa using b.width)
+
+end Grid
 
 def regions (k : Shape) (n : Nat) (g : List Site) : Option (List Region) :=
   g.mapM fun s => (s.cells k n).map (region s)
@@ -375,7 +577,7 @@ def linear (k : Shape) (p : PtxPolicy) (g : List Site) (localOnly : Bool := fals
   let n := if localOnly then 4 else
     (g.head?.bind fun s => (p.buffers.find? (·.name == s.name)).map BufferSpec.stride).getD 4
   ((regions k n g).any fun rs => pairs k localOnly (coalesce rs) || pairs k localOnly rs) ||
-    partitioned k g localOnly
+    partitioned k g localOnly || Grid.check k g
 
 theorem linear_sound {k : Shape} {p g u v localOnly} {s t : Site} (ok : linear k p g localOnly)
     (ms : s ∈ g) (mt : t ∈ g) (su : k.sound u) (sv : k.sound v) (launch : u.launch = v.launch)
@@ -383,6 +585,8 @@ theorem linear_sound {k : Shape} {p g u v localOnly} {s t : Site} (ok : linear k
     (cta : localOnly → u.cta = v.cta) (conflict : s.kind.conflicts t.kind)
     (sw : 0 < s.width) (tw : 0 < t.width) :
     s.offset.val u + s.width ≤ t.offset.val v ∨ t.offset.val v + t.width ≤ s.offset.val u := by
+  rcases Bool.or_eq_true_iff.mp ok with ok | ok
+  case inr => exact Grid.check_sound ok ms mt su sv launch hs ht ne
   rcases Bool.or_eq_true_iff.mp ok with ok | ok
   case inr => exact partitioned_sound ok cta ms mt su sv hs ht ne
   simp only [Option.any_eq_true,regions,Bool.or_eq_true] at ok
@@ -852,10 +1056,6 @@ theorem tile_block {a base : Nat} (da : a ∣ base) (b pitch x y : Nat) :
     omega
   rw [tile,rem,Nat.add_mul _ _ a,Nat.mul_right_comm _ (pitch/b),eq]
 
-/-- The split need not assume a perfect rectangle. Two equal quotients
-    and two equal modular residuals determine the original group. -/
-def major (p : Term) : Term := .low (.bin .div32 (.low .cta) p)
-def minor (p : Term) : Term := .low (.bin .sub32 (.low .cta) (.bin .mul32 (major p) p))
 def first (p start : Term) : Term := .bin .sub32 (minor p) start
 def second (p bias : Term) : Term := .low (.bin .add32 bias (major p))
 

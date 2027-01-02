@@ -47,6 +47,12 @@ theorem xorLimit_sound {x y a b : Nat} (hx : x ≤ a) (hy : y ≤ b) :
   Nat.xor_lt_two_pow (Nat.lt_of_le_of_lt (Nat.le_trans hx (Nat.le_max_left a b)) Nat.lt_log2_self)
     (Nat.lt_of_le_of_lt (Nat.le_trans hy (Nat.le_max_right a b)) Nat.lt_log2_self)
 
+theorem xor_injective {w : Nat} {x y c : BitVec w} (eq : x ^^^ c = y ^^^ c) : x = y :=
+  (BitVec.xor_left_inj c).mp eq
+
+theorem xor_masks_ne {w : Nat} (x : BitVec w) {a b : BitVec w} (ne : a ≠ b) :
+    x ^^^ a ≠ x ^^^ b := fun eq => ne ((BitVec.xor_right_inj x).mp eq)
+
 /-- Recover both digits of a non-wrapping linearization. -/
 theorem split_row {i j x y pitch : Nat} (hx : x < pitch) (hy : y < pitch)
     (eq : i*pitch + x = j*pitch + y) : i = j ∧ x = y := by
@@ -56,6 +62,30 @@ theorem split_row {i j x y pitch : Nat} (hx : x < pitch) (hy : y < pitch)
   · have := inj h; omega
   · omega
   · have := inj h; omega
+
+/-- A group selects a tile by quotient and remainder. The lane selects
+    a row and a column within it. The last row may have padding. -/
+def gridRank (m pitch height cols g t : Nat) :=
+  (g / m * height + t / cols) * pitch + (g % m * cols + t % cols)
+
+theorem grid_inner_lt {m pitch cols : Nat} (hm : 0 < m) (hc : 0 < cols)
+    (room : m * cols ≤ pitch) (g t : Nat) : g % m * cols + t % cols < pitch := by
+  have h := Nat.mul_le_mul_right cols (Nat.mod_lt g hm)
+  rw [Nat.succ_mul] at h
+  have := Nat.mod_lt t hc
+  omega
+
+theorem gridRank_unique {m pitch height cols g t g' t' : Nat}
+    (hm : 0 < m) (hc : 0 < cols) (room : m * cols ≤ pitch)
+    (ht : t / cols < height) (ht' : t' / cols < height)
+    (eq : gridRank m pitch height cols g t = gridRank m pitch height cols g' t') :
+    (g,t) = (g',t') := by
+  obtain ⟨rows,inner⟩ := split_row (grid_inner_lt hm hc room g t) (grid_inner_lt hm hc room g' t') eq
+  obtain ⟨q,i⟩ := split_row ht ht' rows
+  obtain ⟨r,j⟩ := split_row (Nat.mod_lt t hc) (Nat.mod_lt t' hc) inner
+  apply Prod.ext
+  · exact (Nat.div_add_mod g m).symm.trans (by rw [q,r,Nat.div_add_mod])
+  · exact (Nat.div_add_mod t cols).symm.trans (by rw [i,j,Nat.div_add_mod])
 
 theorem partition_ne {i j x y k : Nat} (different : i ≠ j)
     (hx : x < 2^k) (hy : y < 2^k) (hi : (i <<< k) + x < 2^32)
@@ -88,12 +118,13 @@ def coords (g l w : Nat) : Axis → Nat
   | .gid => (g*w+l) % 2^32
 
 inductive Bit where
-  | zero | source (a : Axis) (i : Nat) | any
+  | zero | source (a : Axis) (i : Nat) | inverted (a : Axis) (i : Nat) | any
   deriving DecidableEq, Repr
 
 def Bit.Holds (v : Axis → Nat) (b : Bool) : Bit → Prop
   | .zero => b = false
   | .source a i => b = (v a).testBit i
+  | .inverted a i => b = !(v a).testBit i
   | .any => True
 
 abbrev Bits := Nat → Bit
@@ -110,6 +141,12 @@ def bounded (limit : Nat) : Bits := fun i => if limit ≤ 2^i then .zero else .a
 def source (a : Axis) (limit : Nat) : Bits :=
   fun i => if limit ≤ 2^i then .zero else .source a i
 def mask (x : Bits) (m : Nat) : Bits := fun i => if m.testBit i then x i else .zero
+def xorMask (x : Bits) (m : Nat) : Bits := fun i =>
+  if m.testBit i then match x i with
+    | .source a j => .inverted a j
+    | .inverted a j => .source a j
+    | _ => .any
+  else x i
 def left (x : Bits) (k : Nat) : Bits := fun i => if i < k then .zero else x (i-k)
 def right (x : Bits) (k : Nat) : Bits := fun i => if k+i < 32 then x (k+i) else .zero
 def scale (x : Bits) (n : Nat) : Bits :=
@@ -149,6 +186,14 @@ theorem Valid.mask (h : Valid v x a) (m) : Valid v (x &&& m) (mask a m) := by
   cases e : m.testBit i <;> simp [Bits.mask,e]
   · rfl
   · exact h i hi
+
+theorem Valid.xorMask (h : Valid v x a) (m) : Valid v (x ^^^ m) (xorMask a m) := by
+  intro i hi
+  have valid := h i hi
+  rw [Nat.testBit_xor]
+  cases e : m.testBit i
+  · simpa [Bits.xorMask,e] using valid
+  · cases ha : a i <;> simp [Bits.xorMask,e,ha,Bit.Holds] at valid ⊢ <;> simp [valid]
 
 theorem Valid.left (h : Valid v x a) (k) : Valid v (x <<< k) (left a k) := by
   intro i hi
@@ -234,7 +279,7 @@ def Bits.layout (b : Bits) (groups lanes gids : Nat) : Layout :=
 
 def Layout.recovers (l : Layout) (axis : Axis) (n : Nat) :=
   n ≤ 2^32 && (List.range 32).all fun i =>
-    n ≤ 2^i || l.fields.any fun f => f.2 == .source axis i
+    n ≤ 2^i || l.fields.any fun f => f.2 == .source axis i || f.2 == .inverted axis i
 
 def Layout.check (l : Layout) (noWrap : Bool) (localOnly : Bool := false) :=
   (noWrap && l.recovers .gid l.gids) ||
@@ -253,6 +298,22 @@ theorem Bits.owns {b g t w x groups lanes gids} (h : Valid (coords g t w) x b)
   intro f hf
   obtain ⟨i,mem,rfl⟩ := List.mem_map.mp hf
   exact h i (List.mem_range.mp mem)
+
+/-- Keep only coordinates encoded at the same position and polarity at
+    every site. Offsets, padding bits and redundant swizzle bits may differ. -/
+def Layout.common (l : Layout) (ls : List Layout) : Layout :=
+  { l with fields := l.fields.filter fun f => ls.all fun r => r.fields.contains f }
+
+def Layout.within (r l : Layout) : Bool :=
+  r.groups ≤ l.groups && r.lanes ≤ l.lanes && r.gids ≤ l.gids
+
+theorem Layout.Owns.common {l r : Layout} {ls g t w x}
+    (owns : r.Owns g t w x) (mem : r ∈ ls) (ok : r.within l) :
+    (l.common ls).Owns g t w x := by
+  simp only [within,Bool.and_eq_true,decide_eq_true_eq] at ok
+  exact ⟨Nat.lt_of_lt_of_le owns.group ok.1.1,Nat.lt_of_lt_of_le owns.lane ok.1.2,
+    Nat.lt_of_lt_of_le owns.gid ok.2,fun f hf =>
+      owns.holds f (List.contains_iff_mem.mp (List.all_eq_true.mp (List.mem_filter.mp hf).2 r mem))⟩
 
 theorem Layout.unique {l : Layout} {g t h u w x nw localOnly}
     (a : l.Owns g t w x) (b : l.Owns h u w x) (ok : l.check nw localOnly) (cta : localOnly → g = h)
@@ -273,8 +334,10 @@ theorem Layout.unique {l : Layout} {g t h u w x nw localOnly}
     obtain ⟨f,hf,eq⟩ := (check.2 i hi).resolve_left small
     have va := a.holds f hf
     have vb := b.holds f hf
-    rw [eq] at va vb
-    exact Eq.trans (Eq.symm va) vb
+    rcases eq with eq | eq <;> rw [eq] at va vb
+    · exact Eq.trans (Eq.symm va) vb
+    · simp only [Bit.Holds] at va vb
+      simpa using va.symm.trans vb
   simp only [check,Bool.or_eq_true,Bool.and_eq_true] at ok
   rcases ok with ⟨nw,ok⟩ | ⟨gc,lc⟩
   · have eq := recover ok a.gid b.gid
@@ -284,8 +347,8 @@ theorem Layout.unique {l : Layout} {g t h u w x nw localOnly}
 
 def Apart (x w y z : Nat) := x + w ≤ y ∨ y + z ≤ x
 
-theorem fields_apart {i j stride a b : Nat} (ne : i ≠ j) (ha : a+4 ≤ stride) (hb : b+4 ≤ stride) :
-    Apart (i*stride+a) 4 (j*stride+b) 4 := by
+theorem cells_apart {i j stride a b w z : Nat} (ne : i ≠ j) (ha : a+w ≤ stride) (hb : b+z ≤ stride) :
+    Apart (i*stride+a) w (j*stride+b) z := by
   unfold Apart
   rcases Nat.lt_or_gt_of_ne ne with h | h
   · have := Nat.mul_le_mul_right stride h
@@ -294,6 +357,14 @@ theorem fields_apart {i j stride a b : Nat} (ne : i ≠ j) (ha : a+4 ≤ stride)
   · have := Nat.mul_le_mul_right stride h
     rw [Nat.succ_mul] at this
     omega
+
+theorem fields_apart {i j stride a b : Nat} (ne : i ≠ j) (ha : a+4 ≤ stride) (hb : b+4 ≤ stride) :
+    Apart (i*stride+a) 4 (j*stride+b) 4 := cells_apart ne ha hb
+
+theorem xor_apart {n : Nat} {i j c : BitVec n} {stride a b w z : Nat}
+    (ne : i ≠ j) (ha : a+w ≤ stride) (hb : b+z ≤ stride) :
+    Apart ((i ^^^ c).toNat*stride+a) w ((j ^^^ c).toNat*stride+b) z :=
+  cells_apart (fun eq => ne (xor_injective (BitVec.eq_of_toNat_eq eq))) ha hb
 
 /-- Retain self-pairs. One instruction runs in many different invocations. -/
 def pairs (kind : α → AccessKind) (separate : α → α → Bool) (xs : List α) :=

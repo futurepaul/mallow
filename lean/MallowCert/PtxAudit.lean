@@ -524,6 +524,52 @@ private def racePolicy (threads stride : Nat) : PtxPolicy :=
 
 open Lean in
 run_cmd do
+  let p := racePolicy 128 4
+  let m := witness []
+  let check := fun sites => staticOn m p (2^31) sites
+  let rows := Term.low (.scalar "param_a")
+  let divisor := Term.low (.bin .shr rows (.num 6))
+  let r : Grid.Tile := ⟨divisor,.low (.bin .shr rows (.num 2))⟩
+  let nz := Term.bin .ne divisor (.num 0)
+  let small := Term.bin .le rows (.num 65536)
+  let tiles := Term.bin .lt (Packed.major divisor) (.num 1024)
+  let store := fun (tile : Grid.Tile) path => Site.mk 0 (.global "out") .write tile.offset 16 path
+  let good := store r [nz,small,tiles]
+  let short := store {r with pitch := .low (.bin .shr rows (.num 3))} [nz,small,tiles]
+  -- Inlining a lease drops a move. It must not change the verdict.
+  let inline := {good with offset := Grid.plain good.offset}
+  unless inline.offset != good.offset && check [good] && check [inline] &&
+      !check [{inline with path := [nz,small]}] && !check [short] && !check [store r [small,tiles]] &&
+      !check [store r [nz,small]] && !check [store r [nz,tiles]] &&
+      !check [{good with width := 17}] do
+    throwError "PTX quotient/remainder tile bounds"
+  -- With no product bound, even a single CTA races. Both vector stores
+  -- pass the token and output checks after the u32 address wraps to zero.
+  let a : Launch := ⟨1,[⟨"out",4096,4,4,true⟩],fun _ => 0,fun n => if n == "param_a" then 2^30 else 5⟩
+  let atWord := match r.offset with | .bin .wide i _ => i | _ => .top
+  let raw := store r [nz,.bin .lt r.token (.low (.scalar "param_b")),.bin .lt atWord (.num 4294950000),
+    .bin .le (.bin .add64 atWord (.num 4)) (.len "out")]
+  unless launchOK p a && !check [raw] && !raceOn m p a [raw] && [0,64].all (fun tid =>
+      let u : Input := {launch := a, cta := 0, tid}
+      raw.offset.val u == 0 && raw.path.all fun f => f.val u != 0) do
+    throwError "PTX accepted a wrapped vector store"
+  let lane := Term.low .tid
+  let xor := fun x c => Term.bin .xor32 x (.num c)
+  let write := fun i w => Site.mk 0 (.shared "ws" 0) .write (.bin .wide (.low i) (.num 4)) w []
+  let row := Term.bin .shr lane (.num 1)
+  let half := Term.bin .band lane (.num 1)
+  let sw := Term.bin .band (.bin .shr row (.num 2)) (.num 1)
+  let base := Term.bin .add32 (.bin .shl half (.num 7)) (.bin .shl row (.num 1))
+  let bank := fun b => Term.bin .shl (.bin .band (.bin .add32 base b) (.num 255)) (.num 2)
+  let stores := fun c => [write (bank sw) 4,write (.bin .add32 (bank sw) (.num 1)) 4,
+    write (bank (xor sw c)) 4]
+  unless check (stores 1) && !check (stores 2) && check [write (xor lane 1) 4] &&
+      !check [write (xor lane 1) 4,write lane 4] && !check [write (xor lane 1) 8] &&
+      !check [write (xor (.bin .band lane (.num 63)) 1) 4] do
+    throwError "PTX XOR swizzle changed lane ownership"
+
+open Lean in
+run_cmd do
   -- The store loop of attn_fin. Keep the loop snapshot, its stride fact
   -- and the low-word casts from the PTX moves in the static check.
   let p := racePolicy 128 4

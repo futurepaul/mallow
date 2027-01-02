@@ -2338,6 +2338,126 @@ test "PTX scalar inclusive unit loops explain wrap before following nested or fl
     }
 }
 
+/// One vector tile per quotient and remainder. `bounds` must keep the whole
+/// u32 address, token row times pitch, below 2^32 before it is scaled.
+priv fn quotient_grid_source(bounds: str) -> str {
+    """
+    target ptx;
+    gpu proc store_2d(out: mut buffer<f32>, n_tok: u32, rows: u32) workgroup(128) {
+      lease tid: u32 = local_id.x;
+      lease m: u32 = rows >> 6;
+      if m == 0 { return; }
+      lease q: u32 = group_id.x / m;
+      lease r: u32 = group_id.x - q * m;
+      lease stride: u32 = rows >> 2;
+      lease tok: u32 = (q << 6) + (tid >> 4);
+      if $bounds tok < n_tok {
+        lease at: u32 = (tok * stride + (r << 4) + (tid & 15)) << 2;
+        if at < 4294950000 && u64(at) + 4 <= out.len {
+          st_v4_f32(out, at, f32x4(0.0, 0.0, 0.0, 0.0));
+        }
+      }
+    }
+    """
+}
+
+/// The same tile with an independent divisor and row stride.
+priv fn stride_grid_source() -> str {
+    quotient_grid_source("m <= 4096 && (m << 4) <= stride && stride <= 16384 && q < 1024 &&")
+        .replace("rows: u32)", "m: u32, stride: u32)")
+        .replace("lease m: u32 = rows >> 6;", "")
+        .replace("lease stride: u32 = rows >> 2;", "")
+}
+
+priv fn xor_swizzle_source() -> str {
+    """
+    target ptx;
+    gpu proc swizzle(out: mut buffer<f32>) workgroup(128) {
+      shared ws: [u32; 1024];
+      lease tid: u32 = local_id.x;
+      lease row: u32 = tid >> 1;
+      lease half: u32 = tid & 1;
+      lease sw: u32 = (row >> 2) & 1;
+      lease b0: u32 = (((half << 7) + (row << 1) + sw) & 255) << 2;
+      lease b1: u32 = (((half << 7) + (row << 1) + (sw ^ 1)) & 255) << 2;
+      ws[b0] = tid;
+      ws[b0 + 1] = tid;
+      ws[b1] = tid;
+      barrier();
+      lease i: u32 = global_id.x;
+      if u64(i) < out.len { out[i] = f32(ws[tid]); }
+    }
+    """
+}
+
+/// True when `--require-ptx-race-static` accepts the kernel.
+priv fn race_static(source: str) -> bool needs { mallow.verify.MwCert } {
+    let a = gpu_artifact(source)
+    match mallow.verify.ptx_race_scope_inproc(a.policy, a.cert, a.ptx) {
+        .Some(scope) => scope.is_static()
+        .None => false
+    }
+}
+
+test "PTX quotient grids are static only with a nonzero divisor, enough stride and no u32 wrap" {
+    provide { mallow.verify.MwCert } {
+        let bounds = "rows <= 65536 && q < 1024 &&"
+        let src = quotient_grid_source(bounds)
+        assert race_static(src)
+        // 2^26 token rows times 2^14 words, times four, is exactly 2^32.
+        // One more quotient or a longer stride may wrap onto an earlier row.
+        for weak in ["", "rows <= 65536 &&", "q < 1024 &&", "rows <= 65540 && q < 1024 &&", "rows <= 65536 && q < 1025 &&"] {
+            assert !race_static(quotient_grid_source(weak))
+        }
+        assert !race_static(src.replace("rows >> 2", "rows >> 3"))
+        assert !race_static(src.replace("(r << 4)", "(r << 3)"))
+        assert !race_static(src.replace("(q << 6)", "(q << 5)"))
+        // Naming a subterm adds a move. It must not change the verdict.
+        let named = src.replace("lease tok: u32 = (q << 6) + (tid >> 4);",
+            "lease row: u32 = tid >> 4; lease col: u32 = tid & 15; lease tok: u32 = (q << 6) + row;")
+            .replace("(tid & 15)", "col")
+        assert named.contains("+ col") && race_static(named)
+
+        // The source verifier rejects an unguarded divisor. So does Lean alone.
+        let zero = "if m == 0 { return; }"
+        assert src.contains(zero)
+        let c = mallow.ir.compile_to_ir(src.replace(zero, ""), .Some(.Ptx))
+        assert mallow.diag.has_code(mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags, "E0341")
+        let a = gpu_artifact(src.replace(zero, ""))
+        assert mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx) is .Rejected
+
+        let stride = stride_grid_source()
+        assert race_static(stride)
+        for missing in ["m <= 4096 && ", "(m << 4) <= stride && ", "stride <= 16384 && ", "q < 1024 && "] {
+            assert stride.contains(missing)
+            assert !race_static(stride.replace(missing, ""))
+        }
+        assert !race_static(stride.replace("(m << 4) <= stride", "(m << 3) <= stride"))
+    }
+}
+
+test "PTX shared XOR swizzles keep one owner per word and reject aliases" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = xor_swizzle_source()
+        assert race_static(src)
+        let _ = llm_checked(src, true)
+        for (good, bad) in [
+            ("sw ^ 1", "sw ^ 2"),             // enters the row field
+            ("sw ^ 1", "sw ^ 128"),           // enters the half field
+            ("(sw ^ 1)) & 255", "(sw ^ 1)) & 127"), // drops the half
+            ("ws[b1]", "ws[b0 ^ 8]"),         // the next row's first word
+            ("ws[b1]", "ws[(tid & 63) ^ 1]"), // two lanes for each word
+        ] {
+            assert src.contains(good)
+            let a = gpu_artifact(src.replace(good, bad))
+            let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
+            if !(status is .Rejected) { std.sys.Stdio.eprintln("accepted $bad") }
+            assert status is .Rejected
+            assert mallow.verify.mach_check_error(status).contains("race")
+        }
+    }
+}
+
 @timeout(ms: 180000)
 test "PTX check and build enforce static race scope before publishing" {
     provide { std.sys.Host } {
@@ -2378,6 +2498,26 @@ test "PTX check and build enforce static race scope before publishing" {
                 assert rejected.status == (.Code { code: 1 }) && rejected.stdout.is_empty()
                 assert rejected.stderr.contains("--require-ptx-race-static") && rejected.stderr.contains(scope)
             }
+        }
+        let guarded = quotient_grid_source("rows <= 65536 && q < 1024 &&")
+        for source in [guarded.clone(), stride_grid_source(), xor_swizzle_source()] {
+            std.sys.write_text(file, source)?
+            cmd.args = ["check", "--deny-unsafe", "--certify-inproc", "--require-ptx-race-static", file.clone()]
+            assert std.sys.Process.run(cmd)?.stdout.contains("ptx-race: ")
+        }
+        for (source, code) in [
+            (quotient_grid_source(""), "--require-ptx-race-static"),
+            (guarded.replace("rows >> 2", "rows >> 3"), "error[E0701]"),
+            (guarded.replace("if m == 0 { return; }", ""), "error[E0341]"),
+            (xor_swizzle_source().replace("sw ^ 1", "sw ^ 2"), "error[E0701]"),
+        ] {
+            std.sys.write_text(file, source)?
+            cmd.args = ["check", "--deny-unsafe", "--certify-inproc", "--require-ptx-race-static", file.clone()]
+            let rejected = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output, .. } => output
+                e => fail e
+            }
+            assert rejected.status == (.Code { code: 1 }) && rejected.stderr.contains(code)
         }
         for (body, scope) in [(race_store("gid"), "non-wrapping grids (grid <= 67108864)"),
             ("if tid == 0 { ${race_store("cta")} }", "all legal grids")] {

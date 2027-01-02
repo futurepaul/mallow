@@ -125,11 +125,11 @@ The next round writes to the other tile. By the time anyone can reuse the first,
 
 Clone the MIT-licensed source and run `./build.sh`. The 155 certificates cover memory safety of the engine's machine code. Browser correctness and the security of the Blood host remain separate questions. `brian` was tested against lean-web, Blood Browser, Ladybird's tests, WPT and test262.
 
-### Keep the Rust
+### Keep the Blood (or Rust)
 
-[This RFC 4180 CSV structural scanner](examples/benchmax_rust/README.md) marks commas and newlines outside quotes. One `unsafe extern "C"` declaration, one call site. Set `MALLOW_BENCHMAX=0` for pure Rust. Take the mask off the AVX-512 tail load and the overread test gets `E0341`. No object.
+The same RFC 4180 CSV structural scanner ships for both **[Blood](examples/benchmax_blood/README.md)** (a 1-line `provide { CsvScanner.Scalar }` → `provide { CsvScanner.Native }` swap) and **[Rust](examples/benchmax_rust/README.md)** (one `unsafe extern "C"` declaration, one call site). Set `MALLOW_BENCHMAX=0` for the pure host fallback. Take the mask off the AVX-512 tail load and the overread test gets `E0341`. No object.
 
-The scanner beat pure Rust (`cargo run --release`, `rustc -C target-cpu=native`) by **12.0×–16.3×** on a Ryzen 9 9950X3D and **16.2×–17.9×** on an Apple M4 Pro. We ran 31 interleaved pairs per buffer size (1, 4 and 16 MiB). **0 bytes different**.
+Across 31 interleaved pairs per buffer size (1, 4 and 16 MiB), the Lean-certified SIMD kernels beat pure Blood (`blood run --release`) by **20.2×–23.3×** on a Ryzen 9 9950X3D and **13.3×–14.7×** on an Apple M4 Pro, and beat pure Rust (`cargo run --release`, `rustc -C target-cpu=native`) by **12.0×–16.3×** on Ryzen and **16.2×–17.9×** on M4 Pro. **0 bytes different**.
 
 ### We kept your `bgrep`
 

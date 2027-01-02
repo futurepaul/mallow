@@ -1,0 +1,62 @@
+namespace mallow.verify
+
+// (func (export "f") (export "g") (param i32) (result i32) local.get 0)
+// plus a memory export and a custom section. The bytes also exercise NUL.
+priv fn wasm_import_fixture() -> Vec<u8> {
+    [0,97,115,109,1,0,0,0, 0,2,1,120, 1,6,1,96,1,127,1,127, 3,2,1,0,
+     5,3,1,0,1, 7,13,3,1,102,0,0,1,103,0,0,1,109,2,0, 10,6,1,4,0,32,0,11]
+}
+
+test "wasm_import validates and selects function exports" {
+    provide { std.sys.Host, MwCert } {
+        let b = wasm_import_fixture()
+        let .Ok(all) = import_wasm(b, [], "Example") else { assert false; return }
+        assert all.contains("namespace Example") && all.contains("def f_wasm") && all.contains("def g_wasm")
+        assert !all.contains("def m_wasm") && all.contains(mallow.runtime.sha256_hex(b))
+        let .Ok(one) = import_wasm(b, ["g", "g"], "RefWasm") else { assert false; return }
+        assert one.contains("def g_wasm") && !one.contains("def f_wasm")
+        assert import_wasm(b, ["f","missing"], "RefWasm") is .Err(e) && e.contains("missing")
+        assert import_wasm(b, ["m"], "RefWasm") is .Err(_)
+        assert import_wasm(b, [], "Foo\nend Foo") is .Err(_)
+        assert import_wasm(b, [], "theorem") is .Err(_)
+        b[37] = 34
+        let .Ok(escaped) = import_wasm(b, [], "RefWasm") else { assert false; return }
+        assert escaped.contains("wasm_hex_22_wasm")
+    }
+}
+
+test "wasm_import rejects malformed and impure modules" {
+    provide { std.sys.Host, MwCert } {
+        let b = wasm_import_fixture()
+        assert import_wasm(b.slice(0, b.len()-1), [], "RefWasm") is .Err(_)
+        b[4] = 2
+        assert import_wasm(b, [], "RefWasm") is .Err(e) && e.contains("version")
+        b[4] = 1
+        b[0] = 1
+        assert import_wasm(b, [], "RefWasm") is .Err(e) && e.contains("magic")
+        b[0] = 0
+        b[b.len()-3] = 64
+        assert import_wasm(b, [], "RefWasm") is .Err(e) && e.contains("memory.grow")
+        assert import_wasm([0,97,115,109,1,0,0,0,2,1,1], [], "RefWasm") is .Err(e) && e.contains("imports")
+    }
+}
+
+test "wasm_import CLI reads binary input and rejects missing exports before writing" {
+    provide { std.sys.Host, MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mallow_import_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let src = "$dir/input.wasm"
+        let out = "$dir/Ref.lean"
+        assert run_import_wasm(["import-wasm", src.clone()]) == 2
+        assert run_import_wasm(["import-wasm", src.clone(), "-o", "--export"]) == 2
+        assert run_import_wasm(["import-wasm", src.clone(), "-o", out.clone(), "-o", out.clone()]) == 2
+        assert run_import_wasm(["import-wasm", src.clone(), "-o", out.clone()]) == 1
+        std.sys.Fs.write(src, wasm_import_fixture())?
+        assert run_import_wasm(["import-wasm", src.clone(), "-o", out.clone(), "--export", "missing"]) == 1
+        assert (try std.sys.Fs.read(out)).is_err()
+        assert run_import_wasm(["import-wasm", src, "--export", "f", "-m", "Ref", "-o", out.clone()]) == 0
+        let text = std.sys.Fs.read_text(out)?
+        assert text.contains("namespace Ref") && text.contains("def f_wasm") && !text.contains("def g_wasm")
+    }
+}

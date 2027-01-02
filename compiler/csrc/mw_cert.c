@@ -109,6 +109,25 @@ static lean_obj_res copy_bytes(const uint8_t *data, size_t len) {
     return bytes;
 }
 
+extern lean_obj_res mw_lean_wasm_exports(lean_obj_arg bytes);
+
+uint32_t mw_cert_wasm_exports(const uint8_t *data, size_t len, uint8_t *dest, size_t capacity) {
+    error_len = 0;
+    if (!data || !len || !dest || len > 128u * 1024u * 1024u || !checker_ready()) return 0;
+    lean_object *result = mw_lean_wasm_exports(copy_bytes(data, len));
+    const uint8_t *p = lean_sarray_cptr(result);
+    size_t n = lean_sarray_size(result);
+    uint32_t written = 0;
+    if (n && !p[0]) {
+        copy_error((const char *)(p + 1), n - 1);
+    } else if (n && n <= capacity) {
+        memcpy(dest, p, n);
+        written = (uint32_t)n;
+    }
+    lean_dec(result);
+    return written;
+}
+
 uint32_t mw_cert_check_wire(const uint8_t *data, size_t len) {
     error_len = 0;
     if (len > 128u * 1024u * 1024u) return LIMIT_EXCEEDED;

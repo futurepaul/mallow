@@ -92,3 +92,12 @@ lean_lib Ieee754Audit where
 lean_exe «mw-ieee754-eval» where
   srcDir := "../tests/ieee754_golden"
   root := `Eval
+
+@[default_target]
+lean_lib WasmImportAudit where
+  roots := #[`MallowCert.Wasm.ImportAudit]
+
+@[default_target]
+lean_lib WasmOracleDemo where
+  srcDir := "../examples/wasm_oracle_demo"
+  roots := #[`RefWasm, `OracleX86, `OracleArm64, `OracleMachO, `Equiv]

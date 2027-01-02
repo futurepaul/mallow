@@ -84,6 +84,7 @@ mallow build --timings f.mlw -o f.o                       # where the millisecon
 mallow verify f.o --against f.mlw                         # check a file on disk again
 mallow verify f.ptx --against f.mlw --launch grid.ptl1    # one exact GPU launch is free of write races
 mallow export-lean f.mlw -o Impl.lean                     # embed an x86-64 ELF, ARM64 ELF/Mach-O or Wasm32 artifact in Lean
+mallow import-wasm ref.wasm --export f -o RefWasm.lean     # use a closed scalar Wasm function as the proof oracle
 mallow diff-lean f.mlw --proc f --lean Spec.f --lean-file Spec.lean  # test against Lean spec before proving
 
 mallow bindgen --c f.mlw -o f.h --c-abi-asm f_abi.s       # also --rust and --blood

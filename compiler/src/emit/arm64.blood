@@ -977,6 +977,12 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
     if fuel is .Some(r) {
         b.code.push(.Mov { w: .W64, d: .X15, n: mallow.isa.aapcs64_arg_reg(r) ?? .Xzr })
     }
+    if !b.recording && b.pr.is_export && !(b.pr.kind is .Unsafe) {
+        let base = b.caller_stack_base
+        b.caller_stack_base = 0
+        for i in 0..b.pr.requires_preds.len() { arm64_guard(mut b, params, i) }
+        b.caller_stack_base = base
+    }
     arm64_prologue(mut b, !b.is_leaf)
     let order = arm64_layout(mut b, elided)
     if !b.recording {
@@ -990,9 +996,6 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
         else if bi != 0 { b.code.block_pc[bi] = b.code.insns.len().to_u32() }
         if bi == 0 {
             arm64_enter(mut b, params)
-            if b.pr.is_export && !(b.pr.kind is .Unsafe) {
-                for i in 0..b.pr.requires_preds.len() { arm64_guard(mut b, i) }
-            }
         } else {
             b.code.label(".L_${b.pr.name}_bb${bi}")
         }
@@ -1074,40 +1077,49 @@ priv fn arm64_enter(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>) {
 }
 
 // Trap when a caller violates requirement `i` of an exported procedure.
-priv fn arm64_guard(mut b: Arm64Builder, i: u64) {
-    let pred = b.pr.requires_preds[i]
+priv fn arm64_guard(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, i: u64) {
+    let pred = mallow.verify.native_requires_pred(b.pr.requires_preds[i])
     let (ls, rs) = guard_signs(b.pr, pred)
-    let (.Some(lh), .Some(rh)) = (arm64_guard_atom(b, pred.lhs), arm64_guard_atom(b, pred.rhs)) else {
-        // No home holds this operand. Lean refuses the procedure.
-        b.code.push(.Brk { k: mallow.isa.ARM64_PROOF_TRAP })
-        return
-    }
     let ok = ".L_${b.pr.name}_req_${i}_ok"
-    let fail_label = ".L_${b.pr.name}_req_${i}_fail"
-    arm64_step(mut b)
-    if ls != rs {
-        let l = arm64_home_to_reg(mut b, lh, .X9)
-        let r = arm64_home_to_reg(mut b, rh, .X10)
-        b.code.jump(.Tbnz63 { n: if ls { l } else { r }, delta: 0 }, fail_label)
-        b.code.push(.Cmp { w: .W64, n: l, m: r })
-        b.code.jump(.BCond { c: arm64_cond_code(pred.op, false, true), delta: 0 }, ok)
+    let n = arm64_guard_atom(mut b, params, pred.lhs, .X9)
+    if pred.rhs is .Const(k) && arm64_fits(k) {
+        b.code.push(.CmpImm { w: .W64, n, k: k.to_u32() })
     } else {
-        let op = arm64_compare_homes(mut b, lh, rh, pred.op)
-        b.code.jump(.BCond { c: arm64_cond_code(op, ls, true), delta: 0 }, ok)
+        let m = arm64_guard_atom(mut b, params, pred.rhs, .X10)
+        if ls != rs {
+            b.code.push(.CmpImm { w: .W64, n: if ls { n } else { m }, k: 0 })
+            b.code.jump(.BCond { c: .Ge, delta: 0 }, "${ok}_sign")
+            b.code.push(.Brk { k: 1 })
+            b.code.label("${ok}_sign")
+        }
+        b.code.push(.Cmp { w: .W64, n, m })
     }
-    b.code.label(fail_label)
+    b.code.jump(.BCond { c: arm64_cond_code(pred.op, ls && rs, true), delta: 0 }, ok)
     b.code.push(.Brk { k: 1 })
     b.code.label(ok)
 }
 
-priv fn arm64_guard_atom(b: Arm64Builder, atom: mallow.ir.PredAtom) -> Option<Arm64Home> {
-    if atom is .Const(k) { return .Some(.Imm(k)) }
-    for p in b.pr.abi_params {
-        let h = b.homes[p.val.idx.to_u64()]
-        if atom is .Param(name) && name == p.name { return .Some(h.primary) }
-        if atom is .ParamLen(name) && name == p.name { return h.aux }
+priv fn arm64_guard_atom(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>,
+    atom: mallow.ir.PredAtom, dst: mallow.isa.Arm64Reg) -> mallow.isa.Arm64Reg {
+    if atom is .Const(k) {
+        emit_arm64_mov_imm(mut b, dst, k)
+        return dst
     }
-    .None
+    for p in params {
+        if atom is .ParamLen(name) && name == p.name && p.aux_loc is .Some(loc) {
+            return arm64_home_to_reg(mut b, arm64_len_home(loc), dst)
+        }
+        if atom is .Param(name) && name == p.name {
+            let h = arm64_param_home(p.loc, p.ty)
+            if h is .Reg(r) && mallow.ir.scalar_prim(p.ty) is .Some(.Bool | .U8 | .I8 | .U16 | .I16 | .U32 | .I32) {
+                arm64_extend(mut b, dst, r, p.ty)
+                return dst
+            }
+            return arm64_home_to_reg(mut b, h, dst)
+        }
+    }
+    b.code.push(.Brk { k: mallow.isa.ARM64_PROOF_TRAP })
+    dst
 }
 
 priv fn emit_arm64_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>, reversed_views: Set<u64>, helper: bool) -> str {

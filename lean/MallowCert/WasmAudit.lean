@@ -6,6 +6,7 @@ namespace MallowCert.Wasm
 
 #print axioms wasm_encode_eq_imp_step_eq
 #print axioms wasm_checked_step_eq
+#print axioms wasm_requires_violated_traps
 #print axioms wasm_bounded_export_terminates
 #print axioms wasm_bounded_calls_acyclic
 
@@ -476,7 +477,7 @@ def main (args : List String) : IO Unit := do
 open Lean in
 run_cmd do
   let env ← getEnv
-  let modules := [`MallowCert.WasmMach, `MallowCert.WasmMachine, `MallowCert.WasmCertify,
+  let modules := [`MallowCert.Wasm.Requires, `MallowCert.WasmMach, `MallowCert.WasmMachine, `MallowCert.WasmCertify,
                   `MallowCert.WasmObject, `MallowCert.WasmFfi, `MallowCert.Wasm.EncodeSound]
   let mut count : Nat := 0
   for (name, ci) in env.constants do

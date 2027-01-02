@@ -1,0 +1,102 @@
+namespace mallow.verify
+
+// Policy operands refer only to the public ABI, never allocated homes.
+// The same row encoding is used by MWP1, A6P1 and MWP.
+@derive(Copy)
+priv struct RequirementWord {
+    kind: u8
+    stack: bool
+    bits: u64
+    signed: bool
+}
+
+priv fn req_literal(n: i64) -> RequirementWord {
+    RequirementWord { kind: REQ_LITERAL, stack: false, bits: n.to_u64(), signed: false }
+}
+
+priv fn req_word(target: mallow.syntax.TargetArch, pr: SourceProc, atom: mallow.ir.PredAtom,
+    macho: bool) -> Option<RequirementWord> {
+    if atom is .Const(k) { return .Some(req_literal(k)) }
+    let end = 0u32
+    let local = 0u64
+    for p in pr.params {
+        let kind = match mallow.ir.scalar_prim(p.ty) {
+            .Some(.U8) => REQ_U8
+            .Some(.I8) => REQ_I8
+            .Some(.U16) => REQ_U16
+            .Some(.I16) => REQ_I16
+            .Some(.U32) => REQ_U32
+            .Some(.I32) => REQ_I32
+            .Some(.Bool) => REQ_BOOL
+            _ => REQ_WORD
+        }
+        let aux = atom is .ParamLen(n) && n == p.name
+        let loc = p.loc
+        let length = p.aux_loc
+        if target is .Arm64 {
+            loc = arm64_caller_word(loc, arm_policy_width(p).to_u32(), macho, mut end)
+            if length is .Some(a) { length = .Some(arm64_caller_word(a, A6P1_WIDTH64.to_u32(), macho, mut end)) }
+        }
+        if aux || (atom is .Param(n) && n == p.name) {
+            let signed = !aux && mallow.ir.is_signed_scalar(p.ty)
+            if aux {
+                let .Some(a) = length else { return .None }
+                loc = a
+                kind = REQ_WORD
+            }
+            if target is .Wasm32 {
+                if aux || (kind == REQ_WORD && mallow.isa.wasm_scalar_type(p.ty) is .Some(.I32)) { kind = REQ_U32 }
+                return .Some(RequirementWord { kind, signed, stack: false, bits: if aux { local + 1 } else { local } })
+            }
+            let bits = match loc {
+                .StackArg(off) => off.to_u64()
+                .Reg(i) => if target is .X86_64 {
+                    let .Some(r) = mallow.isa.sysv_arg_reg(i) else { return .None }
+                    r.to_u8().to_u64()
+                } else { i.to_u64() }
+            }
+            return .Some(RequirementWord { kind, signed, stack: loc is .StackArg(_), bits })
+        }
+        if target is .Wasm32 { local += mallow.isa.wasm_param_types(p.ty).len() }
+    }
+    .None
+}
+
+priv fn req_comparison(mut out: Vec<u8>, op: u8, lhs: RequirementWord, rhs: RequirementWord) {
+    out.push(op)
+    for a in [lhs, rhs] {
+        out.push(a.kind)
+        wire_flag(mut out, a.stack)
+        out.push_u64_le(a.bits)
+    }
+}
+
+priv fn wire_requires(mut out: Vec<u8>, target: mallow.syntax.TargetArch, pr: SourceProc, macho: bool) -> bool {
+    let rows: Vec<u8> = []
+    let count = 0u32
+    for raw in pr.requires_preds {
+        let pred = if target is .Wasm32 { raw.clone() } else { native_requires_pred(raw) }
+        let .Some(l) = req_word(target, pr, pred.lhs, macho) else { return false }
+        let .Some(r) = req_word(target, pr, pred.rhs, macho) else { return false }
+        let ls = if l.kind == REQ_LITERAL { r.signed } else { l.signed }
+        let rs = if r.kind == REQ_LITERAL { l.signed } else { r.signed }
+        if ls != rs {
+            req_comparison(mut rows, REQ_GES, if ls { l } else { r }, req_literal(0))
+            count += 1
+        }
+        let op = match pred.op {
+            .Eq => REQ_EQ
+            .Ne => REQ_NE
+            .Lt => if ls && rs { REQ_LTS } else { REQ_LTU }
+            .Le => if ls && rs { REQ_LES } else { REQ_LEU }
+            .Gt => if ls && rs { REQ_GTS } else { REQ_GTU }
+            .Ge => if ls && rs { REQ_GES } else { REQ_GEU }
+            _ => return false
+        }
+        req_comparison(mut rows, op, l, r)
+        count += 1
+    }
+    out.push_u32_le(count)
+    out.append_move(move rows)
+    true
+}

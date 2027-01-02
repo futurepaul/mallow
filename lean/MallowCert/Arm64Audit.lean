@@ -13,6 +13,7 @@ namespace MallowCert.Arm64
 #print axioms arm64_const_time_sound
 #print axioms arm64_checkObject_const_time_sound
 #print axioms arm64_checkObject_sound
+#print axioms arm64_requires_violated_traps
 #print axioms positiveCap_sound
 #print axioms sum_within
 #print axioms arm64_checkObject_cfg_tv_sound

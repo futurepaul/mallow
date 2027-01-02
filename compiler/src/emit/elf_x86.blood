@@ -53,8 +53,8 @@ priv fn Code.record_patch(mut c: Code, patch: mallow.isa.X86Patch, callees: u64 
     }
 }
 
-priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { ElfEmitError } {
-    let patch = mallow.isa.encode_x86_insn(mut c.buf, 0 - pr.real_sp_depth.to_i64(), ins)
+priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64) fails { ElfEmitError } {
+    let patch = mallow.isa.encode_x86_insn(mut c.buf, 0 - pr.caller_depth(pc).to_i64(), ins)
     if patch is .Invalid && ins is .VecPure { op: .RRR { .. } } {
         fail ElfEmitError { message: "invalid vector RRR widths or registers" }
     }
@@ -73,7 +73,7 @@ priv fn encode_proc(pr: X86Proc) -> EncodedProcLayout fails { ElfEmitError } {
     let offsets: Vec<u64> = [0]
     for pc in 0..insns.len() {
         let first = c.relocs.len()
-        c.insn(insns[pc], pr) catch {
+        c.insn(insns[pc], pr, pc) catch {
             ElfEmitError { message } => fail ElfEmitError { message: "${pr.name} PC $pc: $message" }
         }
         c.end_insn(mut offsets, first, if insns[pc] is .StackZero { .. } { 19 } else { 15 })?
@@ -1187,7 +1187,7 @@ priv fn unsafe_text(pr: X86Proc, scope: RawScope, globals: Map<str, u32>, procs:
         match insns[pc] {
             .Mach(ins) => {
                 if ins is .StackZero { .. } { limit = 19 }
-                c.insn(ins, pr) catch {
+                c.insn(ins, pr, pc) catch {
                     ElfEmitError { message } => fail ElfEmitError { message: "${pr.name} PC $pc: $message" }
                 }
             }

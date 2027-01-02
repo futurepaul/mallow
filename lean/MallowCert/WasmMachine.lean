@@ -1,3 +1,4 @@
+import MallowCert.Core.Requires
 import MallowCert.WasmMach
 
 namespace MallowCert.Wasm
@@ -15,6 +16,7 @@ structure Protection where
 
 structure WasmPolicy extends Policy where
   protection : List Protection := []
+  predicates : List (List Core.RequiresPred) := []
   deriving Repr, DecidableEq, BEq
 
 def WasmPolicy.mode (p : WasmPolicy) (k : Nat) := p.protection[k]?.getD {}

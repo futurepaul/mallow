@@ -1279,21 +1279,26 @@ test "arm64 requires and check traps certify as ELF64 and Mach-O and stop with S
         std.sys.Stdio.eprintln("A64 traps: ${traps.len()} BRK in $words identical words")
         assert traps.len() == 9
         // Turn each trap into a no-op in both the certificate and the object.
-        // The three slice kernels then lose the fact that bounds their loads.
+        // Even memory-safe scalar guards are mandatory. The last BRK
+        // belongs to a body-level "check", outside the export contract.
         let policy = emit_arm64_policy_from_ir(c.ir, .Elf64)?
-        let unbounded = 0u64
+        let darwin = emit_arm64_policy_from_ir(c.ir, .MachO64)?
+        let rejected = 0u64
         for trap in traps {
             let open = obj.clone()
             open.text = std.bytes.Bytes.new()
             for pc in 0..words {
                 open.text.push_u32_le(if pc == trap { 0xaa0903e9 } else { arm_text_word(obj.text.view_of(), pc) })
             }
-            let status = mallow.verify.check_arm64_object_inproc(policy, arm_certificate(open)?, arm_elf(open)?)
-            if status is .Ok { continue }
-            assert mallow.verify.mach_check_error(status).contains("memory bounds")
-            unbounded += 1
+            let cert = arm_certificate(open)?
+            for (wire, file) in [(policy.clone(), arm_elf(open)?), (darwin.clone(), arm_macho(open)?)] {
+                let status = mallow.verify.check_arm64_object_inproc(wire, cert, file)
+                if trap == traps[8] { assert status is .Ok; continue }
+                assert status is .Rejected && mallow.verify.mach_check_error(status).contains("invalid requires guard")
+                rejected += 1
+            }
         }
-        assert unbounded == 3
+        assert rejected == 16
         std.sys.Fs.write("$dir/kernels.o", elf)?
         std.sys.write_text("$dir/driver.c", """
             typedef unsigned long U;

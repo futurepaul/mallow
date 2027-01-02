@@ -1,3 +1,4 @@
+import MallowCert.X86.Requires
 import MallowCert.PolicyWire
 import MallowCert.Wire
 import MallowCert.X86.EncodeSound
@@ -964,9 +965,13 @@ def checkX86Sandbox (p : ModulePolicy) (m : WireMachModule) : Bool :=
     | some r => m.procs.any fun b => b.name == x.name &&
         checkFuelModule m.toProgramModule (b.toBundle m) r
 
+def checkX86Requires (p : X86Policy) (m : WireMachModule) : Bool :=
+  p.attributes.all fun row => m.procs.all fun b =>
+    b.name != row.name || X86.Guards.check (b.toBundle m).prog row.predicates
+
 def checkX86Module (p : X86Policy) (m : WireMachModule) : Bool :=
   checkModuleWithPolicy p.base.toPublicPolicy m.toProgramModule && checkX86Sandbox p.base m &&
-    checkCT p m
+    checkCT p m && checkX86Requires p m
 
 def certifyX86WireWithPolicy (policy wire : ByteArray) : UInt32 :=
   match decodeX86Policy policy, decodeWireMachModule wire with
@@ -1055,7 +1060,7 @@ theorem checkObject_extended {pb wb elf : ByteArray}
     ∃ p wm, decodeX86Policy pb = some p ∧ decodeWireMachModule wb = some wm ∧
       ObjectCorrespondence p.base.toPublicPolicy wm elf ∧ checkX86Sandbox p.base wm = true ∧
       checkModuleWithPolicy p.base.toPublicPolicy wm.toProgramModule = true ∧
-      checkCT p wm = true := by
+      checkCT p wm = true ∧ checkX86Requires p wm = true := by
   unfold checkObjectWithPolicy at ok
   split at ok
   · rename_i p wm hp hm
@@ -1066,9 +1071,9 @@ theorem checkObject_extended {pb wb elf : ByteArray}
       split at ok
       · rename_i both
         simp only [checkX86Module,Bool.and_eq_true] at both
-        obtain ⟨hv',⟨⟨safe,sandbox⟩,ct⟩⟩ := both
+        obtain ⟨hv',⟨⟨⟨safe,sandbox⟩,ct⟩,guards⟩⟩ := both
         exact ⟨p, wm, hp, hm, checkObjectWithPolicy_sound
-          (by simp [validateElfAgainstModule, hv, hv']) safe, sandbox, safe, ct⟩
+          (by simp [validateElfAgainstModule, hv, hv']) safe, sandbox, safe, ct, guards⟩
       · contradiction
   · contradiction
   · contradiction
@@ -1158,6 +1163,29 @@ theorem ObjectCorrespondence.export_safe {p : PublicPolicy} {m : WireMachModule}
   rw [m.toProgramModule_eq] at mem
   obtain ⟨b, hb, rfl⟩ := List.mem_map.mp mem
   exact ⟨t, b, ht, hb, name, ex, code.1 b hb, run⟩
+
+/-- The source policy, the exact ELF text and the successful-path guard
+    scan all refer to the same exported body. No entry invariant is assumed. -/
+theorem x86_requires_violated_traps {pb wb elf : ByteArray}
+    (ok : checkObjectWithPolicy pb wb elf = 0) {p : X86Policy} (policy : decodeX86Policy pb = some p)
+    {row : X86Attributes} (member : row ∈ p.attributes)
+    {x : ExportPolicy} (hx : x ∈ p.base.exports) (nm : x.name = row.name) :
+    ∃ m t b, decodeWireMachModule wb = some m ∧ plan p.base.toPublicPolicy m (parts m) = some t ∧
+      b ∈ m.procs ∧ b.name = x.name ∧ b.exported = true ∧ ProcCorrespondence m elf t b ∧
+      ∀ s words, PolicyEntry p.base.toPublicPolicy x b.cert.maxRid s words →
+        Core.evalRequires (fun a => (X86.Guards.value s a).toNat) row.predicates = false →
+        X86.Guards.Traps (b.toBundle m).prog b.cert.maxRid s := by
+  obtain ⟨p',m,hp,hm,corr,_,_,_,guards⟩ := checkObject_extended ok
+  rw [policy] at hp; cases hp
+  obtain ⟨t,b,ht,hb,name,ex,code,run⟩ := corr.export_safe hx
+  have check := List.all_eq_true.mp (List.all_eq_true.mp guards row member) b hb
+  simp only [name,nm,bne_self_eq_false,Bool.false_or] at check
+  refine ⟨m,t,b,hm,ht,hb,name,ex,code,fun s words abi bad => ?_⟩
+  apply X86.Guards.checked check _ abi.pc bad
+  intro n
+  cases n with
+  | zero => trivial
+  | succ n => exact ((run s words abi).2.1 (n+1)).1
 
 namespace Elf
 open X86
@@ -1598,7 +1626,7 @@ theorem checkObjectWithPolicy_const_time_sound {pb wb elf : ByteArray}
       ∀ s u words words', PolicyEntry p.base.toPublicPolicy x b.cert.maxRid s words →
         PolicyEntry p.base.toPublicPolicy x b.cert.maxRid u words' → X86.Ct.PublicInputs mask s u →
         X86.Ct.Noninterference (b.toBundle m) (X86.Ct.hints b) mask s u := by
-  obtain ⟨p',m,hp,hm,corr,_,base,ct⟩ := checkObject_extended ok
+  obtain ⟨p',m,hp,hm,corr,_,base,ct,_⟩ := checkObject_extended ok
   rw [policy] at hp; cases hp
   obtain ⟨t,ht,_,_,_,_,_,_,⟨code,_⟩,_⟩ := corr
   have check := List.all_eq_true.mp ct row member

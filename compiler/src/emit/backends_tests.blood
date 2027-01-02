@@ -1357,9 +1357,9 @@ test "ARM64 and Wasm guard exported requires, normalize bool loads and call decl
         assert arm.contains("bl min") && arm.contains("stp x29, x30")
         assert arm.contains("ldrb w0, [x0]\n  tst w0, #0xff\n  cset w0, ne")
         assert arm.contains("tst w0, #0xff\n  cset w0, ne")
-        assert arm.contains("tbnz x2, #63, .L_mixed_req_0_fail") && arm.contains("b.lo .L_mixed_req_0_ok")
-        assert arm.contains("b.le .L_signed_req_0_ok") && arm.contains("b.hs .L_high_req_0_ok")
-        assert arm.split("brk #1").len() == 5
+        assert arm.contains("b.ge .L_mixed_req_0_ok_sign") && arm.contains("b.lo .L_mixed_req_0_ok")
+        assert arm.contains("cmp x0, x10\n  b.ge .L_signed_req_0_ok") && arm.contains("b.hs .L_high_req_0_ok")
+        assert arm.split("brk #1").len() == 6
         let tmp = std.r#test.TempDir.with_prefix("mw_export_guards_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
@@ -1615,5 +1615,44 @@ test "arm64 inline exits preserve a machine step on backward source edges" {
         let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], .Elf64)?
         assert cfg.checked_procs == 1
         assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, obj) is .Ok
+    }
+}
+
+test "requires policy covers signed narrow and mixed words, stack arguments and constants" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            export proc ratio(a:u32,b:u32)->u32 requires b > 0 { return a / b; }
+            export proc narrow(a:u8,b:i8,c:u16,d:i16,e:u32,f:i32,g:bool)
+                requires a != 0 && b >= -5 requires c <= 1000 && d < 3
+                requires e > 2 && f == -1 requires g == 1 {}
+            export proc stack(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:i8,j:u16,k:bool)
+                requires i < 1 && j != 7 requires k == 1 {}
+            export proc mixed(xs:slice<u8>, n:i32) requires n < xs.len {}
+            export proc high(n:u64) requires 0 < n && n >= 9223372036854775808 {}
+            export proc left(n:i64) requires -5 <= n {}
+            export proc frame(n:u64)->u64 requires n > 0 {
+                slot tmp:[u64;2];
+                tmp[0] = n;
+                return tmp[0];
+            }
+            """
+        let x = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert x.diags.is_empty()
+        let xm = lower_to_x86(x.ir, mallow.verify.analyze_callgraph(x.ir, 0))?
+        let wire = serialize_lean_cert(x.ir, xm)?
+        let xs = mallow.verify.check_object_wire_inproc(mallow.verify.public_policy_wire(x.ir), wire.cert_wire, deterministic_object(xm)?)
+        if !(xs is .Ok) { dbg(mallow.verify.mach_check_error(xs)); dbg(emit_gas(xm)) }
+        assert xs is .Ok
+        let a = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert a.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let _ = certified_arm64_object(a.ir, fmt)?
+        }
+        let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert w.diags.is_empty()
+        let .Ok(z) = emit_wasm_artifact(w.ir) else { assert false; return }
+        let ws = mallow.verify.check_wasm_object_inproc(z.policy, z.cert, z.wasm)
+        if !(ws is .Ok) { dbg(mallow.verify.mach_check_error(ws)) }
+        assert ws is .Ok
     }
 }

@@ -1,3 +1,4 @@
+import MallowCert.Core.Requires
 import MallowCert.Arm64Machine
 import MallowCert.Core.Caps
 import MallowCert.Core.ConstTime
@@ -388,6 +389,7 @@ structure ProcGrant where
   name : String
   exported : Bool
   stackBytes : Nat
+  predicates : List Core.RequiresPred := []
   privMask : Nat := 0
   constTime : Bool := false
   fuelReg : Option R := none
@@ -405,6 +407,7 @@ structure Arm64Policy where
   stop : Nat := 0
   name : String := ""
   stackBytes : Nat
+  predicates : List Core.RequiresPred := []
   privMask : Nat := 0
   constTime : Bool := false
   fuelReg : Option R := none
@@ -416,7 +419,7 @@ structure Arm64Policy where
   bounds : Nat → Interval × Tnum := fun _ => (.full, .unknown)
 
 def Arm64Policy.forProc (p : Arm64Policy) (q : ProcGrant) : Arm64Policy :=
-  {name := q.name, start := q.start, stop := q.stop, stackBytes := q.stackBytes,
+  {name := q.name, predicates := q.predicates, start := q.start, stop := q.stop, stackBytes := q.stackBytes,
    privMask := q.privMask, constTime := q.constTime, fuelReg := q.fuelReg,
    slices := q.slices, ptrs := q.ptrs, args := q.args, arrays := q.arrays, globals := p.globals, targets := p.targets}
 

@@ -192,6 +192,10 @@ private def explainWithPolicy (policy wire : ByteArray) (elf : Option ByteArray)
   let p := ext.base.toPublicPolicy
   if let some bytes := elf then
     if !validateElfAgainstModule p w bytes then return "ELF correspondence: " ++ Elf.explain p w bytes
+  if !checkX86Requires ext w then
+    for row in ext.attributes do
+      if !checkX86Requires {ext with attributes := [row]} w then
+        return s!"x86_64 proc '{row.name}': invalid requires guard"
   if !checkCT ext w then
     for row in ext.attributes do
       if !checkCT {ext with attributes := [row]} w then

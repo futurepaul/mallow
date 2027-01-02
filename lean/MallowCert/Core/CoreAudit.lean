@@ -1,4 +1,5 @@
 import Lean
+import MallowCert.Core.Requires
 import MallowCert.Core.CfgTv
 import MallowCert.Core.Caps
 import MallowCert.Core.ConstTime
@@ -9,7 +10,7 @@ open MallowCert MallowCert.Core
 open Lean in
 run_cmd do
   let env ← getEnv
-  let modules := [`MallowCert.Core.CfgTv, `MallowCert.Core.Abi, `MallowCert.Core.DiffGraph, `MallowCert.Core.Caps, `MallowCert.Core.ConstTime]
+  let modules := [`MallowCert.Core.Requires, `MallowCert.Core.CfgTv, `MallowCert.Core.Abi, `MallowCert.Core.DiffGraph, `MallowCert.Core.Caps, `MallowCert.Core.ConstTime]
   let mut total : Nat := 0
   let mut stated : Nat := 0
   let mut seen : List Name := []
@@ -197,3 +198,4 @@ private def unrolled (n : Nat) (prune : Bool) : DiffGraph × Bool := Id.run do
   return (g, ok)
 #guard let (g, ok) := unrolled 40 false; ok && g.diffs.length ≤ 3 * 40 + 1
 #guard let (g, ok) := unrolled 1000 true; ok && g.diffs.length ≤ 9
+#print axioms MallowCert.Core.requires_signed_lt

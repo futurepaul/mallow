@@ -1,4 +1,4 @@
-import MallowCert.PolicyWire
+import MallowCert.PolicyRequires
 import MallowCert.Wire
 
 namespace MallowCert
@@ -10,6 +10,7 @@ structure X86Attributes where
   name : String
   mask : Option Nat := none
   regions : List RegionSpec := []
+  predicates : List Core.RequiresPred := []
 
 structure X86Policy where
   base : ModulePolicy
@@ -27,7 +28,8 @@ open WireReader PolicyWire
     of its write permission and GP vs caller-stack placement. -/
 private def extension : WireDecode (List X86Attributes) := do
   guard ((← u32) == policyWireMagic && (← u64) == certSchemaFingerprint)
-  guard ((← u32) == x86ProtectedMarker)
+  let tag ← u32
+  guard (tag == x86ProtectedMarker || tag == x86RequiresMarker)
   let n := (← u32).toNat
   guard (0 < n && n ≤ x86MaxRows.toNat)
   let mut xs := []
@@ -48,7 +50,8 @@ private def extension : WireDecode (List X86Attributes) := do
     for _ in [:count] do
       regions := (⟨(← u32).toNat, ← WireField.read⟩ : RegionSpec) :: regions
     guard (regions.map RegionSpec.rid).Nodup
-    xs := ⟨name,mask,regions⟩ :: xs
+    let ps ← if tag == x86RequiresMarker then readRequires else pure []
+    xs := ⟨name,mask,regions,ps⟩ :: xs
   guard (xs.map X86Attributes.name).Nodup
   return xs
 

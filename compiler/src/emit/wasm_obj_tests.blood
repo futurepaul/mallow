@@ -892,3 +892,35 @@ test "wasm32 CFG-TV certifies all audio_base float kernels without skips" {
         assert kernels.cfg.checked_procs == 5 && kernels.cfg.skipped_procs == 0
     }
 }
+
+test "wasm32 requires rejects repinned inverted comparison and return in place of unreachable" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = "target wasm32; export proc f(x:u64) requires x > 0 {}"
+        let .Ok(a) = emit_wasm_artifact(link_module(src)) else { assert false; return }
+        let .Ok(plain) = emit_wasm_artifact(link_module(src.replace(" requires x > 0", ""))) else { assert false; return }
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+        let guard: Vec<u8> = [0x20,0,0x42,0,0x56,0x45,0x04,0x40,0,0x0b]
+        for (at, replacement) in [(4u64, mallow.isa.WASM_I64_LE_U), (8u64, mallow.isa.WASM_RETURN)] {
+            let bytes = a.wasm.clone()
+            let cert = a.cert.clone()
+            wasm_cfg_patch(mut bytes, guard, at, replacement)
+            wasm_cfg_patch(mut cert, guard, at, replacement)
+            assert mallow.verify.check_wasm_object_inproc(plain.policy, cert, bytes) is .Ok
+            let rejected = mallow.verify.check_wasm_object_inproc(a.policy, cert, bytes)
+            assert rejected is .Rejected && mallow.verify.mach_check_error(rejected).contains("invalid requires guard")
+        }
+        let tmp = std.r#test.TempDir.with_prefix("mw_wasm_requires_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/f.wasm"
+        std.sys.Fs.write(path, a.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+            const {f} = new WebAssembly.Instance(mod).exports;
+            f(1n);
+            try { f(0n); throw Error("missing trap"); }
+            catch (e) { if (!(e instanceof WebAssembly.RuntimeError) || !/unreachable/.test(e.message)) throw e; }
+            """, path]
+        let _ = std.sys.Process.run(node)?
+    }
+}

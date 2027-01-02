@@ -267,11 +267,13 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
         statics: link.data.map { d => mallow.verify.WasmStatic { global: d.global, addr: d.addr } }
         static_ids: link.data_ids.clone()
     })
+    if policy.is_empty() { return .Err("invalid wasm32 requires") }
     // MWP v2 appends a row per body. Change the version up front so
     // truncation can never silently remove fuel or volatile permissions.
     let share_memory = false
     if !shared.is_empty() || link.funcs.any({ f => f.pr.fuel_reg().is_some() }) {
         policy[mallow.verify.WASM_POLICY_MAGIC.len()] = mallow.verify.WASM_POLICY_PROTECTED_VERSION
+            | (policy[mallow.verify.WASM_POLICY_MAGIC.len()] & mallow.verify.WASM_POLICY_REQUIRES)
         let used = 0u64
         for f in link.funcs {
             let fuel = if f.pr.fuel_reg() is .Some(k) {
@@ -545,18 +547,6 @@ priv fn emit_wasm_proc_body(
         wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, fp_local - 1)
     }
 
-    // Normalize narrow entry parameters (`u8`/`i8`/`u16`/`i16`) against untrusted JS callers
-    for p in pr.abi_params {
-        if wasm_needs_narrow_trunc(p.ty) {
-            let pslot = ctx.locals[p.val.idx.to_u64()]
-            ctx.body.push(mallow.isa.WASM_LOCAL_GET)
-            write_uleb128(mut ctx.body, pslot.idx)
-            emit_wasm_narrow_trunc(mut ctx, p.ty)
-            ctx.body.push(mallow.isa.WASM_LOCAL_SET)
-            write_uleb128(mut ctx.body, pslot.idx)
-        }
-    }
-
     // Trap before changing the shadow stack, even on re-entry after a trap.
     if pr.is_export && !(pr.kind is .Unsafe) {
         for pred in pr.requires_preds {
@@ -564,7 +554,8 @@ priv fn emit_wasm_proc_body(
             if ls != rs {
                 wasm_guard_atom(mut ctx, if ls { pred.lhs } else { pred.rhs }, true)
                 ctx.body.push(mallow.isa.WASM_I64_CONST); write_sleb128(mut ctx.body, 0)
-                ctx.body.push(mallow.isa.WASM_I64_LT_S)
+                ctx.body.push(mallow.isa.WASM_I64_GE_S)
+                ctx.body.push(mallow.isa.WASM_I32_EQZ)
                 wasm_trap_if(mut ctx)
             }
             wasm_guard_atom(mut ctx, pred.lhs, ls)
@@ -582,6 +573,18 @@ priv fn emit_wasm_proc_body(
             ctx.body.push(cmp)
             ctx.body.push(mallow.isa.WASM_I32_EQZ)
             wasm_trap_if(mut ctx)
+        }
+    }
+
+    // Normalize narrow entry parameters (`u8`/`i8`/`u16`/`i16`) against untrusted JS callers
+    for p in pr.abi_params {
+        if wasm_needs_narrow_trunc(p.ty) {
+            let pslot = ctx.locals[p.val.idx.to_u64()]
+            ctx.body.push(mallow.isa.WASM_LOCAL_GET)
+            write_uleb128(mut ctx.body, pslot.idx)
+            emit_wasm_narrow_trunc(mut ctx, p.ty)
+            ctx.body.push(mallow.isa.WASM_LOCAL_SET)
+            write_uleb128(mut ctx.body, pslot.idx)
         }
     }
 
@@ -706,7 +709,10 @@ priv fn wasm_guard_atom(mut ctx: WasmProcCtx, atom: mallow.ir.PredAtom, signed: 
     }
     for p in ctx.pr.abi_params {
         if atom is .Param(name) && name == p.name {
-            emit_wasm_get_as(mut ctx, p.val.idx, .I64, signed)
+            let slot = ctx.locals[p.val.idx.to_u64()]
+            wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, slot.idx)
+            emit_wasm_narrow_trunc(mut ctx, p.ty)
+            emit_wasm_coerce(mut ctx, slot.ty, .I64, signed)
             return
         }
         if atom is .ParamLen(name) && name == p.name && ctx.locals[p.val.idx.to_u64()].aux_idx is .Some(aux) {

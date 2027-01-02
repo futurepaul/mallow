@@ -1,4 +1,4 @@
-import MallowCert.PolicyWire
+import MallowCert.PolicyRequires
 import MallowCert.Arm64Object
 import MallowCert.WireReader
 
@@ -163,8 +163,15 @@ private def volatileFields (slices : List Slice) (ptrs : List PtrGrant) :
 private def policyFields : WireDecode (Format × Arm64Policy) := do
   guard ((← u32) == armMagic)
   let raw ← byte
-  let (f,base) ← policyBody (raw &&& armFormatMask)
+  let (f,base) ← policyBody (raw &&& armFormatMask &&& ~~~armRequires)
   let mut p := base
+  if raw &&& armRequires != 0 then
+    let targets ← p.targets.mapM fun q => do
+      let predicates ← readRequires
+      guard (q.exported || predicates.isEmpty)
+      return {q with predicates}
+    guard (targets.any fun q => !q.predicates.isEmpty)
+    p := {p with targets}
   if raw &&& armFuel != 0 then
     if p.targets.isEmpty then
       let some r ← fuelField p.slices p.ptrs | failure
@@ -351,7 +358,8 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
     return "arm64 object parse or instruction correspondence failed"
   for p in policies p o do
     if !checkArm64ModuleFuel p o.code then return s!"arm64 proc '{p.name}': bounded fuel check failed"
-    if !zeroedPrologue p o.code then return s!"arm64 proc '{p.name}': missing array zero initialization"
+    if (Guards.guardEnd p o.code).isNone then return s!"arm64 proc '{p.name}': invalid requires guard"
+    if !checkEntry p o.code then return s!"arm64 proc '{p.name}': missing array zero initialization"
     let p := safetyPolicy p
     if checkProc p c o.code then continue
     if p.requiresCT && !checkArm64ConstTime p o.code (inferGraph p c o.code) then

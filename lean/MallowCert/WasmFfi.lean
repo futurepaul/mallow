@@ -1,4 +1,4 @@
-import MallowCert.PolicyWire
+import MallowCert.PolicyRequires
 import MallowCert.WasmObject
 
 namespace MallowCert.Wasm
@@ -44,7 +44,8 @@ private def readProtection (c : Contract) (visible : Bool) : Reader Protection :
 
 private def readPolicy : Reader WasmPolicy := do
   expect wasmMagic.toUTF8.toList
-  let version ← byte
+  let raw ← byte
+  let version := raw &&& ~~~wasmRequires
   guard (version == wasmVersion || version == wasmProtectedVersion)
   let pages ← readU
   let floor ← readU
@@ -53,11 +54,19 @@ private def readPolicy : Reader WasmPolicy := do
     let some name := String.fromUTF8? ⟨(← readChunk).toArray⟩ | failure
     return (name, ← readU)
   let segments ← readVec do return Segment.mk (← readU) (← readChunk)
+  let predicates ← if raw &&& wasmRequires == 0 then pure [] else do
+    let rows ← funcs.zipIdx.mapM fun (_,k) => do
+      let bs := ByteArray.mk (← readChunk).toArray
+      let some (ps,r) := readRequires.run ⟨bs,0⟩ | failure
+      guard (r.remaining == 0 && (ps.isEmpty || exports.any (·.2 == k)))
+      pure ps
+    guard (rows.any fun ps => !ps.isEmpty)
+    pure rows
   let protection ← if version == wasmVersion then pure [] else do
     let rows ← funcs.zipIdx.mapM fun (c,k) => readProtection c (exports.any (·.2 == k))
     guard (rows.any fun a => a.fuel.isSome || !a.shared.isEmpty)
     pure rows
-  return { pages, floor, funcs, exports, segments, protection }
+  return { pages, floor, funcs, exports, segments, protection, predicates }
 
 def decodeWasmPolicy (wire : ByteArray) : Option WasmPolicy := full readPolicy wire.toList
 
@@ -151,6 +160,8 @@ def explainWasmObject (policy cert wasm : ByteArray) : String := Id.run do
   let costs := if bounded then helperCosts m else #[]
   for c in p.funcs, f in m.funcs, k in [:m.funcs.length] do
     let name := funcName p k
+    if !Guards.check (p.predicates[k]?.getD []) f then
+      return s!"wasm32 proc '{name}': invalid requires guard"
     if (p.mode k).fuel.isSome && !callsReady costs f then
       return s!"wasm32 proc '{name}': fuel requires loop-free, non-trapping callees"
     if !checkMeter costs c f (p.mode k).fuel then return s!"wasm32 proc '{name}': invalid fuel prologue or loop debit"

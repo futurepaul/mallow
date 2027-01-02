@@ -1,3 +1,4 @@
+import MallowCert.Arm64.Requires
 import MallowCert.Arm64Certify
 import MallowCert.Arm64.EncodeSound
 import MallowCert.Arm64.Bounded
@@ -287,8 +288,15 @@ def policies (p : Arm64Policy) (o : ObjectSpec) : List Arm64Policy :=
   let linked := {p with targets}
   targets.map linked.forProc
 
+/-- The zero-fill prologue starts at the continuation of the last guard.
+    The ordinary safety pass still checks every PC from the symbol address. -/
+def checkEntry (q : Arm64Policy) (code : Array Arm64Insn) : Bool :=
+  match Guards.guardEnd q code with
+  | none => false
+  | some pc => zeroedPrologue {q with start := pc} code
+
 def checkModuleProc (q : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
-  checkArm64ModuleFuel q code && zeroedPrologue q code && checkProc (safetyPolicy q) cert code
+  checkArm64ModuleFuel q code && checkEntry q code && checkProc (safetyPolicy q) cert code
 
 def arm64_checkObject (f : Format) (p : Arm64Policy) (cert : Arm64Cert)
     (o : ObjectSpec) (bytes : ByteArray) : Bool :=
@@ -326,6 +334,23 @@ theorem arm64_checkObject_sound {f p cert o bytes}
   refine ⟨entry,canonicalFile,parsed,?_⟩
   intro q hq im e code wf layout he
   exact arm64_certify_sound (cert := cert) (code ▸ module_checked safety hq) wf layout he.safetyPolicy
+
+/-- Both container formats authenticate the same decoded instructions.
+    Only register operations, caller-stack reads and conditional branches
+    precede BRK #1 on a bad invocation. -/
+theorem arm64_requires_violated_traps {f p cert o bytes}
+    (ok : arm64_checkObject f p cert o bytes = true) {q} (hq : q ∈ policies p o)
+    {im : Image} {e : State} (code : im.code = o.code) (wf : MemWF im)
+    (layout : Layout im) (entry : Entry q im e)
+    (bad : Core.evalRequires (fun a => (Guards.value e a).toNat) q.predicates = false) :
+    Guards.Traps im e := by
+  have safe := (arm64_checkObject_sound ok).2.2.2 q hq im e code wf layout entry
+  apply Guards.checked _ safe layout entry bad
+  rw [code]
+  have checks := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 q hq
+  have guardOk := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checks).1).2
+  unfold checkEntry at guardOk
+  split at guardOk <;> first | contradiction | simp_all
 
 /-- Recover the instruction for every PC from the actual four text bytes
     and the relocation used by the canonical ELF/Mach-O writer. This covers

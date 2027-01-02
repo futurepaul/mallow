@@ -86,7 +86,13 @@ pub struct X86Proc {
     // the current Lean internal-call contract.
     pub stack_callees: Set<u32>
     pub pc_labels: Map<u32, str>
+    guard_len: u64 = 0
     cfg: Option<X86CfgSource> = .None
+}
+
+// CallerStackLoad is emitted either at entry or with the full frame live.
+pub fn X86Proc.caller_depth(pr: X86Proc, pc: u64) -> u32 {
+    if pc < pr.guard_len { 0 } else { pr.real_sp_depth }
 }
 
 /// Full lowered x86-64 module.
@@ -545,12 +551,18 @@ priv fn x86_record(mut b: X86ProcBuilder, entry: Vec<HomePair>, raw: bool, dead:
         b.gp.flow.block(gp)
         b.fp.flow.block(fp)
         b.vectors.flow.block([])
-        if bi == 0 { let _ = emit_x86_entry(mut b, b.pr, entry, raw) }
+        if bi == 0 { emit_x86_entry(mut b, b.pr, entry, raw) }
         emit_block_x86(mut b, bi, 0, [], dead)?
     }
 }
 
-priv fn emit_x86_entry(mut b: X86ProcBuilder, pr: mallow.ir.IrProc, param_entry_homes: Vec<HomePair>, raw: bool) -> Vec<u64> {
+priv fn x86_guard_reads(pr: mallow.ir.IrProc, name: str) -> bool {
+    pr.is_export && !(pr.kind is .Unsafe) && pr.requires_preds.any { pred =>
+        (pred.lhs is .Param(l) && l == name) || (pred.rhs is .Param(r) && r == name)
+    }
+}
+
+priv fn emit_x86_entry(mut b: X86ProcBuilder, pr: mallow.ir.IrProc, param_entry_homes: Vec<HomePair>, raw: bool) {
     // A 32-bit register move can both relocate and zero-extend a
     // parameter. Mark its destination so the width survives cycle breaking.
     let reloc_moves: Vec<(ValHome, ValHome)> = []
@@ -567,7 +579,7 @@ priv fn emit_x86_entry(mut b: X86ProcBuilder, pr: mallow.ir.IrProc, param_entry_
             if dh.aux is .Some(.Virtual(v, _)) && eh.aux is .Some(h) { b.gp.enter(v, h, raw) }
             continue
         }
-        if eh.primary is .Reg(src) {
+        if eh.primary is .Reg(src) && !x86_guard_reads(pr, p.name) {
             let norm = narrow_norm_for_ty(p.ty)
             if norm is .ZextU32 && dh.primary is .Reg(dst) && dst != src {
                 zero_extend |= 1u64 << dst.to_u8().to_u64()
@@ -583,18 +595,6 @@ priv fn emit_x86_entry(mut b: X86ProcBuilder, pr: mallow.ir.IrProc, param_entry_
         }
     }
     emit_parallel_moves(mut b, move reloc_moves, zero_extend)
-
-    // 3b. For `export proc` with `requires` clauses, emit lightweight ABI-boundary guards
-    // so external callers cannot violate memory safety and Lean `exportedEntry` certifies
-    // with ZERO unproved entry `DIFF` assumptions!
-    let req_fail_jumps: Vec<u64> = []
-    if pr.is_export && !(pr.kind is .Unsafe) && !pr.requires_preds.is_empty() {
-        if b.recording { b.gp.flow.op() }
-        for pred in pr.requires_preds {
-            emit_export_requires_guard(mut b, pred, mut req_fail_jumps)
-        }
-    }
-    req_fail_jumps
 }
 
 priv fn x86_assigned(h: RegHome, fp: bool, base: u32, entry: ValHome) -> ValHome fails { X86LowerError } {
@@ -1195,6 +1195,23 @@ priv fn lower_proc_x86(
     b.has_stack_args = has_stack_args
     b.vectors.args = vec_args
 
+    // Guards read the incoming ABI before even a private push or spill.
+    let req_fail_jumps: Vec<u64> = []
+    if pr.is_export && !(pr.kind is .Unsafe) && !pr.requires_preds.is_empty() {
+        // Normalize once in the incoming register. Body moves then preserve
+        // the successful guard's range, e.g. a nonzero u32 divisor.
+        for p in pr.abi_params {
+            if x86_guard_reads(pr, p.name) && param_entry_homes[p.val.idx.to_u64()].primary is .Reg(src) {
+                emit_reg_narrow_norm(mut b, src, narrow_norm_for_ty(p.ty))
+            }
+        }
+        for pred in pr.requires_preds {
+            emit_export_requires_guard(mut b, mallow.verify.native_requires_pred(pred), mut req_fail_jumps)
+        }
+    }
+
+    let guard_len = b.insns.len()
+
     // 8. Emit prologue: push callee-saved regs + `sub rsp, frame_bytes`
     for r in saved_regs {
         b.insns.push(.StackStore { reg: r, disp: 0, is_push: true })
@@ -1215,7 +1232,7 @@ priv fn lower_proc_x86(
         }
     }
 
-    let req_fail_jumps = emit_x86_entry(mut b, pr, param_entry_homes, has_raw_asm)
+    emit_x86_entry(mut b, pr, param_entry_homes, has_raw_asm)
 
     // 4. Identify empty trampoline blocks (including blocks whose incoming/outgoing SSA edge args
     // coalesced to zero moves!) so branches target their final destination directly!
@@ -1445,6 +1462,7 @@ priv fn lower_proc_x86(
         local_stack_bytes: eff_local
         total_stack_bytes: eff_total
         spill_bytes
+        guard_len
         real_sp_depth: real_local
         call_rank
         max_rid: next_rid + 4
@@ -1533,70 +1551,38 @@ priv fn guard_signs(pr: mallow.ir.IrProc, pred: mallow.ir.IrPred) -> (bool, bool
 }
 
 priv fn emit_export_requires_guard(mut b: X86ProcBuilder, pred: mallow.ir.IrPred, mut failures: Vec<u64>) {
-    let lhs_h = resolve_req_atom_home(b, pred.lhs)
-    let rhs_h = resolve_req_atom_home(b, pred.rhs)
     let (ls, rs) = guard_signs(b.pr, pred)
-    let (lh, rhs, op) = if lhs_h is .Some(.Home(h)) && rhs_h is .Some(r) {
-        (h, r, pred.op)
-    } else if lhs_h is .Some(.Const(k)) && rhs_h is .Some(.Home(h)) {
-        (h, ReqOperand.Const(k), flip_binop_for_swap(pred.op))
-    } else if lhs_h is .Some(.Const(k)) && rhs_h is .Some(r) {
-        (ValHome.ConstImm(k), r, pred.op)
-    } else { return }
-    let cond = binop_to_cond(op, ls && rs).neg()
-    let lr = load_home_to_reg(mut b, lh, .Rax)
-    match rhs {
-        .Const(imm) => {
-            if imm >= -2_147_483_648 && imm <= 2_147_483_647 {
-                b.insns.push(.CmpImm { w: .W64, lhs: lr, imm })
-            } else {
-                b.insns.push(.MovImm { w: .W64, dst: .R10, imm })
-                b.insns.push(.CmpReg { w: .W64, lhs: lr, rhs: .R10 })
-            }
+    let lr = x86_guard_word(mut b, pred.lhs, .Rax)
+    if pred.rhs is .Const(imm) && imm >= -2_147_483_648 && imm <= 2_147_483_647 {
+        b.insns.push(.CmpImm { w: .W64, lhs: lr, imm })
+    } else {
+        let rr = x86_guard_word(mut b, pred.rhs, .R10)
+        if ls != rs {
+            b.insns.push(.CmpImm { w: .W64, lhs: if ls { lr } else { rr }, imm: 0 })
+            failures.push(b.insns.len())
+            b.insns.push(.Jcc { cond: .LtS, target_pc: 0 })
         }
-        .Home(rh) => {
-            let rr = load_home_to_reg(mut b, rh, .R10)
-            if ls != rs {
-                b.insns.push(.CmpImm { w: .W64, lhs: if ls { lr } else { rr }, imm: 0 })
-                failures.push(b.insns.len())
-                b.insns.push(.Jcc { cond: .LtS, target_pc: 0 })
-            }
-            b.insns.push(.CmpReg { w: .W64, lhs: lr, rhs: rr })
-        }
+        b.insns.push(.CmpReg { w: .W64, lhs: lr, rhs: rr })
     }
     failures.push(b.insns.len())
-    b.insns.push(.Jcc { cond, target_pc: 0 })
+    b.insns.push(.Jcc { cond: binop_to_cond(pred.op, ls && rs).neg(), target_pc: 0 })
 }
 
-@derive(Copy, Eq)
-priv enum ReqOperand {
-    Home(ValHome)
-    Const(i64)
-}
-
-priv fn resolve_req_atom_home(b: X86ProcBuilder, atom: mallow.ir.PredAtom) -> Option<ReqOperand> {
-    match atom {
-        .Const(k) => .Some(.Const(k))
-        .Param(nm) => {
-            for p in b.pr.abi_params {
-                if p.name == nm {
-                    return .Some(.Home(b.homes[p.val.idx.to_u64()].primary))
-                }
-            }
-            .None
-        }
-        .ParamLen(nm) => {
-            for p in b.pr.abi_params {
-                if p.name == nm {
-                    if b.homes[p.val.idx.to_u64()].aux is .Some(ah) {
-                        return .Some(.Home(ah))
-                    }
-                }
-            }
-            .None
-        }
-        .Ret => .None
+priv fn x86_guard_word(mut b: X86ProcBuilder, atom: mallow.ir.PredAtom, dst: mallow.isa.MachReg) -> mallow.isa.MachReg {
+    if atom is .Const(imm) {
+        b.insns.push(.MovImm { w: .W64, dst, imm })
+        return dst
     }
+    for p in b.pr.abi_params {
+        if atom is .ParamLen(n) && n == p.name && p.aux_loc is .Some(a) {
+            return load_home_to_reg(mut b, param_loc_to_home(a, .None), dst)
+        }
+        if atom is .Param(n) && n == p.name {
+            return load_home_to_reg(mut b, param_loc_to_home(p.loc, narrow_norm_for_ty(p.ty)), dst)
+        }
+    }
+    b.insns.push(.Trap)
+    dst
 }
 
 priv fn narrow_norm_for_ty(ty: mallow.ir.IrType) -> NarrowNorm {
@@ -4089,13 +4075,13 @@ pub fn emit_gas(m: X86Module) -> str {
         match pr.body {
             .Safe(insns) => {
                 for pc in 0..insns.len() {
-                    emit_gas_line(mut out, pr, pc, format_gas_insn(insns[pc], pr, m.globals))
+                    emit_gas_line(mut out, pr, pc, format_gas_insn(insns[pc], pr, pc, m.globals))
                 }
             }
             .Unsafe { insns, .. } => {
                 for pc in 0..insns.len() {
                     let line = match insns[pc] {
-                        .Mach(ins) => format_gas_insn(ins, pr, m.globals)
+                        .Mach(ins) => format_gas_insn(ins, pr, pc, m.globals)
                         .RawAsm(text) => text.clone()
                     }
                     emit_gas_line(mut out, pr, pc, line)
@@ -4169,7 +4155,7 @@ priv fn gas_label(pr: X86Proc, target: u32) -> str {
     label
 }
 
-priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, globals: Vec<X86Global>) -> str {
+priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64, globals: Vec<X86Global>) -> str {
     match ins {
         .Nop => "nop"
         .MovReg { w, dst, src } => "mov ${w.reg_name(dst)}, ${w.reg_name(src)}"
@@ -4314,7 +4300,7 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, globals: Vec<X86G
             "mov ${w.gas_ptr()} $addr, ${w.reg_name(src)}"
         }
         .CallerStackLoad { dst, caller_off, w } => {
-            let disp = pr.real_sp_depth + 8 + caller_off
+            let disp = pr.caller_depth(pc) + 8 + caller_off
             "mov ${w.reg_name(dst)}, ${w.gas_ptr()} [rsp + $disp]"
         }
         .StackZero { bytes } =>

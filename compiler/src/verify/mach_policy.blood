@@ -302,7 +302,8 @@ priv fn SourcePolicy.module_globals(p: SourcePolicy, module: u64) -> u64 {
 
 /// MWP1. An unresolved pointer extent yields no policy, which Lean rejects.
 pub fn encode_x86_policy(p: SourcePolicy) -> Vec<u8> {
-    x86_policy_wire(p, .None)
+    let wire: Option<Vec<u8>> = try x86_protected_policy(p, x86_policy_wire(p, .None), Map.new(), Map.new())
+    wire ?? []
 }
 
 priv fn x86_policy_wire(p: SourcePolicy, layout: Option<X86GlobalLayout>) -> Vec<u8> {
@@ -387,7 +388,10 @@ priv fn x86_base_policy(ir: mallow.ir.IrModule, hermetic: bool) -> Vec<u8> {
     let rows: Vec<(str, u8)> = []
     x86_budgets(mut rows, ir, 0, false)
     let p = extract_source_policy(ir)
-    x86_declared_policy(p, ir.index, rows, hermetic, encode_x86_policy(p))
+    if !hermetic && rows.is_empty() && ir.index.secret_masks().is_empty() && ir.index.volatile_masks().is_empty() {
+        return encode_x86_policy(p)
+    }
+    x86_declared_policy(p, ir.index, rows, hermetic, x86_policy_wire(p, .None))
 }
 
 // Everything the source of the root module declares. A `secret` or `volatile`
@@ -414,7 +418,7 @@ pub fn emit_x86_protected_policy_from_ir(ir: mallow.ir.IrModule, masks: Map<str,
     let rows: Vec<(str, u8)> = []
     x86_budgets(mut rows, ir, 0, false)
     let p = extract_source_policy(ir)
-    let base = x86_guest_policy(p, rows, hermetic, encode_x86_policy(p))
+    let base = x86_guest_policy(p, rows, hermetic, x86_policy_wire(p, .None))
     x86_protected_policy(p, move base, join_masks(ir.index.secret_masks(), masks), join_masks(ir.index.volatile_masks(), shared))?
 }
 
@@ -424,7 +428,8 @@ pub fn emit_x86_protected_policy_from_ir(ir: mallow.ir.IrModule, masks: Map<str,
 // Argument addresses and slice lengths remain public.
 priv fn x86_protected_policy(p: SourcePolicy, move base: Vec<u8>, masks: Map<str, u64>, shared: Map<str, u64>)
     -> Vec<u8> fails { mallow.emit.ElfEmitError } {
-    if base.is_empty() || (masks.is_empty() && shared.is_empty()) { return base }
+    let guarded = p.procs.any { pr => pr.module == 0 && pr.exported && pr.is_safe() && !pr.requires_preds.is_empty() }
+    if base.is_empty() || (!guarded && masks.is_empty() && shared.is_empty()) { return base }
     let rows: Vec<u8> = []
     let count = 0u32
     let used = 0u64
@@ -432,17 +437,18 @@ priv fn x86_protected_policy(p: SourcePolicy, move base: Vec<u8>, masks: Map<str
         if pr.module != 0 || !pr.exported || !pr.is_safe() { continue }
         let ct = masks.get_cloned(pr.name)
         let concurrent = shared.get_cloned(pr.name)
-        if ct is .None && concurrent is .None { continue }
+        if ct is .None && concurrent is .None && pr.requires_preds.is_empty() { continue }
         let secret = ct ?? 0
         let volatile = concurrent ?? 0
         let limit = POLICY_MASK_BITS.to_u64()
-        if pr.params.len() > limit || (pr.params.len() < limit && ((secret | volatile) >> pr.params.len()) != 0) {
+        if (ct.is_some() || concurrent.is_some()) && (pr.params.len() > limit || (pr.params.len() < limit && ((secret | volatile) >> pr.params.len()) != 0)) {
             fail mallow.emit.ElfEmitError { message: "invalid x86 parameter mask for '${pr.name}'" }
         }
         let bits = 0u64
         let rid = p.module_globals(0).to_u32()
         let grants: Vec<u32> = []
         for j in 0..pr.params.len() {
+            if j >= limit { break }
             let param = pr.params[j]
             let memory = param.cpu_memory() is .Some(_)
             if volatile & (1u64 << j) != 0 {
@@ -475,13 +481,16 @@ priv fn x86_protected_policy(p: SourcePolicy, move base: Vec<u8>, masks: Map<str
             rows.push_u32_le(id)
             wire_flag(mut rows, true)
         }
+        if guarded && !wire_requires(mut rows, p.target, pr, false) {
+            fail mallow.emit.ElfEmitError { message: "invalid x86 requires" }
+        }
         count += 1
     }
     if used != masks.len() + shared.len() {
         fail mallow.emit.ElfEmitError { message: "unknown x86 protected export" }
     }
     let out = base.slice(0, MWP1_HEADER_BYTES.to_u64())
-    out.push_u32_le(MWP1_PROTECTED_MARKER)
+    out.push_u32_le(if guarded { MWP1_REQUIRES_MARKER } else { MWP1_PROTECTED_MARKER })
     out.push_u32_le(count)
     out.append_move(move rows)
     out.append_move(base.slice(MWP1_HEADER_BYTES.to_u64(), base.len()))
@@ -568,6 +577,26 @@ priv fn arm64_caller_word(loc: mallow.ir.ParamLoc, bytes: u32, macho: bool, mut 
     .StackArg(off)
 }
 
+// Native compares accept an immediate on the right. Keep this canonical
+// form in the source policy too, independent of the chosen instruction.
+pub fn native_requires_pred(pred: mallow.ir.IrPred) -> mallow.ir.IrPred {
+    if pred.lhs is .Const(_) && !(pred.rhs is .Const(_)) {
+        return mallow.ir.IrPred {
+            lhs: pred.rhs.clone(), op: flip_comparison(pred.op), rhs: pred.lhs.clone(), text: pred.text.clone()
+        }
+    }
+    pred.clone()
+}
+
+priv fn arm_policy_width(arg: SourceParam) -> u8 {
+    match mallow.ir.scalar_prim(arg.ty) {
+        .Some(.U8 | .I8 | .Bool) => A6P1_WIDTH8
+        .Some(.U16 | .I16 | .F16) => A6P1_WIDTH16
+        .Some(.U32 | .I32 | .F32) => A6P1_WIDTH32
+        _ => A6P1_WIDTH64
+    }
+}
+
 /// A6P1 for a whole module, containing every local and exported ABI, typed
 /// pointer extents and static data permissions, but no text offsets.
 /// `frames[i][k]` is the offset which lowering chose for slot `k` of `procs[i]`.
@@ -602,12 +631,7 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
         let stack_args: Vec<u8> = []
         let end = 0u32
         for arg in pr.params {
-            let width = match mallow.ir.scalar_prim(arg.ty) {
-                .Some(.U8 | .I8 | .Bool) => A6P1_WIDTH8
-                .Some(.U16 | .I16 | .F16) => A6P1_WIDTH16
-                .Some(.U32 | .I32 | .F32) => A6P1_WIDTH32
-                _ => A6P1_WIDTH64
-            }
+            let width = arm_policy_width(arg)
             let loc = arm64_caller_word(arg.loc, width.to_u32(), macho, mut end)
             if loc is .StackArg(off) {
                 stack_args.push_u32_le(off)
@@ -658,6 +682,14 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
         if !wire_name16(mut out, g.name) { return .Err("invalid A64 wire name") }
         out.push_u32_le(g.size)
         wire_flag(mut out, g.writable)
+    }
+    if p.procs.any({ pr => pr.exported && !(pr.kind is .Gpu) && !pr.requires_preds.is_empty() }) {
+        out[A6P1_FORMAT_OFFSET.to_u64()] |= A6P1_REQUIRES
+        for pr in p.procs {
+            if pr.kind is .Gpu { continue }
+            if !pr.exported { out.push_u32_le(0) }
+            else if !wire_requires(mut out, p.target, pr, macho) { return .Err("invalid ARM64 requires") }
+        }
     }
     .Ok(out)
 }
@@ -776,6 +808,16 @@ pub fn encode_wasm_policy(p: SourcePolicy, link: WasmPlacement) -> Vec<u8> {
         mallow.emit.write_uleb128(mut out, s.addr)
         wire_uleb(mut out, bytes.len())
         for b in bytes { out.push(b) }
+    }
+    if link.bodies.any({ b => b.visible && !p.procs[b.source].requires_preds.is_empty() }) {
+        out[WASM_POLICY_MAGIC.len()] |= WASM_POLICY_REQUIRES
+        for b in link.bodies {
+            let row: Vec<u8> = []
+            if !b.visible { row.push_u32_le(0) }
+            else if !wire_requires(mut row, p.target, p.procs[b.source], false) { return [] }
+            wire_uleb(mut out, row.len())
+            out.append_move(move row)
+        }
     }
     out
 }

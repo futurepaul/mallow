@@ -10,6 +10,8 @@ import MallowCert.X86.EncodeSound
 import MallowCert.X86.Infer
 import MallowCert.Ffi
 
+#print axioms MallowCert.x86_requires_violated_traps
+
 namespace MallowCert.FuelAudit
 
 /-- In a helper no edge may be cut, even after a subtraction from RBP. -/

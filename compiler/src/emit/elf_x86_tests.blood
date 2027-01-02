@@ -72,7 +72,7 @@ test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objc
         }
         assert ghosts == 2
         assert procs == 307
-        assert insns == 38229
+        assert insns == 38225
     }
 }
 
@@ -2348,7 +2348,7 @@ test "mixed-width binary and compound operators match a C11 matrix in both opera
 }
 
 // Every ABI shape a guard can read: registers, slice lengths, narrow words,
-// callee-saved registers pushed before the guard, and the caller's stack.
+// a non-leaf frame following the guard, and the caller's stack.
 priv const TRAPPING_REQUIRES: str = """
     target x86_64;
     proc bump(x:u64) -> u64 { return x + 1; }
@@ -2359,7 +2359,7 @@ priv const TRAPPING_REQUIRES: str = """
     }
     export proc window(lo:i32, hi:i32) -> i64 requires lo >= -5 requires hi < 9 { return i64(hi) - i64(lo); }
     export proc framed(x:u64, y:u64) -> u64 requires x != y { return bump(x) + y; }
-    export proc ninth(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:u64) -> u64 requires i > 7 { return i; }
+    export proc ninth(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:u64) -> u64 requires i > 7 { return bump(i) - 1; }
     """
 
 test "violated export requires stop with SIGILL and valid calls keep their ensures" {
@@ -4537,5 +4537,35 @@ test "mixed x86 raw assembly resolves a table shared with the safe root" {
             extern uint32_t run(void), read_raw(void);
             int main(void) { return run() != 14 || read_raw() != 17; }
             """)?
+    }
+}
+
+test "x86 requires rejects repinned inverted branch and replaced ud2 even in a memory-safe export" {
+    provide { mallow.verify.MwCert } {
+        let src = "target x86_64; export proc f(x:u64) requires x > 0 {}"
+        let c = mallow.ir.compile_to_ir(src, .None)
+        let plain = mallow.ir.compile_to_ir(src.replace(" requires x > 0", ""), .None)
+        assert c.diags.is_empty() && plain.diags.is_empty()
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let base = mallow.verify.public_policy_wire(plain.ir)
+        let good = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let valid_cert = serialize_lean_cert(c.ir, good)?
+        let accepted = mallow.verify.check_object_wire_inproc(policy, valid_cert.cert_wire, deterministic_object(good)?)
+        assert accepted is .Ok
+        for invert in [true, false] {
+            let xm = good.clone()
+            let .Safe(body) = xm.procs[0].body.clone() else { assert false; return }
+            let .Jcc { cond, target_pc } = body[1] else { assert false; return }
+            assert body[target_pc.to_u64()] is .Trap
+            if invert { body[1] = .Jcc { cond: cond.neg(), target_pc } }
+            else { body[target_pc.to_u64()] = .Ret }
+            xm.procs[0].body = .Safe(move body)
+            let elf = deterministic_object(xm)?
+            let cert = serialize_lean_cert(c.ir, xm)?
+            assert mallow.verify.check_object_wire_inproc(base, cert.cert_wire, elf) is .Ok
+            assert mallow.verify.check_cert_wire_inproc(policy, cert.cert_wire) is .Rejected
+            let rejected = mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, elf)
+            assert rejected is .Rejected && mallow.verify.mach_check_error(rejected).contains("invalid requires guard")
+        }
     }
 }

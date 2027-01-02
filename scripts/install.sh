@@ -3,7 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 die() { echo "install: $*" >&2; exit 1; }
-version=v0.1.0
+version=v0.2.0
 prefix=
 bin_dir=
 skills_dir=
@@ -12,7 +12,7 @@ while (($#)); do
     case $1 in
         -h|--help)
             cat <<'USAGE'
-Usage: install.sh [--version v0.1.0] [--from-dir DIR] [--prefix DIR]
+Usage: install.sh [--version v0.2.0] [--from-dir DIR] [--prefix DIR]
                   [--bin-dir DIR] [--skills-dir DIR]
 
 Defaults to GitHub Releases, $HOME/.local, PREFIX/bin and PREFIX/share/mallow/skills.

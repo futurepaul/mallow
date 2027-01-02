@@ -12,14 +12,12 @@ Give your agent a workload you can time and this prompt.
 
 > Read [`skills/mallow/SKILL.md`](skills/mallow/SKILL.md) and [`skills/benchmax/SKILL.md`](skills/benchmax/SKILL.md) in [https://github.com/futurepaul/mallow](https://github.com/futurepaul/mallow). Profile my app. Benchmax one hot loop in Mallow. Keep the fallback. Require `--deny-unsafe`, identical output and a faster app.
 
-Put the [**prebuilt v0.1.0 binary from GitHub Releases**](https://github.com/futurepaul/mallow/releases/tag/v0.1.0) on `PATH`. The compiled checker runs inside `mallow`—you never write or install Lean, and no Homebrew or source build is needed.
+Put the [**prebuilt v0.2.0 binary from GitHub Releases**](https://github.com/futurepaul/mallow/releases/tag/v0.2.0) on `PATH`. The compiled checker runs inside `mallow`—you never write or install Lean, and no Homebrew or source build is needed.
 
 - **Linux x86-64** needs glibc ≥ 2.36 and `libgmp.so.10`.
 - The **macOS 15+ ARM64** (Apple Silicon) archive includes [replaceable GMP](THIRD_PARTY.md#gnu-gmp-in-prebuilt-releases).
 
 From a clone, [`bash scripts/install.sh`](scripts/install.sh) checks the archive’s SHA-256 and installs the binary and both skills under `~/.local`.
-
-The proof coverage below describes `main`. [Build from source](#build-from-source) for the additions since v0.1.0, including PTX translation validation and `import-wasm`.
 
 [Get started](#get-started) · [FAQ](docs/faq.md) · [Comparison](docs/comparison.md) · [Try to break it](#try-to-break-it)
 

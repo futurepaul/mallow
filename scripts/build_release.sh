@@ -8,7 +8,7 @@ export BLOOD_JOBS=2 BLOOD_CPU=generic LEAN_NUM_THREADS=2 LC_ALL=C
 die() { echo "build_release: $*" >&2; exit 1; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/dist
-version=v0.1.0
+version=v0.2.0
 skip_lean=false
 while (($#)); do
     case $1 in
@@ -18,7 +18,7 @@ while (($#)); do
             shift 2 ;;
         --skip-lean) skip_lean=true; shift ;;
         -h|--help)
-            echo "Usage: $0 [--version v0.1.0] [--out-dir DIR] [--skip-lean]"
+            echo "Usage: $0 [--version v0.2.0] [--out-dir DIR] [--skip-lean]"
             exit 0 ;;
         *) die "unknown argument $1" ;;
     esac

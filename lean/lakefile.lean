@@ -2,7 +2,7 @@ import Lake
 open Lake DSL
 
 package «mallow-cert» where
-  version := v!"0.1.0"
+  version := v!"0.2.0"
   moreLeanArgs := #["-j", "2", "-M", "12288"]
 
 @[default_target]

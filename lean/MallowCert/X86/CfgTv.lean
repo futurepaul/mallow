@@ -549,13 +549,14 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
     let gid ← m.global
     guard (m.index = none ∧ m.disp = 0)
     return .effect (.reloc (toString gid) false) [] (pc+1) (a.put d (some (.reply req.1)))
+  | .trap => return .trap
   | .ret => return .ret
   | _ => failure
 
 def silent : Insn → Prop
   | .vecLoad _ m | .vecStore _ m => m.stack
   | .ucomis .. | .gprToVec .. | .vecToGpr .. | .kmovFromGpr .. | .kmovToGpr .. | .maskedMove .. => False
-  | .loadMem .. | .movzxMem .. | .movsxMem .. | .storeReg .. | .lea .. | .callSafe .. | .tailCallTable .. | .ret => False
+  | .loadMem .. | .movzxMem .. | .movsxMem .. | .storeReg .. | .lea .. | .callSafe .. | .tailCallTable .. | .trap | .ret => False
   | _ => True
 
 def atAddress (s : MachineState) (m : MemOp) (base idx : Word) (scale offset : Nat) :=
@@ -616,6 +617,8 @@ def model (prog : Array Insn) (rid : Nat) : MachineModel Op Reg MachineState Sym
   holds := Agrees
   silent := silent
   returning := fun i => i = .ret
+  trapping := fun i => i = .trap
+  decTrapping := fun _ => inferInstance
   observe := observe
   response := response
 
@@ -854,7 +857,7 @@ theorem lift_ok {i req tr pc}
   cases i
   all_goals try solve | simp [lift] at ok
   all_goals dsimp only at run
-  case ret => simp [lift] at ok; subst tr; rfl
+  case ret | trap => simp [lift] at ok; subst tr; rfl
   case tailCallTable idx scratch base d ts io args =>
     simp [lift, guard, Option.bind_eq_some_iff] at ok
     obtain ⟨⟨_, hn⟩, x, hx, xs, hxs, rfl⟩ := ok

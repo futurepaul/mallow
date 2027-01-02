@@ -12,6 +12,7 @@ deriving instance Lean.ToExpr for MallowCert.Ptx.Tri
 deriving instance Lean.ToExpr for MallowCert.Ptx.Cmp
 deriving instance Lean.ToExpr for MallowCert.Ptx.Cfg.Fn
 deriving instance Lean.ToExpr for Home
+deriving instance Lean.ToExpr for ValueCheck
 deriving instance Lean.ToExpr for IrOp
 deriving instance Lean.ToExpr for Edge
 deriving instance Lean.ToExpr for Exit

@@ -11,6 +11,7 @@ deriving instance Lean.ToExpr for MallowCert.CountOp
 deriving instance Lean.ToExpr for MallowCert.Cond
 deriving instance Lean.ToExpr for Op
 deriving instance Lean.ToExpr for Home
+deriving instance Lean.ToExpr for ValueCheck
 deriving instance Lean.ToExpr for IrOp
 deriving instance Lean.ToExpr for Edge
 deriving instance Lean.ToExpr for Exit

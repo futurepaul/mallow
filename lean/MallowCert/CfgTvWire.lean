@@ -68,6 +68,7 @@ def x86MaxWords : UInt32 := 256
 @[match_pattern] def opMulOvf : UInt8 := 43
 @[match_pattern] def opAddCarry : UInt8 := 44
 @[match_pattern] def opSubBorrow : UInt8 := 45
+@[match_pattern] def opGuard : UInt8 := 46
 
 -- The same byte may name different operations in different formats.
 @[match_pattern] def armOpFloat : UInt8 := 28

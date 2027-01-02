@@ -34,6 +34,16 @@ theorem rejects_alu : loop .r12 .r13 .sub = false := by decide +kernel
 theorem rejects_jcc : loop .r12 .r13 .add .ltU = false := by decide +kernel
 theorem rejects_missing_move : loop .r12 .r13 .add .geU true = false := by decide +kernel
 
+def guarded (cc : Cond) (failure : Insn) :=
+  let ir : Proc := ⟨[0],#[⟨[],[.const 1 0,.binop 2 (.flagsOf .gtU) 0 1,.guard 2],.ret (some 0)⟩]⟩
+  checkX86CfgTv ir #[.cmpImm .w64 .rdi 0,.jcc cc 3,failure,.movReg .w64 .rax .rdi,.ret]
+    ⟨0,5,#[⟨0,[(0,.reg .rdi)]⟩],#[]⟩
+
+theorem accepts_guard : guarded .gtU .trap = true := by decide +kernel
+theorem rejects_guard_nop : guarded .gtU .nop = false := by decide +kernel
+theorem rejects_guard_ret : guarded .gtU .ret = false := by decide +kernel
+theorem rejects_inverted_guard : guarded .leU .trap = false := by decide +kernel
+
 def spill (off : Int) :=
   checkX86CfgTv ⟨[0,1],#[⟨[],[],.br ⟨1,[]⟩⟩,⟨[],[],.ret (some 0)⟩]⟩
     #[.adjRsp (-16),.stackStore .rdi 0 false,.stackStore .rsi off false,

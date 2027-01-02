@@ -302,6 +302,7 @@ private def readOp (ts : Array UInt8) (homes : Array (Option H)) (baseRid : Nat)
   let val := idField n
   match tag with
   | opNop => return []
+  | opGuard => return [.guard (← val)]
   | opSimdLoad | opSimdStore =>
     let a ← val
     let j := (← u32).toNat
@@ -574,7 +575,7 @@ private def pruneRenames (ir : Proc) : Option Proc := do
       match op with
       | .copy d a | .cast d _ a =>
         if d != a then deps := deps.insert d (a :: deps.getD d [])
-      | .record .. => pure ()
+      | .record _ (.home _) => pure ()
       | _ => for id in (dependencies op).2 do todo := todo.push id
     match b.exit with
     | .condBr id .. | .switch id .. | .ret (some id) => todo := todo.push id
@@ -593,7 +594,7 @@ private def pruneRenames (ir : Proc) : Option Proc := do
   guard todo.isEmpty
   let keep := fun (op : U) => match op with
     | .copy d a | .cast d _ a => d == a || used.contains d
-    | .record d _ => !deps.contains d || used.contains d
+    | .record d (.home _) => !deps.contains d || used.contains d
     | _ => true
   return {ir with blocks := ir.blocks.map fun b => {b with ops := b.ops.filter keep}}
 
@@ -865,8 +866,9 @@ private def readProc (nm : String) (lo hi : Nat) (code : Array MachInsn) : WireD
     let .condBr .. := header.exit | failure
     let dest := blocks.size
     blocks := blocks.modify body (fun _ => {b with exit := .br {e with target := dest}})
-    let pureOps := header.ops.filter fun op => !(op matches .record ..)
-    blocks := blocks.push {header with ops := pureOps}
+    -- Only home checkpoints refer to PCs in the original header.
+    let ops := header.ops.filter fun op => !(op matches .record _ (.home _))
+    blocks := blocks.push {header with ops}
     pcs := pcs.push pc
   let some (ir,starts) := reachable ⟨args,blocks⟩ pcs empty n | failure
   let some ir := pruneRenames ir | failure

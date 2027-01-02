@@ -171,7 +171,7 @@ priv fn x86_cfg_fp_args(b: X86ProcBuilder, args: Vec<mallow.ir.ValId>) -> Vec<u3
     ids
 }
 
-priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> (u8, str) {
+priv fn x86_cfg_reason(b: X86ProcBuilder, _dead: Vec<bool>) -> (u8, str) {
     let pr = b.pr
     if pr.kind is .Unsafe || pr.has_unsafe_block { return (CFG_TV_SKIP_UNSAFE, "unsafe") }
     if pr.fuel_reg().is_some() { return (CFG_TV_SKIP_FUEL, "bounded fuel") }
@@ -201,7 +201,6 @@ priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> (u8, str) {
                     return (CFG_TV_X86_SKIP_STACK_FP, "stack-passed floating point")
                 }
             }
-            .CheckAssert { is_static, .. } => if !is_static && !dead[oi] { return (CFG_TV_SKIP_GUARD, "runtime guard") }
             .SimdLoad { .. } | .SimdStore { .. } | .SimdPure { .. }
             | .PrefixMask { .. } | .MaskFromGpr { .. } | .MaskToGpr { .. }
             | .MaskAlu { .. } | .SimdMaskOp { .. }
@@ -224,7 +223,7 @@ priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> (u8, str) {
             }
             .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .ArithFlags { .. } | .PoolTagCast { .. }
             | .Cast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. } | .Return { .. }
-            | .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
+            | .CheckAssert { .. } | .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
             | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
             | .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
             | .LoadGlobalField { .. } | .StoreGlobalField { .. } => {}
@@ -256,13 +255,19 @@ priv fn x86_cfg_global(mut out: Vec<u8>, store: bool, d: u32, gid: u32, signed: 
     out.push_u32_le(off)
 }
 
-priv fn x86_cfg_op(mut out: Vec<u8>, mut offsets: Vec<u64>, b: X86ProcBuilder, op: mallow.ir.IrOp) fails { ElfEmitError } {
+priv fn x86_cfg_op(mut out: Vec<u8>, mut offsets: Vec<u64>, b: X86ProcBuilder,
+    op: mallow.ir.IrOp, dead: bool) fails { ElfEmitError } {
     // Each global operand follows the opcode and one u32 value ID.
     if op is .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
         | .LoadGlobalField { .. } | .StoreGlobalField { .. } { offsets.push(out.len() + 5) }
     match op {
+        .CheckAssert { cond, is_static } => {
+            if dead || is_static { out.push(CFG_TV_OP_NOP); return }
+            out.push(CFG_TV_OP_GUARD)
+            out.push_u32_le(cond.idx * 2)
+        }
         // PREFETCHT0 projects to NOP in the concrete machine.
-        .CheckAssert { .. } | .SimdLoad { mnemonic: "prefetcht0", .. } => out.push(CFG_TV_OP_NOP)
+        .SimdLoad { mnemonic: "prefetcht0", .. } => out.push(CFG_TV_OP_NOP)
         .Const { dst, float_text, ty, .. } => {
             if !ty.is_float() { cfg_op(mut out, b.index, b.pr, op, .None, 0)?; return }
             let .Some(bits) = mallow.ir.float_bits(float_text, ty) else { fail ElfEmitError { message: "invalid x86 float literal" } }
@@ -566,7 +571,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
                 op_count += 1
             } else if dead[oi] && op is .Copy { dst, .. } && pr.vals[dst.idx.to_u64()].ty.is_float() {
                 out.push(CFG_TV_OP_NOP)
-            } else { x86_cfg_op(mut out, mut offsets, b, op)? }
+            } else { x86_cfg_op(mut out, mut offsets, b, op, dead[oi])? }
             if op is .Return { value } { returned = .Some(value) }
             if op is .TailCallTable { index, default_proc, targets, args, .. } {
                 tail_table = .Some((index.idx, default_proc.clone(), targets.clone(), args.clone()))

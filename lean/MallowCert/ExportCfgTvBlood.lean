@@ -28,6 +28,7 @@ def exportCfgTvBlood : String :=
     ("CFG_TV_OP_MUL_OVF", opMulOvf),
     ("CFG_TV_OP_ADD_CARRY", opAddCarry),
     ("CFG_TV_OP_SUB_BORROW", opSubBorrow),
+    ("CFG_TV_OP_GUARD", opGuard),
     ("CFG_TV_OP_NOP", opNop),
     ("CFG_TV_OP_CONST", opConst),
     ("CFG_TV_OP_COPY", opCopy),

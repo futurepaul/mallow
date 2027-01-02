@@ -216,6 +216,7 @@ inductive MachInsn where
   | testReg (w : Width) (lhs rhs : Reg)
   | jmp (targetPc : UInt32)
   | jcc (cond : Cond) (targetPc : UInt32)
+  | jmpTable (idx scratch base : Reg) (defaultPc : UInt32) (targets : Array UInt32)
   | stackStore (reg : Reg) (disp : Int64) (isPush : Bool)
   | stackLoad (reg : Reg) (disp : Int64) (isPop : Bool)
   | stackArrLoad (w : Width) (dst : Reg) (baseDisp : Int64) (index : Reg) (scale : UInt8)
@@ -514,6 +515,7 @@ def machInsnWire := wireType% MachInsn word [
   0x0063:testReg(w, lhs, rhs),
   0x0064:jmp(targetPc),
   0x0065:jcc(cond, targetPc),
+  0x0066:jmpTable(idx, scratch, base, defaultPc, targets),
   0x0070:stackStore(reg, disp, isPush),
   0x0071:stackLoad(reg, disp, isPop),
   0x0072:stackArrLoad(w, dst, baseDisp, index, scale),
@@ -670,6 +672,7 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
   | .testReg w l r => .testReg w l r
   | .jmp p => .jmp p.toNat
   | .jcc c p => .jcc c p.toNat
+  | .jmpTable idx scratch base d ts => .jmpTable idx scratch base d.toNat (ts.map UInt32.toNat)
   | .stackStore r d push => .stackStore r d.toInt push
   | .stackLoad r d pop => .stackLoad r d.toInt pop
   | .stackArrLoad w d b i s =>
@@ -860,6 +863,10 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
   i.validWidths && i.stackSafe && match ins with
   | .nop | .trap | .ret | .fence _ | .cqo _ | .jmp _ | .jcc .. | .divS .. | .divU ..
   | .mul .. | .cmpReg .. | .testReg .. => true
+  | .jmpTable idx scratch base _ ts =>
+    idx != .rsp && scratch != .rsp && base != .rsp &&
+    idx != scratch && idx != base && scratch != base &&
+    ts.size > 0 && ts.size ≤ 4096
   | .xchg _ l r => l != r -- exclude the special 0x90 NOP encoding
   | .movImm w d n => d != .rsp && (w == .w64 || Mach.immOK w n)
   | .vecLoadMasked _ v k _ m | .vecStoreMasked _ v k m =>

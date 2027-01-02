@@ -253,7 +253,7 @@ theorem cmp_zero (x : Word) : ((eval (.cmp .eq .w64) x 0 0) != 0) = (x == 0) := 
   simp [evalCond,testFlags,full]
   split <;> simp_all
 
-theorem branch_ok : (Language.mk eval source branchPlan address).BranchCorrect := by
+theorem branch_ok : (Language.mk eval source branchPlan address Plan.switch).BranchCorrect := by
   intro v r c y n
   change (branchPlan c y n).follow eval v r =
     if c.eval eval v r != 0 then y.follow eval v r else n.follow eval v r
@@ -470,6 +470,12 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
     let f ← a.cc
     let p := positive c
     return .test (f p.1) (if p.2 then j else pc+1) (if p.2 then pc+1 else j) a
+  | .jmpTable idx scratch base d ts =>
+    guard (idx != .rsp && scratch != .rsp && base != .rsp &&
+      idx != scratch && idx != base && scratch != base &&
+      0 < ts.size && ts.size ≤ 4096)
+    let x ← a.reg idx
+    return .switch x (some d) ts.toList ((a.forget.put scratch none).put base none)
   | .callSafe name _ _ false _ =>
     guard (req.2 ≤ 256)
     return .effect (.call name) (← (passed req.2 0).mapM a.read) (pc+1) (afterCall a req.1)
@@ -552,7 +558,7 @@ def transitions (prog : Array Insn) (rid : Nat) (s : MachineState) (i : Insn) (t
     stepConcrete prog s rid = (match i with | .ret => .halted | _ => .next t)
 
 def model (prog : Array Insn) (rid : Nat) : MachineModel Op Reg MachineState Sym Insn where
-  lang := ⟨eval,source,branchPlan,address⟩
+  lang := ⟨eval,source,branchPlan,address,Plan.switch⟩
   abi := fun args => if args.length ≤ 256 then some (args.zip (passed args.length)) else none
   result := .reg .rax
   seed := seed
@@ -884,6 +890,40 @@ theorem lift_ok {i req tr pc}
     exact ⟨⟨rfl,vecArgs_ok h hx⟩,rfl,fun _ => (h.masked hu).advance _⟩
   case jmp | nop =>
     simp [lift] at ok; subst tr; cases run; exact ⟨trivial,rfl,h.advance _⟩
+  case jmpTable idx scratch base d ts =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨_,x,hx,rfl⟩ := ok
+    have hidx : s.regs.get idx = x.eval eval v r := h.reg hx
+    split at run
+    · rename_i hk
+      cases run
+      have hpc : ts.toList[(x.eval eval v r).toNat]? = some ts[(s.regs.get idx).toNat] := by
+        rw [← hidx, Array.getElem?_toList, Array.getElem?_eq_getElem hk]
+      refine ⟨trivial, ?_, ?_⟩
+      · refine ⟨?_, h.slot, by simp [Sym.forget, Sym.put]⟩
+        intro n e he
+        simp only [Sym.put, Sym.forget] at he
+        split at he
+        · contradiction
+        split at he
+        · contradiction
+        rename_i hnb hns
+        simpa [RegFile.set, hnb, hns] using h.reg he
+      · simp [model, hpc]
+    · rename_i hk
+      cases run
+      have hpc : ts.toList[(x.eval eval v r).toNat]? = none := by
+        rw [← hidx, Array.getElem?_toList, Array.getElem?_eq_none (Nat.le_of_not_lt hk)]
+      refine ⟨trivial, ?_, ?_⟩
+      · refine ⟨?_, h.slot, by simp [Sym.forget, Sym.put]⟩
+        intro n e he
+        simp only [Sym.put, Sym.forget] at he
+        split at he
+        · contradiction
+        split at he
+        · contradiction
+        exact h.reg he
+      · simp [model, hpc]
   case adjRsp delta =>
     simp [lift] at ok; subst tr; cases run
     refine ⟨trivial,rfl,h.reset rfl ?_⟩
@@ -1080,6 +1120,7 @@ theorem lift_ok {i req tr pc}
 
 theorem sound (prog : Array Insn) (rid : Nat) : Sound (model prog rid) where
   branch := branch_ok
+  switch := by intro v r x d cs _; simp [model]
   seed := seed_ok
   read := by
     intro v r a s h x ha ok

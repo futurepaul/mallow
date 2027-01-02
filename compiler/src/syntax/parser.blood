@@ -1391,6 +1391,18 @@ priv fn parse_comptime_if_after_kw(mut p: Parser, sp: mallow.diag.Span) -> StmtI
     p.module.add_stmt(Stmt { kind: .ComptimeIf { cond, then_body, else_body }, span: sp })
 }
 
+priv fn format_char_pat(c: u8) -> str {
+    if c == '\n' { return "'\\n'" }
+    if c == '\r' { return "'\\r'" }
+    if c == '\t' { return "'\\t'" }
+    if c == '\\' { return "'\\\\'" }
+    if c == '\'' { return "'\\''" }
+    if c == 0 { return "'\\0'" }
+    let bs: Vec<u8> = [c]
+    let s = std.text.from_utf8(bs) catch { std.Malformed { .. } => "?" }
+    "'$s'"
+}
+
 priv fn parse_match_enum_stmt(mut p: Parser) -> StmtId {
     let span = advance(mut p).span
     let subject = parse_expr(mut p)
@@ -1400,16 +1412,42 @@ priv fn parse_match_enum_stmt(mut p: Parser) -> StmtId {
         let before = p.pos
         let sp = peek_span(p)
         let patterns: Vec<str> = []
-        if peek_text(p) == "_" {
-            p.pos += 1
-        } else {
-            while !at_eof(p) {
-                let en = expect_ident(mut p, "enum name or '_'")
-                let _ = expect(mut p, .Dot, "'.'")
-                let variant = expect_ident(mut p, "enum variant")
-                patterns.push("$en.$variant")
-                if !eat(mut p, .Pipe) && !eat(mut p, .Comma) { break }
+        let has_wild = false
+        while !at_eof(p) {
+            let pk = peek_kind(p)
+            if peek_text(p) == "_" {
+                has_wild = true
+                p.pos += 1
+            } else if pk is .IntLit {
+                patterns.push(advance(mut p).text.clone())
+            } else if pk is .Minus && peek_kind_at(p, 1) is .IntLit {
+                p.pos += 1
+                let num = advance(mut p).text.clone()
+                patterns.push("-$num")
+            } else if pk is .CharLit {
+                let tok = advance(mut p)
+                let v: u8 = (std.num.parse_u64(tok.text) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }).to_u8()
+                patterns.push(format_char_pat(v))
+            } else if pk is .Ident {
+                let name = advance(mut p).text.clone()
+                if eat(mut p, .Dot) {
+                    let variant = expect_ident(mut p, "enum variant")
+                    patterns.push("$name.$variant")
+                } else {
+                    patterns.push(name)
+                }
+            } else {
+                push_diag(mut p, mallow.diag.Diag.at("E0102", peek_span(p), "expected match pattern ('_', integer, char, constant, or Enum.Variant)"))
+                break
             }
+            if !eat(mut p, .Pipe) && !eat(mut p, .Comma) { break }
+        }
+        if has_wild && !patterns.is_empty() {
+            push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "wildcard '_' cannot be combined with other patterns"))
+            patterns = []
         }
         let _ = expect(mut p, .FatArrow, "'=>'")
         let body: Vec<StmtId> = []

@@ -120,7 +120,7 @@ structure Grant where
     private, void trap-if. The binary codec checks the entire expansion. -/
 inductive WasmInsn where
   | unreachable | block | loop | ifThen | otherwise | «end» | br (depth : Nat)
-  | brIf (depth : Nat) | ret | call (idx : Nat) | drop | select
+  | brIf (depth : Nat) | brTable (depths : List Nat) (fallback : Nat) | ret | call (idx : Nat) | drop | select
   | get (i : Nat) | set (i : Nat) | tee (i : Nat) | globalGet | globalSet
   | iconst (w : Word) (n : Int) | fconst (bits : UInt32) | dconst (bits : UInt64)
   | unary (op : Unary) | bin (w : Word) (op : Bin) | cmp (w : Word) (op : Cmp)
@@ -218,6 +218,7 @@ def Op.otherwise : UInt8 := 0x05
 def Op.endBlock : UInt8 := 0x0b
 def Op.br : UInt8 := 0x0c
 def Op.brIf : UInt8 := 0x0d
+def Op.brTable : UInt8 := 0x0e
 def Op.ret : UInt8 := 0x0f
 def Op.call : UInt8 := 0x10
 def Op.drop : UInt8 := 0x1a

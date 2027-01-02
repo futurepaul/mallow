@@ -58,6 +58,10 @@ private def privateArg (code : List WasmInsn) : Bool :=
 #guard privateArg [.get 0,.iconst .w32 1,.bin .w32 .xor]
 #guard privateArg [.get 0,.iconst .w32 1,.get 0,.select]
 #guard !privateArg [.get 0,.ifThen,.end,.get 0]
+#guard !privateArg [.block,.block,.get 0,.brTable [0] 1,.end,.iconst .w32 1,.ret,.end,.iconst .w32 2]
+#guard Ct.check [.block,.block,.get 1,.brTable [0] 1,.end,.iconst .w32 1,.ret,.end,.iconst .w32 2,.end] ⟨[0]⟩
+#guard !Ct.check [.block,.block,.get 0,.brTable [0] 1,.end,.iconst .w32 1,.ret,.end,.iconst .w32 2,.end] ⟨[0]⟩
+#guard encodeInsn 0 (.brTable [0,1] 2) == [0x0e,2,0,1,2]
 #guard !privateArg [.get 0,.divConst .w32 .divU 3]
 #guard !privateArg [.get 0,.call 0]
 #guard Ct.check [.get 1,.ifThen,.get 0,.drop,.end,.end] ⟨[0]⟩
@@ -91,6 +95,13 @@ private def sampleRun (code : List WasmInsn) : Exec (Option WasmMachine) := do
 #guard (sampleRun [.iconst .w32 1, .iconst .w32 0, .quot .w32 .remU true] matches .error .explicit)
 #guard (sampleRun [.iconst .w32 (-2147483648), .iconst .w32 (-1), .quot .w32 .divS true]
     matches .error .explicit)
+#guard (sampleRun [.block,.block,.block,.iconst .w32 1,.brTable [0,1] 2,
+    .end,.iconst .w32 10,.ret,.end,.iconst .w32 20,.ret,.end,.iconst .w32 30,.ret]
+    matches .ok (some { stack := [⟨.i32,20⟩], calls := [], done := true, .. }))
+#guard (sampleRun [.block,.block,.block,.iconst .w32 99,.brTable [0,1] 2,
+    .end,.iconst .w32 10,.ret,.end,.iconst .w32 20,.ret,.end,.iconst .w32 30,.ret]
+    matches .ok (some { stack := [⟨.i32,30⟩], calls := [], done := true, .. }))
+#guard !sampleOK [.block,.iconst .w32 0,.brTable [0,2] 0,.end,.iconst .w32 1]
 
 #guard sampleOK [.iconst .w32 10, .divConst .w32 .divU 2]
 #guard !sampleOK [.iconst .w32 10, .divConst .w32 .divU 0]
@@ -233,6 +244,8 @@ private def callsRun (target : Nat) : Exec (Option WasmMachine) := do
 #guard callsStatus [.get 0,.call 3,.end] == 1
 #guard callsStatus [.unreachable,.end] == 1
 #guard callsStatus [.get 0,.get 0,.quot .w64 .divU true,.end] == 1
+#guard meterStatus (debit ++ [.block,.block,.iconst .w32 0,.brTable [0] 1,.end,.br 0,.end]) == 0
+#guard callsStatus [.block,.block,.get 0,.unary .wrap,.brTable [0] 1,.end,.iconst .w64 10,.ret,.end,.iconst .w64 20,.end] == 0
 
 -- Even an unrelated cycle is forbidden. An unrelated loop is harmless.
 private def unusedStatus (body : List WasmInsn) :=

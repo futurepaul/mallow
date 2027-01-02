@@ -407,6 +407,14 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
   | .addLo12 d n name =>
     let p ← im.resolve name
     return t.put d (r n + (p &&& 4095))
+  | .adr d delta =>
+    let addr := Int.ofNat s.pc + delta.toInt
+    guard (0 ≤ addr && addr < 2^64)
+    return t.put d (BitVec.ofNat 64 addr.toNat)
+  | .br n =>
+    let target := (r n).toNat
+    guard (im.base ≤ target && target % 4 == 0 && (target - im.base) / 4 < im.code.size)
+    return { s with pc := target }
   | .brk _ => none
   | .memF w store a n off =>
     let size := w.bits/8

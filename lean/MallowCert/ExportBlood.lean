@@ -194,7 +194,7 @@ private def binOps : List (Name × String) := [
   (``BEq.beq, "=="), (``bne, "!="), (``LT.lt, "<"), (``LE.le, "<="), (``GE.ge, ">="), (``GT.gt, ">"),
   (``Bool.and, "&&"), (``Bool.or, "||"), (``HOr.hOr, "|"), (``HAnd.hAnd, "&"), (``HXor.hXor, "^"),
   (``HShiftLeft.hShiftLeft, "<<"), (``HShiftRight.hShiftRight, ">>"),
-  (``HAdd.hAdd, "+"), (``HSub.hSub, "-"), (``HDiv.hDiv, "/"), (``HMod.hMod, "%")]
+  (``HAdd.hAdd, "+"), (``HSub.hSub, "-"), (``HMul.hMul, "*"), (``HDiv.hDiv, "/"), (``HMod.hMod, "%")]
 
 private def lines (pad : String) (xs : List String) :=
   String.intercalate ("\n" ++ pad) (xs.filter (!·.isEmpty))
@@ -302,7 +302,8 @@ private partial def render (term : Expr) (pad : String) : MetaM String := do
     unless m[2]!.isConstOf (obj `gpr) do throwError "Unexpected option map {e}"
     return "(if " ++ (← render m[3]! pad) ++ " is .Some(reg) { x86_gpr(reg) } else { " ++ (← arg last) ++ " })"
   if n == ``Nat.cast then return (← arg last) ++ ".to_i64()"
-  if n == ``UInt32.toNat || n == ``Int64.toInt || n == ``Int.toInt64 then return ← arg last
+  if n == ``UInt32.toNat || n == ``Nat.toUInt32 || n == ``Int64.toInt || n == ``Int.toInt64 then return ← arg last
+  if n == ``Array.size then return (← arg last) ++ ".len().to_u32()"
   if n == ``Int64.abs then
     let v ← arg last
     return "(if " ++ v ++ " < 0 { 0 - " ++ v ++ " } else { " ++ v ++ " })"
@@ -328,7 +329,9 @@ private partial def render (term : Expr) (pad : String) : MetaM String := do
   if n.getPrefix == `MallowCert.Mach.Address || [``Mach.VecOperand.w, ``Mach.Mem.width,
       ``Mach.Mem.addr, ``Mach.VecMem.bytes, ``Mach.VecMem.addr].contains n then
     return (← arg 0) ++ "." ++ snake n.getString!
-  if n == ``ByteArray.empty || n == ``X86.Encoding.bytes then return ""
+  if n == ``ByteArray.empty then return ""
+  if n == ``X86.Encoding.bytes then return ← arg 0
+  if n == ``X86.zeroBytes then return "x86_zero_bytes(mut buf, " ++ (← arg last) ++ ")"
   if n == ``ByteArray.mk || n == obj `literal then
     let some (_, xs) := args[0]!.arrayLit? | throwError "Expected byte literal {e}"
     return lines pad (← xs.mapM fun a => do return "buf.push_byte(" ++ (← render a pad) ++ ")")
@@ -337,7 +340,7 @@ private partial def render (term : Expr) (pad : String) : MetaM String := do
   if n == ``X86.le then return lines pad [← arg 0, "x86_le(mut buf, " ++ (← arg 1) ++ ", " ++ (← arg 2) ++ ")"]
   if n == obj `imm then
     let body := (← getConstInfo n).value!
-    return lines pad [← arg 0, ← render (mkAppN body args).headBeta pad]
+    return ← render (mkAppN body args).headBeta pad
   if n == ``X86.Encoding.mk then
     let mut patch := ""
     if args[1]!.isAppOf ``Option.some then
@@ -352,8 +355,12 @@ private partial def render (term : Expr) (pad : String) : MetaM String := do
       else throwError "Unsupported fixup {e}"
     else if args[2]!.isAppOf ``Option.some then
       patch := "patch = .Branch(" ++ (← render args[2]!.appArg! pad) ++ ")"
-    else unless (args[1]!.isAppOf ``Option.none && args[2]!.isAppOf ``Option.none) ||
-        (args[1]!.isAppOf ``X86.Encoding.fixup && args[2]!.isAppOf ``X86.Encoding.branch) do
+    else if args[3]!.isAppOf ``Option.some then
+      let t := args[3]!.appArg!.getAppArgs
+      patch := "patch = .Table { jae_stop: buf.len() + " ++ (← render t[0]! pad) ++ ".to_u64(), tbl_offset: buf.len() + " ++
+        (← render t[1]! pad) ++ ".to_u64() }"
+    else unless (args[1]!.isAppOf ``Option.none && args[2]!.isAppOf ``Option.none && args[3]!.isAppOf ``Option.none) ||
+        (args[1]!.isAppOf ``X86.Encoding.fixup && args[2]!.isAppOf ``X86.Encoding.branch && args[3]!.isAppOf ``X86.Encoding.table) do
       throwError "Unsupported patch {e}"
     return lines pad [patch, ← arg 0]
   if helpers.contains n then
@@ -402,6 +409,7 @@ pub enum X86Patch {
     Global { offset: u64, id: u32, addend: i64 }
     Callee { offset: u64, id: u32, addend: i64 }
     Branch(u32)
+    Table { jae_stop: u64, tbl_offset: u64 }
 }
 
 @derive(Copy)
@@ -412,6 +420,10 @@ pub enum X86RM {
 
 priv fn x86_le(mut buf: std.bytes.Bytes, n: u32, value: u64) {
     for i in 0..n { buf.push_byte((value >> (8 * i)).to_u8()) }
+}
+
+priv fn x86_zero_bytes(mut buf: std.bytes.Bytes, n: u32) {
+    for _ in 0..n { buf.push_byte(0u8) }
 }"] ++ defs)
 
 elab "x86Blood%" : term => return mkStrLit (← generate)

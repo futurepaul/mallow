@@ -503,6 +503,18 @@ private def lut : MemOp := {global := some 0,index := some .rdi,width := .w8}
 #guard ct #[compareXY,.cmovReg .ltU .w64 .rax .rdi,.ret]
 #guard ct #[compareXY,.jcc .ltU 3,.nop,.ret] 0
 #guard !ct #[compareXY,.jcc .ltU 3,.nop,.ret]
+#guard ct #[.jmpTable .rdi .r10 .r11 2 #[1,2,1,2],.movImm .w64 .rax 1,.ret] 0
+#guard !ct #[.jmpTable .rdi .r10 .r11 2 #[1,2,1,2],.movImm .w64 .rax 1,.ret]
+#guard (Reg.all.filter (· != .rsp)).all fun base =>
+  let idx := if base == .rdi then .rsi else .rdi
+  let scratch := if base == .r10 then .r11 else .r10
+  let ins := MachInsn.jmpTable idx scratch base 2 #[1, 2, 1, 2]
+  match X86.checkedEncode 0 ins with
+  | some e => match e.table with
+    | some tf => e.bytes.size == tf.tblOffset + 16 &&
+        X86.decodeMachInsn .ordinary e == some ins
+    | none => false
+  | none => false
 #guard !ct #[.aluImm .and .w64 .rdi 255,.movzxMem .w64 .rax lut,.ret]
 #guard !ct #[.divU .w64 .rdi,.ret]
 #guard !ct #[.movReg .w64 .rax .rdi,.cqo .w64,.divS .w64 .rsi,.ret]

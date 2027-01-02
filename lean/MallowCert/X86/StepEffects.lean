@@ -302,6 +302,9 @@ def Insn.successor (i : Insn) (s : MachineState) : Nat :=
   match i with
   | .jmp j => j
   | .jcc c j => if evalCond c s.flags then j else s.pc + 1
+  | .jmpTable idx _ _ d ts =>
+      let k := (s.regs.get idx).toNat
+      if h : k < ts.size then ts[k] else d
   | _ => s.pc + 1
 
 def StepShape (i : Insn) (s : MachineState) : StepResult → Prop
@@ -321,6 +324,7 @@ theorem step_shape {p : Array Insn} {s : MachineState} {i} (hi : p[s.pc]? = some
         | exact rfl
         | exact Or.inl rfl
         | exact Or.inr ⟨_,_,_,_,_,rfl⟩
+        | solve | simp [StepShape, Insn.successor, *]
         | split
   · simp [stepConcrete,hi,ok,StepShape]
 

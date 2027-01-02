@@ -100,7 +100,8 @@ private def matchText (scrutinee pad : String) (arms : List (String × String)) 
 
 private def infixOps : List (Name × String) := [
   (``BEq.beq, "=="), (``bne, "!="), (``LT.lt, "<"), (``Bool.and, "&&"), (``Bool.or, "||"),
-  (``HOr.hOr, "|"), (``HAnd.hAnd, "&"), (``HSub.hSub, "-"), (``HXor.hXor, "^"), (``HShiftLeft.hShiftLeft, "<<"), (``HMul.hMul, "*")]
+  (``HOr.hOr, "|"), (``HAnd.hAnd, "&"), (``HSub.hSub, "-"), (``HXor.hXor, "^"), (``HShiftLeft.hShiftLeft, "<<"),
+  (``HShiftRight.hShiftRight, ">>"), (``HMul.hMul, "*")]
 
 private def flat := [``Bool.and, ``Bool.or, ``HOr.hOr]
 

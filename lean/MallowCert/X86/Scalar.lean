@@ -230,7 +230,7 @@ def Insn.validWidths : Insn → Bool
       k != .k0 && (!wr || !z) && m.size == .w512 && [1,4,8].contains lane
   | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. => true
   | .setcc .. => false
-  | .nop | .unary64 .. | .jmp .. | .jcc .. | .stackStore .. | .stackLoad .. | .arrStore ..
+  | .nop | .unary64 .. | .jmp .. | .jcc .. | .jmpTable .. | .stackStore .. | .stackLoad .. | .arrStore ..
   | .crc32 .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest .. | .gprToVec .. | .stackZero .. | .adjRsp ..
   | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret | .unsafeOp => true
 

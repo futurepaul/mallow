@@ -216,6 +216,9 @@ def branchPlan (x : E) (y n : Plan Op) : Plan Op :=
     if p.2 then .test t y n else .test t n y
   | _ => .test (bin (.cmp .eq) x zero) n y
 
+def switchPlan (x : E) (d : Plan Op) (cs : List (Nat × Terms Op)) : Plan Op :=
+  .test (bin (.cmp .lo) x (.lit (BitVec.ofNat 64 cs.length))) (.switch x d cs) d
+
 def mirror : Arm64Cond → Arm64Cond
   | .lt => .gt | .gt => .lt | .ge => .le | .le => .ge
   | .lo => .hi | .hi => .lo | .hs => .ls | .ls => .hs
@@ -373,6 +376,8 @@ structure Sym where
   cc : Option (Arm64Cond → E) := none
   -- Low word of the caller-clobbered scratch vector used for scalar popcnt.
   vec : Option E := none
+  tbl : R → Option (Nat × Option E) := fun _ => none
+  bound : Option (E × Nat) := none
 
 def Sym.get (a : Sym) (n : R) : Option E :=
   if n == .xzr then some zero else if n == .sp then none else a.reg n
@@ -383,7 +388,12 @@ def Sym.read (a : Sym) : H → Option E
   | .imm x => some (.lit x)
 
 def Sym.put (a : Sym) (d : R) (x : Option E) : Sym :=
-  {a with reg := fun n => if n == d then x else a.reg n}
+  {a with reg := fun n => if n == d then x else a.reg n,
+          tbl := fun n => if n == d then none else a.tbl n}
+
+def Sym.putTbl (a : Sym) (d : R) (t : Nat × Option E) : Sym :=
+  {a with reg := fun n => if n == d then none else a.reg n,
+          tbl := fun n => if n == d then some t else a.tbl n}
 
 def Sym.reset (a : Sym) : Sym := {a with slot := fun _ => none, vec := none}
 
@@ -429,11 +439,17 @@ def value (s : State) : H → X
   | .frameSlot i => stackValue s i
   | .imm x => x
 
-structure Agrees (v r : Values) (a : Sym) (s : State) : Prop where
+structure Agrees (base : Nat) (v r : Values) (a : Sym) (s : State) : Prop where
   get : ∀ {n x}, a.get n = some x → s.read n = x.eval eval v r
   slot : ∀ {i x}, a.slot i = some x → stackValue s i = x.eval eval v r
   flags : ∀ {f}, a.cc = some f → ∀ c, (f c).eval eval v r = if s.nzcv.holds c then 1 else 0
   vec : ∀ {x}, a.vec = some x → (s.v .v16).truncate 64 = x.eval eval v r
+  tbl : ∀ {n basePc idx}, n ≠ .sp → n ≠ .xzr → a.tbl n = some (basePc, idx) →
+    match idx with
+    | none => (s.read n).toNat = base + 4 * basePc
+    | some x => s.read n = BitVec.ofNat 64 (base + 4 * basePc) + (x.eval eval v r <<< 2) ∧
+                base + 4 * basePc < 2^64
+  bound : ∀ {x lim}, a.bound = some (x, lim) → (x.eval eval v r).toNat < lim
 
 def jump (pc : Nat) (k : Int) : Option Nat :=
   if 0 ≤ (pc : Int)+k then some ((pc : Int)+k).toNat else none
@@ -449,7 +465,15 @@ def withFlags (a : Sym) (pc : Nat) (f : Arm64Cond → E) : Out :=
 def fork (a : Sym) (pc : Nat) (c : Arm64Cond) (k : Int) (f : Arm64Cond → E) : Option Out := do
   let j ← jump pc k
   let p := positive c
-  return .test (f p.1) (if p.2 then j else pc+1) (if p.2 then pc+1 else j) a
+  let cond := f p.1
+  let yesPc := if p.2 then j else pc+1
+  let noPc := if p.2 then pc+1 else j
+  match cond with
+  | .app (.cmp .lo) x (.lit lim) _ =>
+    if lim.toNat ≤ 4096 then
+      return .testSplit cond yesPc noPc {a with bound := some (x, lim.toNat)} a
+    else return .test cond yesPc noPc a
+  | _ => return .test cond yesPc noPc a
 
 /-- Only spill and retained incoming argument homes survive calls. -/
 def spill (cert : Cert) (j : Nat) : Bool :=
@@ -564,7 +588,22 @@ def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) :
       if let some x := a.vec then return ← write a pc d (un .narrow x)
     guard (d ≠ .sp ∧ d ≠ .xzr)
     return .effect (.call (fromV w)) [] (pc+1) (a.put d (some (.reply req.1)))
-  | .addShift .w64 d n m k => write a pc d (bin (.addShift k.toNat) (← a.get n) (← a.get m))
+  | .addShift .w64 d n m k =>
+    if k == 2 then
+      if let some (basePc, none) := a.tbl n then
+        guard (n ≠ .sp ∧ n ≠ .xzr ∧ d ≠ .sp ∧ d ≠ .xzr)
+        let x ← a.get m
+        return .next (pc + 1) (a.putTbl d (basePc, some x))
+    write a pc d (bin (.addShift k.toNat) (← a.get n) (← a.get m))
+  | .adr d delta =>
+    guard (d ≠ .sp ∧ d ≠ .xzr ∧ delta.toInt % 4 == 0 && 0 ≤ (pc : Int) + delta.toInt / 4)
+    return .next (pc + 1) (a.putTbl d (((pc : Int) + delta.toInt / 4).toNat, none))
+  | .br n =>
+    guard (n ≠ .sp ∧ n ≠ .xzr)
+    let some (basePc, some x) := a.tbl n | failure
+    let some (bx, lim) := a.bound | failure
+    guard (bx == x && 0 < lim && lim ≤ 4096 && basePc + lim ≤ cert.stop)
+    return .switch x none (List.range' basePc lim) a
   | .adrp d name =>
     guard (d ≠ .sp)
     return .effect (.reloc name false) [] (pc+1) (a.put d (some (.reply req.1)))
@@ -704,6 +743,7 @@ def transitions (im : Image) (cert : Cert) (s : State) (i : Arm64Insn) (t : Stat
   | .bl _ => (∃ u, step im s i = some u) ∧ t.pc = s.pc+4 ∧ t.sp = s.sp ∧
       (∀ d ∈ savedX, t.read d = s.read d) ∧
       ∀ j, spill cert j = true → stackValue t j = stackValue s j
+  | .br _ => step im s i = some t ∧ im.base + 4 * cert.stop < 2^64
   | _ => step im s i = some t
 
 def silent : Arm64Insn → Prop
@@ -758,7 +798,7 @@ def response (im : Image) (s : State) (i : Arm64Insn) (t : State) : X :=
   | _ => t.read .x0
 
 def model (im : Image) (cert : Cert) : MachineModel Op R State Sym Arm64Insn where
-  lang := ⟨eval,source,branchPlan,sourceAddress⟩
+  lang := ⟨eval,source,branchPlan,sourceAddress,switchPlan⟩
   abi := fun ids =>
     let hs := passed cert.incoming ids.length
     if hs.length == ids.length then some (ids.zip hs) else none
@@ -769,15 +809,15 @@ def model (im : Image) (cert : Cert) : MachineModel Op R State Sym Arm64Insn whe
   atPC := fun s pc => s.pc = im.base + 4 * pc
   step := transitions im cert
   value := value
-  holds := Agrees
+  holds := Agrees im.base
   silent := silent
   returning := fun i => i matches .ret
   observe := observe im cert
   response := response im
 
-variable {v r : Values} {a : Sym} {s t : State} {im : Image} {pc : Nat} {cert : Cert}
+variable {base : Nat} {v r : Values} {a : Sym} {s t : State} {im : Image} {pc : Nat} {cert : Cert}
 
-theorem seed_ok {hs} (h : Placed (model im cert) v hs s) : Agrees v r (seed hs) s := by
+theorem seed_ok {hs} (h : Placed (model im cert) v hs s) : Agrees im.base v r (seed hs) s := by
   have found (loc : H) {x : E}
       (hx : (hs.find? (·.2 == loc)).map (fun p => imported hs p.1) = some x) :
       value s loc = x.eval eval v r := by
@@ -805,12 +845,14 @@ theorem seed_ok {hs} (h : Placed (model im cert) v hs s) : Agrees v r (seed hs) 
   · exact fun {j x} hx => found (.frameSlot j) hx
   · simp [seed]
   · simp [seed]
+  · simp [seed]
+  · simp [seed]
 
-theorem Agrees.advance (h : Agrees v r a s) (p : Nat) : Agrees v r a {s with pc := p} :=
-  ⟨h.get,h.slot,h.flags,h.vec⟩
+theorem Agrees.advance (h : Agrees base v r a s) (p : Nat) : Agrees base v r a {s with pc := p} :=
+  ⟨h.get,h.slot,h.flags,h.vec,h.tbl,h.bound⟩
 
-theorem Agrees.stack (h : Agrees v r a s) {t : State}
-    (regs : t.x = s.x) (cc : t.nzcv = s.nzcv) : Agrees v r a.reset t := by
+theorem Agrees.stack (h : Agrees base v r a s) {t : State}
+    (regs : t.x = s.x) (cc : t.nzcv = s.nzcv) : Agrees base v r a.reset t := by
   constructor
   · intro n x hx
     by_cases sp : n = .sp
@@ -820,9 +862,13 @@ theorem Agrees.stack (h : Agrees v r a s) {t : State}
   · simp [Sym.reset]
   · rw [cc]; exact h.flags
   · simp [Sym.reset]
+  · intro n basePc idx hsp hzr htbl
+    rw [show t.read n = s.read n by simp [State.read,hsp,regs]]
+    exact h.tbl hsp hzr htbl
+  · exact h.bound
 
-theorem Agrees.put (h : Agrees v r a s) {d : R} (hd : d ≠ .sp) {x : Option E} {val : X}
-    (eq : ∀ e, x = some e → val = e.eval eval v r) : Agrees v r (a.put d x) (s.put d val) := by
+theorem Agrees.put (h : Agrees base v r a s) {d : R} (hd : d ≠ .sp) {x : Option E} {val : X}
+    (eq : ∀ e, x = some e → val = e.eval eval v r) : Agrees base v r (a.put d x) (s.put d val) := by
   constructor
   · intro n e he
     by_cases z : n = .xzr
@@ -839,20 +885,65 @@ theorem Agrees.put (h : Agrees v r a s) {d : R} (hd : d ≠ .sp) {x : Option E} 
   · simp [State.put,hd]; split <;> exact h.slot
   · simp [State.put,hd]; split <;> exact h.flags
   · simp [State.put,hd]; split <;> exact h.vec
+  · intro n basePc idx hsp hzr htbl
+    by_cases same : n = d
+    · subst n; simp [Sym.put] at htbl
+    · have old := h.tbl hsp hzr (by simpa [Sym.put,same] using htbl)
+      have rd : (s.put d val).read n = s.read n := by
+        simp [State.read,State.put,hd,hsp,hzr]; split <;> simp [same]
+      simpa [rd] using old
+  · exact h.bound
 
-theorem Agrees.write (h : Agrees v r a s) {d : R} (hd : d ≠ .sp) {x : E} {val : X}
-    (eq : val = x.eval eval v r) : Agrees v r (a.put d (some x)) (s.put d val) :=
+theorem Agrees.putTbl (h : Agrees base v r a s) {d : R} (hd : d ≠ .sp) (hz : d ≠ .xzr)
+    {tp : Nat × Option E} {val : X}
+    (ht : match tp.2 with
+      | none => val.toNat = base + 4 * tp.1
+      | some x => val = BitVec.ofNat 64 (base + 4 * tp.1) + (x.eval eval v r <<< 2) ∧
+                  base + 4 * tp.1 < 2^64) :
+    Agrees base v r (a.putTbl d tp) (s.put d val) := by
+  constructor
+  · intro n e he
+    by_cases z : n = .xzr
+    · simp [Sym.get,z] at he; subst e; simp [State.read,z,zero,Term.eval]
+    by_cases sp : n = .sp
+    · simp [Sym.get,sp] at he
+    by_cases same : n = d
+    · subst n; simp [Sym.get,Sym.putTbl,z,sp] at he
+    have old := h.get (n := n) (x := e) (by simpa [Sym.putTbl,Sym.get,z,sp,same] using he)
+    simp [State.read,State.put,hd,hz,z,sp,same] at old ⊢
+    exact old
+  · simp [State.put,hd,hz]; exact h.slot
+  · simp [State.put,hd,hz]; exact h.flags
+  · simp [State.put,hd,hz]; exact h.vec
+  · intro n basePc idx hsp hzr htbl
+    by_cases same : n = d
+    · subst n
+      simp [Sym.putTbl] at htbl
+      have hread : (s.put d val).read d = val := by simp [State.read,State.put,hd,hz]
+      rw [hread]
+      cases tp with
+      | mk bp ix =>
+        cases htbl
+        exact ht
+    · have old := h.tbl hsp hzr (by simpa [Sym.putTbl,same] using htbl)
+      have rd : (s.put d val).read n = s.read n := by
+        simp [State.read,State.put,hd,hz,hsp,hzr,same]
+      simpa [rd] using old
+  · exact h.bound
+
+theorem Agrees.write (h : Agrees base v r a s) {d : R} (hd : d ≠ .sp) {x : E} {val : X}
+    (eq : val = x.eval eval v r) : Agrees base v r (a.put d (some x)) (s.put d val) :=
   h.put hd (by intro _ hh; cases hh; exact eq)
 
-theorem Agrees.setFlags (h : Agrees v r a s) {f : Arm64Cond → E} {cc : NZCV}
+theorem Agrees.setFlags (h : Agrees base v r a s) {f : Arm64Cond → E} {cc : NZCV}
     (eq : ∀ c, (f c).eval eval v r = if cc.holds c then 1 else 0) :
-    Agrees v r {a with cc := some f} {s with nzcv := cc} :=
-  ⟨h.get,h.slot,(by intro _ hh; cases hh; exact eq),h.vec⟩
+    Agrees base v r {a with cc := some f} {s with nzcv := cc} :=
+  ⟨h.get,h.slot,(by intro _ hh; cases hh; exact eq),h.vec,h.tbl,h.bound⟩
 
-theorem Agrees.setVec (h : Agrees v r a s) {x : E} {q : Q}
+theorem Agrees.setVec (h : Agrees base v r a s) {x : E} {q : Q}
     (eq : q.truncate 64 = x.eval eval v r) :
-    Agrees v r {a with vec := some x} (s.putV .v16 q) := by
-  refine ⟨h.get,h.slot,h.flags,?_⟩
+    Agrees base v r {a with vec := some x} (s.putV .v16 q) := by
+  refine ⟨h.get,h.slot,h.flags,?_ ,h.tbl,h.bound⟩
   intro y hy
   cases hy
   simpa [State.putV] using eq
@@ -862,14 +953,14 @@ theorem lanes_low (op : Vec8) (q : Q) :
   unfold vec8Result
   simp
 
-theorem Agrees.read (h : Agrees v r a s) {loc x} (ok : a.read loc = some x) :
+theorem Agrees.read (h : Agrees base v r a s) {loc x} (ok : a.read loc = some x) :
     value s loc = x.eval eval v r := by
   cases loc
   · exact h.get ok
   · exact h.slot ok
   · cases ok; rfl
 
-theorem Agrees.args (h : Agrees v r a s) {ns xs} (ok : List.mapM a.read ns = some xs) :
+theorem Agrees.args (h : Agrees base v r a s) {ns xs} (ok : List.mapM a.read ns = some xs) :
     xs.map (Term.eval eval v r) = ns.map (value s) := by
   induction ns generalizing xs with
   | nil => simp at ok; simp [ok]
@@ -878,9 +969,9 @@ theorem Agrees.args (h : Agrees v r a s) {ns xs} (ok : List.mapM a.read ns = som
     obtain ⟨x,hx,ys,hy,rfl⟩ := ok
     simp [ih hy,h.read hx]
 
-theorem Agrees.after (h : Agrees v r a s) {name k}
+theorem Agrees.after (h : Agrees im.base v r a s) {name k}
     (run : transitions im cert s (.bl name) t) (reply : t.read .x0 = r k) :
-    Agrees v r (afterCall cert a k) t := by
+    Agrees im.base v r (afterCall cert a k) t := by
   obtain ⟨_,_,_,keep,frame⟩ := run
   constructor
   · intro n x hx
@@ -902,10 +993,12 @@ theorem Agrees.after (h : Agrees v r a s) {name k}
     · contradiction
   · simp [afterCall]
   · simp [afterCall]
+  · simp [afterCall]
+  · simp [afterCall]
 
 theorem jump_ok {k j} (base : s.pc = im.base + 4*pc) (ok : jump pc k = some j)
     {take} (go : branch s take k = some t) :
-    t.pc = im.base + 4*(if take then j else pc+1) ∧ ∀ {a v r}, Agrees v r a s → Agrees v r a t := by
+    t.pc = im.base + 4*(if take then j else pc+1) ∧ ∀ {a v r}, Agrees im.base v r a s → Agrees im.base v r a t := by
   simp [jump] at ok
   simp [branch,guard,Option.bind_eq_some_iff] at go
   obtain ⟨_,rfl⟩ := go
@@ -926,12 +1019,12 @@ theorem stackValue_same {s t : State} {i j : Nat}
   have le : slotSize i ≤ 8 := Nat.sub_le _ _
   rw [load_mask le same,load_mask le (g := s.bytes) (fun _ _ => rfl)]
 
-theorem Agrees.push (h : Agrees v r a s) {t : State} {size : Nat}
+theorem Agrees.push (h : Agrees base v r a s) {t : State} {size : Nat}
     (regs : t.x = s.x) (cc : t.nzcv = s.nzcv) (vec : t.v = s.v)
     (pos : t.sp.toNat + size = s.sp.toNat)
     (keep : ∀ p, s.sp.toNat ≤ p → t.bytes p = s.bytes p) :
-    Agrees v r (a.push size) t := by
-  refine ⟨(h.stack regs cc).get,?_,(h.stack regs cc).flags,?_⟩
+    Agrees base v r (a.push size) t := by
+  refine ⟨(h.stack regs cc).get,?_,(h.stack regs cc).flags,?_,(h.stack regs cc).tbl,h.bound⟩
   · intro j x hx
     simp only [Sym.push] at hx
     split at hx <;> try contradiction
@@ -941,11 +1034,11 @@ theorem Agrees.push (h : Agrees v r a s) {t : State} {size : Nat}
     · unfold slotOff at le; unfold slotSize; omega
   · rw [vec]; exact h.vec
 
-theorem agree_store (h : Agrees v r a s) (off size : Nat) (val : Option E) (q : Q)
+theorem agree_store (h : Agrees base v r a s) (off size : Nat) (val : Option E) (q : Q)
     (written : ∀ x, val = some x →
       stackValue (s.store (s.sp.toNat+off) size q) (slotId off size) = x.eval eval v r) :
-    Agrees v r (a.store off size val) (s.store (s.sp.toNat+off) size q) := by
-  refine ⟨h.get,?_,h.flags,h.vec⟩
+    Agrees base v r (a.store off size val) (s.store (s.sp.toNat+off) size q) := by
+  refine ⟨h.get,?_,h.flags,h.vec,h.tbl,h.bound⟩
   intro j x hx
   simp only [Sym.store] at hx
   split at hx
@@ -958,9 +1051,9 @@ theorem agree_store (h : Agrees v r a s) (off size : Nat) (val : Option E) (q : 
   simp only [State.store]
   split <;> first | omega | rfl
 
-theorem agree_external (h : Agrees v r a s) {p size x} (apart : Apart cert s p size) :
-    Agrees v r (afterStore cert a) (s.store p size x) := by
-  refine ⟨h.get,?_,h.flags,h.vec⟩
+theorem agree_external (h : Agrees base v r a s) {p size x} (apart : Apart cert s p size) :
+    Agrees base v r (afterStore cert a) (s.store p size x) := by
+  refine ⟨h.get,?_,h.flags,h.vec,h.tbl,h.bound⟩
   intro j y hy
   simp only [afterStore] at hy
   split at hy <;> try contradiction
@@ -972,7 +1065,7 @@ theorem agree_external (h : Agrees v r a s) {p size x} (apart : Apart cert s p s
   split <;> first | omega | rfl
 
 theorem low_store {size : Nat} (hs : [1,2,4,8].contains size) (off : Nat) {d x}
-    (h : Agrees v r a s) (hx : a.get d = some x) :
+    (h : Agrees base v r a s) (hx : a.get d = some x) :
     stackValue (s.store (s.sp.toNat+off) size ((s.read d).zeroExtend 128)) (slotId off size) =
       (low size x).eval eval v r := by
   simp at hs
@@ -995,7 +1088,7 @@ theorem loaded_ok (op : Access) (q : Q) {x : E} (hx : q.truncate 64 = x.eval eva
   cases op <;> try rename_i w; cases w
   all_goals simp [loaded,Access.shape,un,eval,extend,signed,← hx,BitVec.truncate]
 
-theorem addr_ok {n x off sz wr p idx scale disp} (h : Agrees v r a s)
+theorem addr_ok {n x off sz wr p idx scale disp} (h : Agrees base v r a s)
     (hx : a.get n = some x) (args : memArgs a off sz = some (idx,scale,disp))
     (ok : address im s n off sz wr = some p) :
     p = (x.eval eval v r).toNat + (idx.eval eval v r).toNat * scale + disp := by
@@ -1012,7 +1105,7 @@ theorem access_width (op : Access) : [1,2,4,8].contains op.shape.1 := by
   case ldr w | str w => cases w <;> rfl
 
 set_option maxHeartbeats 1000000 in
-theorem mem_ok {op d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+theorem mem_ok {op d n off k tr} (h : Agrees im.base v r a s) (base : s.pc = im.base + 4*pc)
     (ok : memStep cert a pc k op d n off = some tr)
     (run : transitions im cert s (.mem op d n off) t) :
     Accurate (model im cert) v r s (.mem op d n off) t k tr := by
@@ -1059,11 +1152,11 @@ theorem mem_ok {op d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4
     subst t
     exact ⟨by simp [model,observe,sp,store,hp,pos,h.get hv],inc,fun _ => agree_external (h.advance _) (access sp store p hp)⟩
 
-theorem Agrees.vector (h : Agrees v r a s) (d q) :
-    Agrees v r {a with vec := none} (s.putV d q) :=
-  ⟨h.get,h.slot,h.flags,by simp⟩
+theorem Agrees.vector (h : Agrees base v r a s) (d q) :
+    Agrees base v r {a with vec := none} (s.putV d q) :=
+  ⟨h.get,h.slot,h.flags,by simp,h.tbl,h.bound⟩
 
-theorem qLoad_ok {d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+theorem qLoad_ok {d n off k tr} (h : Agrees im.base v r a s) (base : s.pc = im.base + 4*pc)
     (ok : bankStep cert a pc 16 false n off id = some tr)
     (run : transitions im cert s (.ldrQ d n off) t) :
     Accurate (model im cert) v r s (.ldrQ d n off) t k tr := by
@@ -1079,7 +1172,7 @@ theorem qLoad_ok {d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4*
   obtain ⟨x,hx,j,u,o,args,rfl⟩ := ok
   exact ⟨⟨sp,by rw [hp,addr_ok h hx args hp]; rfl⟩,inc,fun _ => (h.advance _).vector _ _⟩
 
-theorem qStore_ok {d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+theorem qStore_ok {d n off k tr} (h : Agrees im.base v r a s) (base : s.pc = im.base + 4*pc)
     (ok : bankStep cert a pc 16 true n off id = some tr)
     (run : transitions im cert s (.strQ d n off) t) :
     Accurate (model im cert) v r s (.strQ d n off) t k tr := by
@@ -1099,7 +1192,7 @@ theorem qStore_ok {d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4
   exact ⟨⟨rfl,sp,by rw [hp,addr_ok h hx args hp]; rfl⟩,inc,
     fun _ => agree_external (h.advance _) (access sp p hp)⟩
 
-theorem fpMem_ok {w : Arm64Width} {store d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+theorem fpMem_ok {w : Arm64Width} {store d n off k tr} (h : Agrees im.base v r a s) (base : s.pc = im.base + 4*pc)
     (ok : bankStep cert a pc (w.bits / bitsPerByte) store n off (un .fpAddress) = some tr)
     (run : transitions im cert s (.memF w store d n off) t) :
     Accurate (model im cert) v r s (.memF w store d n off) t k tr := by
@@ -1132,7 +1225,7 @@ theorem fpMem_ok {w : Arm64Width} {store d n off k tr} (h : Agrees v r a s) (bas
     simp only [model,hp,addr_ok h hx args hp,un,mk_eval,eval]
 
 theorem write_ok {d x tr val i k}
-    (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+    (h : Agrees im.base v r a s) (base : s.pc = im.base + 4*pc)
     (quiet : silent i) (ok : write a pc d x = some tr)
     (eq : val = x.eval eval v r) :
     Accurate (model im cert) v r s i (({s with pc := s.pc+4} : State).put d val) k tr := by
@@ -1148,7 +1241,7 @@ theorem clip_bool (w : Arm64Width) (p : Bool) :
 theorem cmp_zero (x : X) : ((eval (.cmp .eq) x 0 0) != 0) = (x == 0) := by
   simp [eval,flags,clip,NZCV.holds]; split <;> simp_all
 
-theorem branch_ok : (Language.mk eval source branchPlan sourceAddress).BranchCorrect := by
+theorem branch_ok : (Language.mk eval source branchPlan sourceAddress switchPlan).BranchCorrect := by
   intro v r c y n
   change (branchPlan c y n).follow eval v r =
     if c.eval eval v r != 0 then y.follow eval v r else n.follow eval v r
@@ -1187,9 +1280,19 @@ theorem branch_ok : (Language.mk eval source branchPlan sourceAddress).BranchCor
         cases (flags .w64 false (a.eval eval v r) (b.eval eval v r)).holds (positive code).1 <;> rfl
   | _ => exact fallback _ _ _
 
+theorem switch_ok :
+    (Language.mk eval source branchPlan sourceAddress switchPlan).SwitchCorrect := by
+  intro v r x d cs hlen
+  have hlt64 : cs.length < 2^64 := by omega
+  simp only [switchPlan, Plan.follow, bin, mk_eval, Term.eval, eval, flags, clip,
+    NZCV.holds]
+  by_cases hk : (x.eval eval v r).toNat < cs.length
+  · simp [BitVec.le_def, Nat.mod_eq_of_lt hlt64, hk, show ¬(cs.length ≤ (x.eval eval v r).toNat) by omega]
+  · simp [BitVec.le_def, Nat.mod_eq_of_lt hlt64, hk, show cs.length ≤ (x.eval eval v r).toNat by omega]
+
 set_option maxHeartbeats 4000000 in
 theorem lift_ok {i req tr}
-    (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+    (h : Agrees im.base v r a s) (base : s.pc = im.base + 4*pc)
     (ok : lift cert a pc i req = some tr) (run : transitions im cert s i t) :
     Accurate (model im cert) v r s i t req.1 tr := by
   have inc : s.pc + 4 = im.base + 4*(pc+1) := by omega
@@ -1318,13 +1421,88 @@ theorem lift_ok {i req tr}
       simp only [bin,mk_eval,Term.eval,h.get hx,← reply]
       rfl
   case addShift w d n m k =>
-    cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
-    obtain ⟨x,hx,y,hy,hw⟩ := ok
+    cases w <;> simp only [lift] at ok
+    · contradiction
     obtain ⟨_,rfl⟩ := run
-    refine write_ok h base ?_ hw ?_
-    · trivial
-    simp only [bin,mk_eval,h.get hx,h.get hy]
-    rfl
+    split at ok
+    · rename_i hk
+      cases htbl : a.tbl n with
+      | some tp =>
+        rcases tp with ⟨basePc, idx⟩
+        cases idx with
+        | none =>
+          simp only [htbl, Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+          obtain ⟨_, hguard, x, hx, hret⟩ := ok
+          simp only [guard, pure, ite_eq_left_iff, reduceCtorEq, imp_false, Decidable.not_not] at hguard
+          obtain ⟨hnsp, hnzr, hdsp, hdzr⟩ := hguard
+          cases hret
+          have hbase := h.tbl hnsp hnzr htbl
+          dsimp only at hbase
+          have hsh : k.toNat = 2 := by
+            have := beq_iff_eq.mp hk
+            simp [this]
+          refine ⟨trivial, by simp [model, State.put, hdsp, hdzr, inc], ?_⟩
+          refine (h.advance (s.pc + 4)).putTbl hdsp hdzr (tp := (basePc, some x)) ?_
+          refine ⟨?_, hbase ▸ (s.read n).isLt⟩
+          simp only [clip, hsh, h.get hx]
+          rw [← hbase, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+          rfl
+        | some _ =>
+          simp only [htbl, Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+          obtain ⟨x, hx, y, hy, hw⟩ := ok
+          refine write_ok h base trivial hw ?_
+          simp only [bin, mk_eval, h.get hx, h.get hy]; rfl
+      | none =>
+        simp only [htbl, Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+        obtain ⟨x, hx, y, hy, hw⟩ := ok
+        refine write_ok h base trivial hw ?_
+        simp only [bin, mk_eval, h.get hx, h.get hy]; rfl
+    · simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+      obtain ⟨x, hx, y, hy, hw⟩ := ok
+      refine write_ok h base trivial hw ?_
+      simp only [bin, mk_eval, h.get hx, h.get hy]; rfl
+  case adr d delta =>
+    simp [lift, guard, Option.bind_eq_some_iff] at ok
+    obtain ⟨⟨hdsp, hdzr, hmod, hlo⟩, rfl⟩ := ok
+    obtain ⟨_, ⟨hlo', hhi'⟩, rfl⟩ := run
+    let targetPc := ((pc : Int) + delta.toInt / 4).toNat
+    have haddr : Int.ofNat s.pc + delta.toInt = Int.ofNat (im.base + 4 * targetPc) := by
+      simp only [Int.ofNat_eq_natCast, targetPc]; omega
+    have hlt : im.base + 4 * targetPc < 2^64 := by dsimp only [targetPc]; omega
+    refine ⟨trivial, by simp [model, State.put, hdsp, hdzr, inc], ?_⟩
+    refine (h.advance (s.pc + 4)).putTbl hdsp hdzr (tp := (targetPc, none)) ?_
+    simp only [BitVec.toNat_ofNat]
+    have : (↑s.pc + delta.toInt).toNat = im.base + 4 * targetPc := by omega
+    rw [this, Nat.mod_eq_of_lt hlt]
+  case br n =>
+    simp [lift, guard, Option.bind_eq_some_iff] at ok
+    obtain ⟨⟨hnsp, hnzr⟩, hrest⟩ := ok
+    cases htbl : a.tbl n <;> simp [htbl] at hrest
+    rename_i tp
+    rcases tp with ⟨basePc, idx⟩
+    cases idx <;> simp at hrest
+    rename_i x
+    cases hbd : a.bound <;> simp [hbd] at hrest
+    rename_i bd
+    rcases bd with ⟨bx, lim⟩
+    simp [Option.bind_eq_some_iff] at hrest
+    obtain ⟨⟨⟨⟨rfl, hpos⟩, hlim⟩, hstop⟩, rfl⟩ := hrest
+    obtain ⟨⟨_, ⟨_, _, _⟩, rfl⟩, hbaseStop⟩ := run
+    have hreg := h.tbl hnsp hnzr htbl
+    have hlt : (x.eval eval v r).toNat < lim := h.bound hbd
+    have hshift : (x.eval eval v r <<< 2).toNat = 4 * (x.eval eval v r).toNat := by
+      rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
+      omega
+    have htarget : (s.read n).toNat = im.base + 4 * (basePc + (x.eval eval v r).toNat) := by
+      rw [hreg.1, BitVec.toNat_add, BitVec.toNat_ofNat, hshift,
+        Nat.mod_eq_of_lt hreg.2, Nat.mod_eq_of_lt (by omega)]
+      omega
+    refine ⟨trivial, h.advance _, ?_⟩
+    have hidx : (List.range' basePc lim)[(x.eval eval v r).toNat]? = some (basePc + (x.eval eval v r).toNat) := by
+      rw [List.getElem?_eq_getElem (by simp; omega), List.getElem_range']
+      simp
+    simp only [model, hidx]
+    exact htarget
   case alu =>
     simp [lift,Option.bind_eq_some_iff] at ok
     obtain ⟨x,hx,y,hy,hw⟩ := ok
@@ -1448,12 +1626,45 @@ theorem lift_ok {i req tr}
     exact ⟨trivial,addr,keep h⟩
   case bCond c k =>
     simp [lift,fork,Option.bind_eq_some_iff] at ok
-    obtain ⟨f,hf,j,hj,rfl⟩ := ok
+    obtain ⟨f,hf,j,hj,htr⟩ := ok
     obtain ⟨addr,keep⟩ := jump_ok base hj run.2
-    refine ⟨trivial,?_,keep h⟩
-    simp only [model,h.flags hf]
-    rw [addr,positive_ok c]
-    cases (positive c).2 <;> cases s.nzcv.holds (positive c).1 <;> rfl
+    have hcond : (f (positive c).1).eval eval v r = if s.nzcv.holds (positive c).1 then 1 else 0 :=
+      h.flags hf (positive c).1
+    have hpc :
+        if (f (positive c).1).eval eval v r != 0 then
+          t.pc = im.base + 4 * (if (positive c).2 then j else pc + 1)
+        else
+          t.pc = im.base + 4 * (if (positive c).2 then pc + 1 else j) := by
+      rw [hcond, addr, positive_ok c]
+      cases (positive c).2 <;> cases s.nzcv.holds (positive c).1 <;> rfl
+    split at htr
+    · rename_i x lim z heq
+      split at htr
+      · cases htr
+        refine ⟨trivial, ?_⟩
+        simp only [model]
+        by_cases hnz : (f (positive c).1).eval eval v r != 0
+        · simp only [hnz, ite_true] at hpc ⊢
+          refine ⟨hpc, ?_⟩
+          have hlt : (x.eval eval v r).toNat < lim.toNat := by
+            rw [heq] at hnz
+            simp only [Term.eval, eval, flags, clip, NZCV.holds, bne_iff_ne] at hnz
+            by_cases hge : x.eval eval v r ≥ lim
+            · simp [hge] at hnz
+            · simp only [BitVec.le_def, ge_iff_le] at hge; omega
+          have ht := keep h
+          refine ⟨ht.get, ht.slot, ht.flags, ht.vec, ht.tbl, ?_⟩
+          intro x' lim' hb
+          cases hb
+          exact hlt
+        · simp only [hnz] at hpc ⊢
+          exact ⟨hpc, keep h⟩
+      · cases htr
+        refine ⟨trivial, ?_, keep h⟩
+        by_cases hnz : (f (positive c).1).eval eval v r != 0 <;> simp_all [model]
+    · cases htr
+      refine ⟨trivial, ?_, keep h⟩
+      by_cases hnz : (f (positive c).1).eval eval v r != 0 <;> simp_all [model]
   case cbz w n k | cbnz w n k =>
     cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
     obtain ⟨x,hx,j,hj,rfl⟩ := ok
@@ -1466,6 +1677,7 @@ theorem lift_ok {i req tr}
 
 theorem sound (im : Image) (cert : Cert) : Sound (model im cert) where
   branch := branch_ok
+  switch := switch_ok
   seed := seed_ok
   read := fun h ok => Agrees.read h ok
   step := lift_ok

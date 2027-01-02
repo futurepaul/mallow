@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Arm64Mach.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
-pub const ARM64_SCHEMA_FINGERPRINT: u64 = 18106494821720743344
+pub const ARM64_SCHEMA_FINGERPRINT: u64 = 9009482106737427743
 
 /// BRK immediate that Lean must prove unreachable.
 pub const ARM64_PROOF_TRAP: u16 = 2
@@ -333,6 +333,8 @@ pub enum Arm64Insn {
     Ret
     Adrp { d: Arm64Reg, symbol: str }
     AddLo12 { d: Arm64Reg, n: Arm64Reg, symbol: str }
+    Adr { d: Arm64Reg, delta: u32 }
+    Br { n: Arm64Reg }
     Brk { k: u16 }
     MemF { w: Arm64Width, store: bool, t: Arm64VReg, n: Arm64Reg, off: Arm64Offset }
     Fp { w: Arm64Width, d: Arm64VReg, expr: Arm64FPExpr }
@@ -834,6 +836,8 @@ priv fn arm64_word(x: Arm64Insn) -> u32 {
         .Ret => 0xd65f03c0u32
         .Adrp { d, .. } => (0x90000000u32 | Arm64Reg.code(d))
         .AddLo12 { d, n, .. } => (0x91000000u32 | Arm64Reg.code(d) | (Arm64Reg.code(n) << 5u32))
+        .Adr { d, delta } => (0x10000000u32 | ((delta & 3u32) << 29u32) | (((delta >> 2u32) & 0x7ffffu32) << 5u32) | Arm64Reg.code(d))
+        .Br { n } => (0xd61f0000u32 | (Arm64Reg.code(n) << 5u32))
         .Brk { k } => (0xd4200000u32 | (k.to_u32() << 5u32))
         .MemF { w, store, t, n, off } => ((if store { 0xbc000000u32 } else { 0xbc400000u32 }) | (if (w == Arm64Width.W64) { 0x40000000u32 } else { 0u32 }) | Arm64VReg.code(t) | (Arm64Reg.code(n) << 5u32) | Arm64Offset.encode(off))
         .Fp { w, d, expr } => (Arm64FPExpr.encode(w, expr) | Arm64VReg.code(d))
@@ -875,11 +879,12 @@ priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
         .Movz { w, d, hw, .. } | .Movk { w, d, hw, .. } => ((d != Arm64Reg.Sp) && ((hw * 16u32) < Arm64Width.bits(w)))
         .Cmp { n, m, .. } | .Tst { n, m, .. } => ((n != Arm64Reg.Sp) && (m != Arm64Reg.Sp))
         .CmpImm { n, .. } => (n != Arm64Reg.Xzr)
-        .Cset { d, .. } | .Adrp { d, .. } | .FromF { d, .. } | .Fcvtz { d, .. } => (d != Arm64Reg.Sp)
+        .Cset { d, .. } | .Adrp { d, .. } | .Adr { d, .. } | .FromF { d, .. } | .Fcvtz { d, .. } => (d != Arm64Reg.Sp)
         .Mem { t, n, off, .. } => ((t != Arm64Reg.Sp) && (n != Arm64Reg.Xzr) && Arm64Offset.valid(off))
         .LdrQ { n, off, .. } | .StrQ { n, off, .. } | .MemF { n, off, .. } => ((n != Arm64Reg.Xzr) && Arm64Offset.valid(off))
         .Stp { a, b } => ((a != Arm64Reg.Sp) && (b != Arm64Reg.Sp))
         .Ldp { a, b } => ((a != Arm64Reg.Sp) && (b != Arm64Reg.Sp) && (a != b))
+        .Br { n } => ((n != Arm64Reg.Sp) && (n != Arm64Reg.Xzr))
         .Fp { expr, .. } => match expr {
             .Unary { .. } | .Binary { .. } | .Fma { .. } | .Select { .. } => true
             .Bits { n } | .Int { n, .. } => (n != Arm64Reg.Sp)
@@ -903,8 +908,8 @@ priv fn Arm64Insn.fits(x: Arm64Insn) -> bool {
         .Crypto2 { .. } | .Crypto3 { .. } | .Carry { .. } | .Alu { .. } | .AdjustSP { .. }
         | .Mvn { .. } | .BitOne { .. } | .Madd { .. } | .Mov { .. } | .Cmp { .. } | .Tst { .. }
         | .TstByte { .. } | .Cset { .. } | .Csel { .. } | .Extend { .. } | .Stp { .. } | .Ldp { .. }
-        | .Bl { .. } | .Ret | .Adrp { .. } | .AddLo12 { .. } | .Brk { .. } | .Fp { .. } | .Fcmp { .. }
-        | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } | .Bitop { .. } | .Vec8 { .. } => true
+        | .Bl { .. } | .Ret | .Adrp { .. } | .AddLo12 { .. } | .Br { .. } | .Brk { .. } | .Fp { .. }
+        | .Fcmp { .. } | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } | .Bitop { .. } | .Vec8 { .. } => true
         .Tb { bit, delta, .. } => bit < 64 && delta < 16384
         .ShiftImm { k, .. } => k < 64
         .AddShift { shift, .. } => shift < 64
@@ -914,6 +919,7 @@ priv fn Arm64Insn.fits(x: Arm64Insn) -> bool {
         .B { delta } => delta < 67108864
         .BCond { delta, .. } | .Cbz { delta, .. } | .Cbnz { delta, .. } => delta < 524288
         .Tbnz63 { delta, .. } => delta < 16384
+        .Adr { delta, .. } => delta < 2097152
         .ExtractV { k, .. } => k < 16
         .ShiftV { imm, .. } => imm < 128
     }

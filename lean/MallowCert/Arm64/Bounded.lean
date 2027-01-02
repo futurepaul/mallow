@@ -44,13 +44,18 @@ private theorem branch_step {take : Bool} {k : Int} (hp : s.pc = im.base + 4*pc)
 
 set_option maxHeartbeats 1000000 in
 private theorem regular_step (hp : s.pc = im.base + 4*pc) (ok : regular i = true)
-    (nr : i ≠ .ret) (st : step im s i = some t) :
-    (t.pc-im.base)/4 ∈ exits pc i ∧ t.x .x15 = s.x .x15 := by
+    (nr : i ≠ .ret) (st : step im s i = some t)
+    (hbr : ∀ n, i = .br n → (t.pc - im.base) / 4 ∈ exits im.code pc i) :
+    (t.pc-im.base)/4 ∈ exits im.code pc i ∧ t.x .x15 = s.x .x15 := by
   have valid : i.valid = true := by
     by_cases h : i.valid = true
     · exact h
     simp [step,guard,h,Option.bind_eq_some_iff] at st
   cases i <;> simp only [regular,decide_eq_true_eq,Bool.false_eq_true] at ok <;> try contradiction
+  case br n =>
+    simp [step, valid, guard, Option.bind_eq_some_iff] at st
+    obtain ⟨_, rfl⟩ := st
+    exact ⟨hbr n rfl, rfl⟩
   all_goals
     simp only [step,valid,guard,ite_true,pure,Option.bind_eq_bind,Option.bind_some] at st
     simp only [exits,List.mem_cons,List.not_mem_nil,or_false]
@@ -98,8 +103,9 @@ private theorem fuel_step {p : Arm64Policy} {r : R}
     (hp : s.pc = im.base + 4*pc)
     (op : (if pc = p.start then init r i else debit i || regular i) = true)
     (positive : debit i = true → 0 < (s.x .x15).toNat)
-    (nr : i ≠ .ret) (st : step im s i = some t) :
-    (t.pc-im.base)/4 ∈ exits pc i ∧ (t.x .x15).toNat ≤ credit p r pc s ∧
+    (nr : i ≠ .ret) (st : step im s i = some t)
+    (hbr : ∀ n, i = .br n → (t.pc - im.base) / 4 ∈ exits im.code pc i) :
+    (t.pc-im.base)/4 ∈ exits im.code pc i ∧ (t.x .x15).toNat ≤ credit p r pc s ∧
       (debit i = true → (t.x .x15).toNat < credit p r pc s) := by
   unfold credit
   split at op
@@ -129,7 +135,7 @@ private theorem fuel_step {p : Arm64Policy} {r : R}
         omega
       exact ⟨List.mem_singleton.mpr (by change (s.pc+4-im.base)/4 = pc+1; omega),Nat.le_of_lt lt,fun _ => lt⟩
     · contradiction
-  obtain ⟨pos,eq⟩ := regular_step hp ((Bool.or_eq_true_iff.mp op).resolve_left hd) nr st
+  obtain ⟨pos,eq⟩ := regular_step hp ((Bool.or_eq_true_iff.mp op).resolve_left hd) nr st hbr
   exact ⟨pos,by simp [eq],fun d => (hd d).elim⟩
 
 private theorem pc_of_fetch {i} (aligned : im.base % 4 = 0) (h : fetch im s = some i) :
@@ -176,7 +182,7 @@ private def checkHelpers (p : Arm64Policy) (code : Array Arm64Insn) (names : Lis
     let h := p.forProc q
     decide (q.start < limit h code) && (pcs h code).all fun pc => code[pc]?.any fun i =>
       (regular i || allowed p names q.stackBytes i) &&
-      (exits pc i).all fun dst => decide (pc < dst ∧ dst < limit h code)
+      (exits code pc i).all fun dst => decide (pc < dst ∧ dst < limit h code)
     else true
 
 private def rootCheck (p : Arm64Policy) (code : Array Arm64Insn) (r : R)
@@ -280,8 +286,8 @@ private theorem helper {p : Arm64Policy} {q : ProcGrant} {names : List String} {
         exact ⟨s,.ret fi (ret rfl) rfl (by omega),rfl⟩
       rcases Bool.or_eq_true_iff.mp op.1 with reg | call
       · have nc : ∀ name, i ≠ .bl name := by rintro name rfl; contradiction
-        obtain ⟨t,st⟩ := progress.resolve_right (by rintro ⟨_,rfl⟩; contradiction)
-        obtain ⟨edge,keep⟩ := regular_step hp reg nr st
+        obtain ⟨t,st,hbr⟩ := progress.resolve_right (by rintro ⟨_,rfl⟩; contradiction)
+        obtain ⟨edge,keep⟩ := regular_step hp reg nr st (by simpa [atPC] using hbr)
         obtain ⟨up,high⟩ := op.2 _ edge
         obtain ⟨u,run,eq⟩ := ih t _ (.next live fi nr nc st) rfl (by omega) high (by omega)
         exact ⟨u,.next fi nr nc st run (by omega),eq.trans keep⟩
@@ -368,9 +374,9 @@ private theorem terminates {p : Arm64Policy} {r : R} {e : State} (safe : Safe im
       · subst i
         exact ⟨s,.ret fi (ret rfl) rfl (by omega)⟩
       have nc : ∀ n, i ≠ .bl n := by rintro n rfl; split at op <;> contradiction
-      obtain ⟨t,st⟩ := progress.resolve_right (by rintro ⟨_,rfl⟩; split at op <;> contradiction)
+      obtain ⟨t,st,hbr⟩ := progress.resolve_right (by rintro ⟨_,rfl⟩; split at op <;> contradiction)
       rw [word] at positive
-      obtain ⟨edge,le,lt⟩ := fuel_step (p := p) (r := r) hp op positive nr st
+      obtain ⟨edge,le,lt⟩ := fuel_step (p := p) (r := r) hp op positive nr st (by simpa [pos] using hbr)
       let dst := (t.pc-im.base)/4
       obtain ⟨⟨⟨low,high⟩,order⟩,guarded⟩ := edges _ edge
       suffices ReturnsWithin im e (k*unit) t by

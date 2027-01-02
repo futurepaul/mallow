@@ -60,7 +60,7 @@ def exportWasmBlood : String :=
   wasmBytes [
     ("UNREACHABLE", Op.unreachable), ("NOP", Op.nop), ("BLOCK", Op.block), ("LOOP", Op.loop),
     ("IF", Op.ifThen), ("ELSE", Op.otherwise), ("END", Op.endBlock), ("BR", Op.br), ("BR_IF", Op.brIf),
-    ("RETURN", Op.ret), ("CALL", Op.call), ("DROP", Op.drop), ("SELECT", Op.select),
+    ("BR_TABLE", Op.brTable), ("RETURN", Op.ret), ("CALL", Op.call), ("DROP", Op.drop), ("SELECT", Op.select),
     ("LOCAL_GET", Op.localGet), ("LOCAL_SET", Op.localSet), ("LOCAL_TEE", Op.localTee),
     ("GLOBAL_GET", Op.globalGet), ("GLOBAL_SET", Op.globalSet),
     ("I32_CONST", Op.i32Const), ("I64_CONST", Op.i64Const), ("F32_CONST", Op.f32Const), ("F64_CONST", Op.f64Const),

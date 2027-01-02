@@ -126,6 +126,21 @@ theorem Low.advance {p : Array Insn} {k i}
     exposeSteps ss tt
     refine {h with flags := fun pub => ?_}
     simp only [h.get l pub]
+  case jmpTable idx scratch base d ts =>
+    have hidx : s.regs.get idx = t.regs.get idx := h.get idx (by simpa [divisor,tableIdx,Flow.opt] using obs.2.2.2)
+    rw [hidx] at ss
+    by_cases hk : (t.regs.get idx).toNat < ts.size <;> simp only [hk,↓reduceDIte] at ss tt
+    · cases ss; cases tt
+      refine {h with flags := fun _ => rfl, regs := ?_}
+      intro r hr
+      simp only [RegFile.set]
+      by_cases h1 : r = base
+      · simp [h1]
+      · by_cases h2 : r = scratch
+        · simp [h2]
+        · simp [h1, h2]; exact h.get r hr
+    · cases ss; cases tt
+      exact {h with flags := fun _ => rfl}
   case imulReg w d r =>
     exposeSteps ss tt
     refine {h with flags := fun _ => rfl,regs := ?_}

@@ -717,6 +717,8 @@ inductive Value where
   | test (cmp : Option (Sym × X × Sym)) (c : Arm64Cond)
   | bits (iv : Interval) (tn : Tnum)
   | derived (op : Derived) (i j : Sym)
+  | codeBase (basePc : Nat)
+  | codeEntry (basePc : Nat) (index : Sym)
   deriving DecidableEq
 
 def Value.den (im : Image) (ρ : Sym → X) (x : X) : Value → Prop
@@ -732,6 +734,8 @@ def Value.den (im : Image) (ρ : Sym → X) (x : X) : Value → Prop
   | .test cmp c => ∃ f, CmpDen ρ f cmp ∧ x = if f.holds c then 1 else 0
   | .bits iv tn => iv.contains x ∧ tn.contains x
   | .derived op i j => op.den x (ρ i) (ρ j)
+  | .codeBase basePc => x.toNat = im.base + 4 * basePc
+  | .codeEntry basePc i => x = BitVec.ofNat 64 (im.base + 4 * basePc) + (ρ i <<< 2) ∧ im.base + 4 * basePc < 2^64
 
 def cmpFree (g : Nat) : Option (Sym × X × Sym) → Bool
   | none => true
@@ -739,12 +743,12 @@ def cmpFree (g : Nat) : Option (Sym × X × Sym) → Bool
 
 /-- A value whose symbols do not mention ghost `g`. -/
 def Value.free (g : Nat) : Value → Bool
-  | .ref i | .plus i _ | .dataAddr _ i _ _ => !uses g i
+  | .ref i | .plus i _ | .dataAddr _ i _ _ | .codeEntry _ i => !uses g i
   | .localAddr _ i _ _ => !uses g i
   | .addr b l i _ _ => !uses g b && !uses g l && !uses g i
   | .test cmp _ => cmpFree g cmp
   | .derived _ i j => !uses g i && !uses g j
-  | .top | .signedWord | .lit _ | .page _ | .bits .. => true
+  | .top | .signedWord | .lit _ | .page _ | .codeBase _ | .bits .. => true
 
 theorem cmp_upd {e : State} {ν : Nat → X} {g f cmp} (h : cmpFree g cmp = true) (x : X)
     (hc : CmpDen (env e ν) f cmp) : CmpDen (env e (upd ν g x)) f cmp := by
@@ -765,6 +769,31 @@ theorem den_upd {im : Image} {e : State} {ν : Nat → X} {g : Nat} {v : Value} 
   · obtain ⟨f,hf,eq⟩ := hv
     exact ⟨f,cmp_upd h x hf,eq⟩
   · simpa only [Value.den,env_upd e ν h.1,env_upd e ν h.2] using hv
+  · simpa only [Value.den,env_upd e ν h] using hv
+
+/-- Syntactic entry count of a dense ARM64 jump table ending at `br n` at `pc`.
+    Recognizes `cmp/cmpImm; b.hs; adr n, .+12; add n, n, idx, lsl #2; br n`
+    followed by `N` contiguous trampoline branches (`1 ≤ N ≤ 4096`). -/
+def tableSize (code : Array Arm64Insn) (pc : Nat) (n : Arm64Reg) : Option Nat := do
+  guard (pc ≥ 4)
+  let some (.adr d delta) := code[pc - 2]? | none
+  guard (d == n && delta == 12)
+  let some (.addShift .w64 d' n' idx shift) := code[pc - 1]? | none
+  guard (d' == n && n' == n && shift == 2)
+  let some (.bCond .hs _) := code[pc - 3]? | none
+  let N ← match code[pc - 4]? with
+    | some (.cmpImm .w64 idx' k) =>
+      if idx' == idx then some k.toNat else none
+    | some (.cmp .w64 idx' lim) =>
+      if idx' == idx && pc ≥ 5 then
+        match code[pc - 5]? with
+        | some (.movz .w64 lim' k hw) =>
+          if lim' == lim && hw == 0 then some k.toNat else none
+        | _ => none
+      else none
+    | _ => none
+  guard (0 < N && N ≤ 4096 && pc + N < code.size)
+  return N
 
 /-- `init` is a bit mask over bytes at SP, and `mem` maps the SP offset of an
     eight-byte frame slot to the word stored there. -/

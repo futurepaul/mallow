@@ -349,6 +349,9 @@ def execute (m : WasmModule) (s : WasmMachine) (i : WasmInsn) : Exec WasmMachine
   | .brIf d =>
     let s := { s with stack := s.stack.tail }
     if (← fetch x).bits == 0 then return s else branch s d
+  | .brTable ds d =>
+    let k := (← fetch x).bits
+    branch { s with stack := s.stack.tail } (ds[k]?.getD d)
   | .ret => finish s
   | .call idx => return callState s (← fetch m.funcs[idx]?)
   | .drop => return { s with stack := s.stack.tail }

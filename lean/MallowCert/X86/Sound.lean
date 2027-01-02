@@ -316,6 +316,7 @@ private theorem fuel_regular_step (prog : Array Insn) (s : MachineState) (n : Na
         | solve | refine ⟨List.mem_singleton_self _, ?_⟩; simp [RegFile.write, RegFile.set, ok]
         | solve | refine ⟨List.mem_singleton_self _, ?_⟩; simp [RegFile.write, RegFile.set, ok.1, ok.2]
         | solve | rename_i hm; have hm' := masked_regs hm; simp [regularResult, fuelSucc, hm']
+        | solve | simp [regularResult, fuelSucc, RegFile.set, ok.1, ok.2, Array.mem_toList_iff, Array.getElem_mem]
         | solve | simp [regularResult, fuelSucc]
         | split
   · simp [stepConcrete, hi, h, regularResult]
@@ -469,6 +470,7 @@ private theorem acyclic_step {p : Array Insn} {s : MachineState} {i n}
       repeat' first
         | exact True.intro
         | exact List.mem_singleton_self _
+        | solve | simp [acyclicResult, fuelSucc, Array.mem_toList_iff, Array.getElem_mem]
         | solve | simp [acyclicResult, fuelSucc]
         | split
 

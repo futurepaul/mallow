@@ -78,7 +78,8 @@ theorem At.progress (h : At im e s pc a) (hi : im.code[pc]? = some i) (pure : pu
   obtain ⟨_,_,_,_,j,hj,_,_,ok⟩ := h.safe _ _ _ h.reach
   rw [Ct.fetch_at h.layout h.addr hi] at hj
   cases hj
-  exact ok.resolve_right (by rintro ⟨k,rfl⟩; contradiction)
+  obtain ⟨t,st,_⟩ := ok.resolve_right (by rintro ⟨k,rfl⟩; contradiction)
+  exact ⟨t,st⟩
 
 theorem At.advance (h : At im e s pc a) (hi : im.code[pc]? = some i) (pure : pureOp i)
     (st : step im s i = some t) (tail : Reachable im e [e] t → Traps im t) : Traps im s := by

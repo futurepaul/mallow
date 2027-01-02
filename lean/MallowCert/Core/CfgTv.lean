@@ -67,6 +67,7 @@ structure Edge where
 inductive Exit where
   | br (e : Edge)
   | condBr (cond : Nat) (yes no : Edge)
+  | switch (idx : Nat) (default : Edge) (cases : List Edge)
   | ret (value : Option Nat)
   | unreachable
   deriving Repr
@@ -102,6 +103,7 @@ inductive Plan (O : Type) where
   | record (id pc : Nat) (value : Term O) (rest : Plan O)
   | effect (what : Event) (args : List (Term O)) (index : Nat) (rest : Plan O)
   | test (cond : Term O) (yes no : Plan O)
+  | switch (idx : Term O) (default : Plan O) (cases : List (Nat × Terms O))
   | jump (dest : Nat) (values : Terms O)
   | ret (result : Option (Term O))
 
@@ -115,16 +117,34 @@ structure Language (O : Type) where
   -- Decompose a source address into an explicit word expression and the
   -- remaining base/index/scale/displacement observed at the memory event.
   address : Term O → Term O → Nat → Nat → Nat → Term O × Term O × Nat × Nat
+  switch : Term O → Plan O → List (Nat × Terms O) → Plan O := Plan.switch
 
-/-- Interpret a possibly short-circuiting branch until its selected edge. -/
+/-- Interpret a possibly short-circuiting branch or switch until its selected edge. -/
 def Plan.follow (f : Algebra O) (v r : Values) : Plan O → Plan O
   | .test c yes no =>
     if c.eval f v r != 0 then yes.follow f v r else no.follow f v r
+  | .switch x d cs =>
+    match cs[(x.eval f v r).toNat]? with
+    | some p => .jump p.1 p.2
+    | none => d.follow f v r
   | p => p
+
+@[simp] theorem Plan.follow_switch (f : Algebra O) (v r : Values) (x : Term O) (d : Plan O) (cs : List (Nat × Terms O)) :
+    (Plan.switch x d cs).follow f v r =
+      match cs[(x.eval f v r).toNat]? with
+      | some p => .jump p.1 p.2
+      | none => d.follow f v r := rfl
 
 def Language.BranchCorrect (l : Language O) : Prop :=
   ∀ v r c y n, (l.branch c y n).follow l.eval v r =
     if c.eval l.eval v r != 0 then y.follow l.eval v r else n.follow l.eval v r
+
+def Language.SwitchCorrect (l : Language O) : Prop :=
+  ∀ v r x d cs, cs.length ≤ 4096 →
+    (l.switch x d cs).follow l.eval v r =
+      match cs[(x.eval l.eval v r).toNat]? with
+      | some p => .jump p.1 p.2
+      | none => d.follow l.eval v r
 
 def Edge.subst (e : Edge) (v : Terms O) : Terms O := fun d =>
   v ((e.moves.lookup d).getD d)
@@ -163,13 +183,19 @@ def summary (lang : Language O) (ir : CfgIrProc O) (b : Block O)
       effects := Plan.effect (.call name) (← args.mapM env) i :: effects
       dst := d; val := some (.reply i); i := i+1
     if let some d := dst then env := fun j => if j == d then val else env j
-  let jump := fun (e : Edge) => do
+  let jumpEdge := fun (e : Edge) => do
     let target ← ir.blocks[e.target]?
     guard (e.moves.map Prod.fst == target.params)
-    return Plan.jump e.target (e.subst env)
+    return (e.target, e.subst env)
+  let jump := fun (e : Edge) => do
+    let p ← jumpEdge e
+    return Plan.jump p.1 p.2
   let tail ← match b.exit with
     | .br e => jump e
     | .condBr c t f => do pure (lang.branch (← env c) (← jump t) (← jump f))
+    | .switch idx d cs => do
+      guard (0 < cs.length && cs.length ≤ 4096)
+      pure (lang.switch (← env idx) (← jump d) (← cs.mapM jumpEdge))
     | .ret x => do pure (.ret (← x.mapM env))
     | .unreachable => failure
   return effects.foldl (fun k a => a k) tail
@@ -178,6 +204,8 @@ inductive Transfer (O A : Type) where
   | next (pc : Nat) (a : A)
   | effect (what : Event) (args : List (Term O)) (pc : Nat) (a : A)
   | test (cond : Term O) (yes no : Nat) (a : A)
+  | testSplit (cond : Term O) (yes no : Nat) (yesA noA : A)
+  | switch (idx : Term O) (defaultPc : Option Nat) (casePcs : List Nat) (a : A)
   | ret
 
 def Plan.request : Plan O → Nat × Nat
@@ -215,10 +243,18 @@ def Accurate (v r : Values) (s : S) (i : I) (t : S) (k : Nat) : Transfer O A →
       (m.response s i t = r k → m.holds v r a t)
   | .test c yes no a => m.silent i ∧
       m.atPC t (if c.eval m.lang.eval v r != 0 then yes else no) ∧ m.holds v r a t
+  | .testSplit c yes no yesA noA => m.silent i ∧
+      if c.eval m.lang.eval v r != 0 then m.atPC t yes ∧ m.holds v r yesA t
+      else m.atPC t no ∧ m.holds v r noA t
+  | .switch idx dpc pcs a => m.silent i ∧ m.holds v r a t ∧
+      match pcs[(idx.eval m.lang.eval v r).toNat]? with
+      | some pc' => m.atPC t pc'
+      | none => ∃ pc', dpc = some pc' ∧ m.atPC t pc'
   | .ret => m.returning i
 
 structure Sound : Prop where
   branch : m.lang.BranchCorrect
+  switch : m.lang.SwitchCorrect
   seed : ∀ {v hs s r}, Placed m v hs s → m.holds v r (m.seed hs) s
   read : ∀ {v r a s h x}, m.holds v r a s → m.read a h = some x →
     m.value s h = x.eval m.lang.eval v r
@@ -282,6 +318,18 @@ def walk (code : Array I) (h : BlockHomeCert R) : Nat → Nat → Nat → A → 
           match goal with
           | .test x y z => decide (x = c) && walk code h fuel 0 j b y && walk code h fuel 0 k b z
           | _ => false
+        | some (.testSplit c j k yesA noA) =>
+          match goal with
+          | .test x y z => decide (x = c) && walk code h fuel 0 j yesA y && walk code h fuel 0 k noA z
+          | _ => false
+        | some (.switch idx dpc pcs b) =>
+          match goal with
+          | .switch x defPlan caseTargets =>
+            decide (x = idx) &&
+            (match dpc with | some j => walk code h fuel 0 j b defPlan | none => true) &&
+            pcs.length == caseTargets.length &&
+            (pcs.zip caseTargets).all (fun (j, p) => walk code h fuel 0 j b (.jump p.1 p.2))
+          | _ => false
         | some (.effect e xs j b) =>
           match goal with
           | .effect f ys _ rest => decide (e = f ∧ xs = ys) && walk code h fuel 0 j b rest
@@ -332,6 +380,11 @@ inductive Implements (code : Array I) (h : BlockHomeCert R) (v r : Values)
       (∀ t, m.step s i t → Implements code h v r post t
         (if c.eval m.lang.eval v r != 0 then y else z)) →
       Implements code h v r post s (.test c y z)
+  | switch {s pc i x d cs} :
+      m.atPC s pc → code[pc]? = some i → (∀ t, m.step s i t → m.silent i) →
+      (∀ t, m.step s i t → Implements code h v r post t
+        (match cs[(x.eval m.lang.eval v r).toNat]? with | some p => .jump p.1 p.2 | none => d)) →
+      Implements code h v r post s (.switch x d cs)
   | ret {s pc i x} :
       m.atPC s pc → code[pc]? = some i → (∀ t, m.step s i t → m.returning i) →
       (∀ e, x = some e → m.value s m.result = e.eval m.lang.eval v r) →
@@ -343,7 +396,7 @@ def Related (h : BlockHomeCert R) (b : Nat) (v : Values) (s : S) : Prop :=
 def Simulates (ir : CfgIrProc O) (code : Array I) (h : BlockHomeCert R) :
     Nat → Nat → Values → S → Prop
   | 0, b, v, s => Related m h b v s
-  | n+1, b, v, s => Related m h b v s ∧ m.lang.BranchCorrect ∧
+  | n+1, b, v, s => Related m h b v s ∧ (m.lang.BranchCorrect ∧ m.lang.SwitchCorrect) ∧
     ∃ block cut p, ir.blocks[b]? = some block ∧ h.cuts[b]? = some cut ∧
       summary m.lang ir block (inputs m cut.live) = some p ∧
       ∀ r, Implements m code h v r (Simulates ir code h n) s p
@@ -403,6 +456,49 @@ theorem walk_sound (sound : Sound m) {code : Array I} {h : BlockHomeCert R}
       split <;> rename_i cond <;> simp only [cond, ↓reduceIte] at addr
       · exact ih hy addr hb
       · exact ih hz addr hb
+    · rename_i c j k yesA noA tr
+      cases goal <;> simp only [Bool.and_eq_true,decide_eq_true_eq,Bool.false_eq_true] at check
+      rename_i x y z
+      obtain ⟨⟨rfl,hy⟩,hz⟩ := check
+      have step := fun t ht => sound.step ha atpc tr (t := t) ht
+      refine .test atpc fetch (fun t ht => (step t ht).1) ?_
+      intro t ht
+      obtain ⟨_,branch⟩ := step t ht
+      split <;> rename_i cond <;> simp only [cond, ↓reduceIte] at branch
+      · exact ih hy branch.1 branch.2
+      · exact ih hz branch.1 branch.2
+    · rename_i idx dpc pcs b tr
+      cases goal <;> simp only [Bool.and_eq_true,decide_eq_true_eq,beq_iff_eq,List.all_eq_true,
+        Bool.false_eq_true] at check
+      rename_i x defPlan caseTargets
+      obtain ⟨⟨⟨rfl,hdef⟩,hlen⟩,hcases⟩ := check
+      have step := fun t ht => sound.step ha atpc tr (t := t) ht
+      refine .switch atpc fetch (fun t ht => (step t ht).1) ?_
+      intro t ht
+      obtain ⟨_,hb,hbranch⟩ := step t ht
+      let k := (x.eval m.lang.eval v r).toNat
+      by_cases hk : k < pcs.length
+      · have hpk : pcs[k]? = some pcs[k] := List.getElem?_eq_getElem hk
+        have hck : caseTargets[k]? = some (caseTargets[k]'(hlen ▸ hk)) :=
+          List.getElem?_eq_getElem (hlen ▸ hk)
+        change match pcs[k]? with | some pc' => m.atPC t pc' | none => ∃ pc', dpc = some pc' ∧ m.atPC t pc' at hbranch
+        rw [hpk] at hbranch
+        change Implements m code h v r post t (match caseTargets[k]? with | some p => .jump p.1 p.2 | none => defPlan)
+        rw [hck]
+        have hmem : (pcs[k], caseTargets[k]'(hlen ▸ hk)) ∈ pcs.zip caseTargets := by
+          refine List.mem_iff_getElem.mpr ⟨k, ?_, ?_⟩
+          · simp [List.length_zip, hlen]; omega
+          · simp [List.getElem_zip]
+        exact ih (hcases _ hmem) hbranch hb
+      · have hpk : pcs[k]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hk)
+        have hck : caseTargets[k]? = none := List.getElem?_eq_none (hlen ▸ Nat.le_of_not_lt hk)
+        change match pcs[k]? with | some pc' => m.atPC t pc' | none => ∃ pc', dpc = some pc' ∧ m.atPC t pc' at hbranch
+        rw [hpk] at hbranch
+        change Implements m code h v r post t (match caseTargets[k]? with | some p => .jump p.1 p.2 | none => defPlan)
+        rw [hck]
+        obtain ⟨pc',hdpc,hpc'⟩ := hbranch
+        rw [hdpc] at hdef
+        exact ih hdef hpc' hb
     · rename_i e xs j b tr
       cases goal <;> simp only [Bool.and_eq_true,decide_eq_true_eq,Bool.false_eq_true] at check
       obtain ⟨⟨rfl,rfl⟩,next⟩ := check
@@ -424,7 +520,7 @@ theorem cfgTv_simulation [DecidableEq R] (sound : Sound m)
   induction n generalizing b v s with
   | zero => exact entry
   | succ n ih =>
-    refine ⟨entry,sound.branch,?_⟩
+    refine ⟨entry,⟨sound.branch,sound.switch⟩,?_⟩
     obtain ⟨cut,hc,pc,placed⟩ := entry
     have check := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 b
       (List.mem_range.mpr (Array.getElem?_eq_some_iff.mp hc).choose)

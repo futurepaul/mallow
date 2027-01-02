@@ -76,6 +76,7 @@ def encodeOp (mode : Option (Signature × Nat)) (fp : Nat) : WasmInsn → Bytes
   | .unreachable => [Op.unreachable]
   | .block => [Op.block, emptyBlock] | .loop => [Op.loop, emptyBlock] | .ifThen => [Op.ifThen, emptyBlock]
   | .otherwise => [Op.otherwise] | .end => [Op.endBlock] | .br d => Op.br :: uleb d | .brIf d => Op.brIf :: uleb d
+  | .brTable ds d => Op.brTable :: uleb ds.length ++ ds.flatMap uleb ++ uleb d
   | .ret => [Op.ret] | .call i => Op.call :: uleb i | .drop => [Op.drop] | .select => [Op.select]
   | .get i => readLocal i | .set i => writeLocal i | .tee i => Op.localTee :: uleb i
   | .globalGet => [Op.globalGet, 0] | .globalSet => [Op.globalSet, 0]
@@ -188,6 +189,11 @@ private def readInsn (fp : Nat) (ms : List (Bytes × WasmInsn)) : Reader WasmIns
   let b ← byte
   if b == Op.br then return .br (← readU)
   if b == Op.brIf then return .brIf (← readU)
+  if b == Op.brTable then
+    let n ← readU
+    guard (n ≤ 4096)
+    let ds ← many n readU
+    return .brTable ds (← readU)
   if b == Op.call then return .call (← readU)
   if b == Op.localGet then return .get (← readU)
   if b == Op.localSet then return .set (← readU)

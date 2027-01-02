@@ -175,6 +175,29 @@ theorem rejects_wrong_mask_reg : maskTransfer .k2 = false := by decide +kernel
 theorem rejects_wrong_mask_width : maskTransfer .k1 .w32 = false := by decide +kernel
 theorem rejects_wrong_mask_dst : maskTransfer .k1 .w64 .rcx = false := by decide +kernel
 
+def switchTable (targets : Array Nat) :=
+  let ir : Proc := ⟨[0], #[
+    ⟨[], [], .switch 0 ⟨5, []⟩ [⟨1, []⟩, ⟨2, []⟩, ⟨3, []⟩, ⟨4, []⟩]⟩,
+    ⟨[], [.const 1 10], .ret (some 1)⟩,
+    ⟨[], [.const 1 20], .ret (some 1)⟩,
+    ⟨[], [.const 1 30], .ret (some 1)⟩,
+    ⟨[], [.const 1 40], .ret (some 1)⟩,
+    ⟨[], [.const 1 99], .ret (some 1)⟩]⟩
+  let code : Array Insn := #[
+    .jmpTable .rdi .r10 .r11 9 targets,
+    .movImm .w64 .rax 10, .ret,
+    .movImm .w64 .rax 20, .ret,
+    .movImm .w64 .rax 30, .ret,
+    .movImm .w64 .rax 40, .ret,
+    .movImm .w64 .rax 99, .ret]
+  let cuts : Array (Cut Reg) := #[
+    ⟨0, [(0, .reg .rdi)]⟩,
+    ⟨1, []⟩, ⟨3, []⟩, ⟨5, []⟩, ⟨7, []⟩, ⟨9, []⟩]
+  checkX86CfgTv ir code ⟨0, 11, cuts, #[]⟩
+
+theorem accepts_jmp_table : switchTable #[1, 3, 5, 7] = true := by decide +kernel
+theorem rejects_swapped_jmp_table : switchTable #[1, 5, 3, 7] = false := by decide +kernel
+
 -- End-to-end concrete execution through stepScalar covering VBMI, VBMI2,
 -- opmask comparisons, vpmovb2m, opmask bitwise ALU, and kmovToGpr.
 private def vbmiPipeline : Bool := Id.run do

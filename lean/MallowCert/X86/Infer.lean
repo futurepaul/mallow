@@ -269,6 +269,9 @@ private def edges (globals : List GlobalSpec) (pc : Nat) (a : Expanded) (i : Ins
     -- Refinement can change register capabilities.
     return [⟨pc+1, false, { state := refineCond a.state c false }⟩,
             ⟨t, true, { state := refineCond a.state c true }⟩]
+  | .jmpTable _ scratch base d ts =>
+    let post : Expanded := { state := a.state.writeScalars scratch base }
+    return (d :: ts.toList).eraseDups.map fun t => ⟨t, true, post⟩
   | _ => return [⟨pc+1, false, ← a.fallStep globals i⟩]
 
 /-- A contradictory immediate comparison may move an interval endpoint
@@ -297,6 +300,7 @@ private def splitCompared (a : AbsState) : AbsState := Id.run do
 
 private def successors (pc : Nat) : Insn → List Nat
   | .trap => []
+  | .jmpTable _ _ _ d ts => (d :: ts.toList).eraseDups.reverse
   | i => (fuelSucc pc i).reverse
 
 /-- Iterative DFS marks actual back-edge targets, not every backwards jump

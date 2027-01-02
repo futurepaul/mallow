@@ -191,6 +191,41 @@ private def fpGuard (c : Arm64Cond) :=
 theorem fp_ordered_less : fpGuard .mi = true := by decide +kernel
 theorem fp_rejects_unordered_less : fpGuard .lt = false := by decide +kernel
 
+private def armJumpTable (swap : Bool) : Bool :=
+  let ir : Cfg.Proc := ⟨[0],#[
+    ⟨[],[],.switch 0 ⟨5,[]⟩ [⟨1,[]⟩,⟨2,[]⟩,⟨3,[]⟩,⟨4,[]⟩]⟩,
+    ⟨[],[.const 1 10],.ret (some 1)⟩,
+    ⟨[],[.const 2 20],.ret (some 2)⟩,
+    ⟨[],[.const 3 30],.ret (some 3)⟩,
+    ⟨[],[.const 4 40],.ret (some 4)⟩,
+    ⟨[],[.const 5 99],.ret (some 5)⟩]⟩
+  -- 0: cmpImm x0, #4
+  -- 1: b.hs +16 (pc 17: default)
+  -- 2: adr x16, .+12 (pc 5)
+  -- 3: addShift x16, x16, x0, lsl #2
+  -- 4: br x16
+  -- 5..8: trampolines -> 9, 11, 13, 15 (swapping 7 & 8 if swap = true)
+  -- 9..10: case 0 (movz x0, 10; ret)
+  -- 11..12: case 1 (movz x0, 20; ret)
+  -- 13..14: case 2 (movz x0, 30; ret)
+  -- 15..16: case 3 (movz x0, 40; ret)
+  -- 17..18: default (movz x0, 99; ret)
+  let t2 : BitVec 26 := if swap then 8 else 6
+  let t3 : BitVec 26 := if swap then 5 else 7
+  let code : Array Arm64Insn := #[
+    .cmpImm .w64 .x0 4, .bCond .hs 16, .adr .x16 12, .addShift .w64 .x16 .x16 .x0 2, .br .x16,
+    .b 4, .b 5, .b t2, .b t3,
+    .movz .w64 .x0 10 0, .ret,
+    .movz .w64 .x0 20 0, .ret,
+    .movz .w64 .x0 30 0, .ret,
+    .movz .w64 .x0 40 0, .ret,
+    .movz .w64 .x0 99 0, .ret]
+  checkArm64CfgTv ir code
+    ⟨⟨0,code.size,#[⟨0,[(0,.reg .x0)]⟩,⟨9,[]⟩,⟨11,[]⟩,⟨13,[]⟩,⟨15,[]⟩,⟨17,[]⟩],#[]⟩,[],[]⟩
+
+theorem arm_accepts_jmp_table : armJumpTable false = true := by decide +kernel
+theorem arm_rejects_swapped_jmp_table : armJumpTable true = false := by decide +kernel
+
 end CfgRegression
 
 /-- Also emitted independently by arm_fixture in arm64_obj_tests.blood. -/
@@ -789,10 +824,42 @@ run_cmd do
       let some bytes := canonical f o | throwError "invalid {repr f} fixture for {repr bad}"
       if arm64_checkObject f p [] o bytes then throwError "accepted bad {repr f} call"
     logInfo m!"{repr f}: bounded direct and chained calls passed, loop/backedge/trap/X15/cycles/external rejected"
-  -- There is no indirect control-transfer or UDF constructor in the ISA.
-  for word in [0xd63f0000,0xd61f0000,0] do
-    if (decodeArm64Word word).isSome then throwError "accepted BLR, BR or UDF"
-  logInfo "ARM64 indirect calls, indirect branches and UDF rejected"
+  -- Indirect calls, invalid BR XZR and UDF remain outside the certified subset.
+  -- Unguarded BR X0 is decoded but rejected by the safety checker.
+  for word in [0xd63f0000,0xd61f03e0,0] do
+    if (decodeArm64Word word).isSome then throwError "accepted BLR, BR XZR or UDF"
+  unless decodeArm64Word (encodeArm64 (.adr .x16 12)) == some (.adr .x16 12) &&
+      decodeArm64Word (encodeArm64 (.br .x16)) == some (.br .x16) &&
+      encodeArm64 (.adr .x16 12) == 0x10000070 &&
+      encodeArm64 (.br .x16) == 0xd61f0200 do
+    throwError "ADR/BR encoding mismatch"
+  let jtCode : Array Arm64Insn := #[
+    .cmpImm .w64 .x0 4, .bCond .hs 16, .adr .x16 12, .addShift .w64 .x16 .x16 .x0 2, .br .x16,
+    .b 4, .b 5, .b 6, .b 7,
+    .movz .w64 .x0 10 0, .ret,
+    .movz .w64 .x0 20 0, .ret,
+    .movz .w64 .x0 30 0, .ret,
+    .movz .w64 .x0 40 0, .ret,
+    .movz .w64 .x0 99 0, .ret]
+  let jtPol : Arm64Policy := {stackBytes := 0, stop := jtCode.size}
+  unless arm64_certify jtPol [] jtCode &&
+      !arm64_certify jtPol [] #[.br .x0, .ret] &&
+      !arm64_certify jtPol [] (jtCode.set! 1 (.bCond .hi 16)) &&
+      checkArm64ConstTime {jtPol with privMask := 2} jtCode &&
+      !checkArm64ConstTime {jtPol with privMask := 1} jtCode do
+    throwError "ARM64 jump table safety or CT check failed"
+  let jtFuel : Array Arm64Insn := #[
+    .mov .w64 .x15 .x1,
+    .cmpImm .w64 .x0 4, .bCond .hs 16, .adr .x16 12, .addShift .w64 .x16 .x16 .x0 2, .br .x16,
+    .b 4, .b 5, .b 6, .b 7,
+    .movz .w64 .x0 10 0, .ret,
+    .movz .w64 .x0 20 0, .ret,
+    .movz .w64 .x0 30 0, .ret,
+    .movz .w64 .x0 40 0, .ret,
+    .movz .w64 .x0 99 0, .ret]
+  unless arm64_certify {stackBytes := 0, stop := jtFuel.size, fuelReg := some .x1} [] jtFuel do
+    throwError "ARM64 jump table fuel check failed"
+  logInfo "ARM64 jump table (ADR/BR safety, fuel, CT, CFG-TV) and BLR/BR XZR/UDF rejection passed"
 
 private def fuelLoop : Array Arm64Insn :=
   #[.mov .w64 .x15 .x2,.cbz .w64 .x15 4,.addImm true .w64 .x15 .x15 1,

@@ -20,6 +20,8 @@ def le (b : ByteArray) (n : Nat) (v : UInt64) : ByteArray := Id.run do
   for i in [:n] do out := out.push (v >>> (8*i).toUInt64).toUInt8
   return out
 
+def zeroBytes (n : Nat) : ByteArray := ⟨Array.replicate n 0⟩
+
 private def gpr : Reg → UInt8
   | .rax => 0 | .rcx => 1 | .rdx => 2 | .rbx => 3
   | .rsp => 4 | .rbp => 5 | .rsi => 6 | .rdi => 7
@@ -58,7 +60,7 @@ private def modrm (b : ByteArray) (r : UInt8) (m : RM) (tupleBytes : Int64 := 1)
   | .mem a =>
     if let some id := a.globalRid then
       let start := b.push (field ||| 5)
-      return ⟨le start 4 0, some ⟨start.size, .global id.toNat, a.disp.toInt⟩, none⟩
+      return ⟨le start 4 0, some ⟨start.size, .global id.toNat, a.disp.toInt⟩, none, none⟩
     let ss : UInt8 := if a.scale == 1 then 0 else if a.scale == 2 then 1 else if a.scale == 4 then 2 else 3
     let index := (a.index.map gpr).getD 4 &&& 7
     let base := (a.base.map gpr).getD 5 &&& 7
@@ -335,6 +337,10 @@ private def encodable : MachInsn → Bool
   | .stackStore _ d push | .stackLoad _ d push => !push || d == 0
   | .adjRsp i => dispOK i && i != -2147483648
   | .stackZero n => n > 0 && n <= 4096 && n % 8 == 0
+  | .jmpTable idx scratch base _ ts =>
+    idx != .rsp && scratch != .rsp && base != .rsp &&
+    idx != scratch && idx != base && scratch != base &&
+    ts.size > 0 && ts.size <= 4096
   | .vecLoad op a d m => (d.w == .w512 || d.vex || op.evexOK) && op.valid a d.w m.bytes
   | .vecStore op a s m => (s.w == .w512 || s.vex || op == .vmovups || op == .vmovaps) && op.valid a s.w m.bytes
   | .vecLoadMasked op v k _ m => k != .k0 && v.w == .w512 && m.bytes == 64 && op.maskLane > 0
@@ -441,8 +447,22 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
   | .cmpImm w r n => return imm (pair w 0x80 7 (rm r) true) w n
   | .cmpMem r m rev => return pair m.width (if rev then 0x38 else 0x3a) (gpr r) (.mem m.addr)
   | .testReg w l r => return pair w 0x84 (gpr r) (rm l)
-  | .jmp t => return ⟨⟨#[0xe9,0,0,0,0]⟩, none, some t.toNat⟩
-  | .jcc c t => return ⟨⟨#[0x0f,0x80 ||| cc c,0,0,0,0]⟩, none, some t.toNat⟩
+  | .jmp t => return ⟨⟨#[0xe9,0,0,0,0]⟩, none, some t.toNat, none⟩
+  | .jcc c t => return ⟨⟨#[0x0f,0x80 ||| cc c,0,0,0,0]⟩, none, some t.toNat, none⟩
+  | .jmpTable idx scratch base d ts =>
+    let n : UInt32 := ts.size.toUInt32
+    let loadSize : UInt32 := if base == .rbp || base == .r13 then 5 else 4
+    let jmpSize : UInt32 := if gpr base >= 8 then 3 else 2
+    let disp : UInt32 := loadSize + 3 + jmpSize
+    let tblOff : UInt32 := 20 + disp
+    return ⟨(imm (pair .w64 0x80 7 (rm idx) true) .w64 n.toUInt64.toInt64).bytes ++
+      ⟨#[0x0f, 0x83, 0, 0, 0, 0]⟩ ++
+      le ⟨#[(0x48 : UInt8) ||| ((gpr base >>> 3) <<< 2), 0x8d, ((gpr base &&& 7) <<< 3) ||| 5]⟩ 4 disp.toUInt64 ++
+      (extend true .w64 .w32 scratch (.mem ⟨some base, some idx, 4, 0, none⟩)).bytes ++
+      (pair .w64 0x00 (gpr scratch) (rm base)).bytes ++
+      ((rex .w32 (gpr base >>> 3)).push 0xff).push (0xe0 ||| (gpr base &&& 7)) ++
+      zeroBytes (4 * ts.size),
+      none, none, some ⟨13, tblOff.toNat, d.toNat, ts.map UInt32.toNat⟩⟩
   | .stackStore r d push =>
     if push then return { bytes := (rex .w32 (gpr r >>> 3)).push (0x50 ||| (gpr r &&& 7)) }
     return pair .w64 0x88 (gpr r) (stack d)
@@ -463,7 +483,7 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
     return { bytes := count ++ ⟨#[0x41,0xff,0xcb,0x4a,0xc7,0x04,0xdc,0,0,0,0,0x75,0xf3]⟩ }
   | .adjRsp n => return imm (pair .w64 0x80 (if n < 0 then 5 else 0) (rm .rsp) true) .w64 n.abs
   | .callSafe id _ _ tail =>
-    return ⟨⟨#[if tail then 0xe9 else 0xe8,0,0,0,0]⟩, some ⟨1, .callee id.toNat, 0⟩, none⟩
+    return ⟨⟨#[if tail then 0xe9 else 0xe8,0,0,0,0]⟩, some ⟨1, .callee id.toNat, 0⟩, none, none⟩
   | .assertOrder .. | .ioSubmit .. | .ioReclaim .. => return literal #[]
   | .vecAluMem op d l m =>
     return vector (rrr op.rrr) (rrrPrefix op.rrr) d (vr l) (.mem m.addr) false m.bytes.toUInt64.toInt64
@@ -645,21 +665,26 @@ def checkedEncode := checked encodeMachInsnBytes inverseIndex
 theorem encode_eq_imp_step_eq {sp₁ sp₂ i₁ i₂ e₁ e₂}
     (h₁ : checkedEncode sp₁ i₁ = some e₁) (h₂ : checkedEncode sp₂ i₂ = some e₂)
     (bytes : e₁.bytes = e₂.bytes) (fixup : e₁.fixup = e₂.fixup)
-    (target : e₁.branch = e₂.branch) (annotations : annotation sp₁ i₁ = annotation sp₂ i₂) :
+    (target : e₁.branch = e₂.branch) (table : e₁.table = e₂.table)
+    (annotations : annotation sp₁ i₁ = annotation sp₂ i₂) :
     ∀ s n name, stepInsn i₁ s n name = stepInsn i₂ s n name :=
-  checked_collision h₁ h₂ bytes fixup target annotations
+  checked_collision h₁ h₂ bytes fixup target table annotations
 
 private def frame (p : WireMachProc) (pc : Nat) : Option Encoding := do
   let ins ← p.insns[pc]?
   let inv ← p.cert.invs[pc]?
   let e ← checkedEncode inv.spDelta ins
-  guard (e.bytes.size ≤ match ins with | .stackZero .. => 19 | _ => 15)
+  guard (e.bytes.size ≤ match ins with
+    | .stackZero .. => 19
+    | .jmpTable _ _ _ _ ts => 36 + 4 * ts.size
+    | _ => 15)
   return e
 
 def assemble (frames : List Encoding) : Option Layout := do
   let mut bytes := ByteArray.empty
   let mut offsets := #[0]
   let mut branches := #[]
+  let mut tables := #[]
   let mut fixups := #[]
   for e in frames do
     let start := bytes.size
@@ -667,6 +692,9 @@ def assemble (frames : List Encoding) : Option Layout := do
     bytes := bytes ++ e.bytes
     offsets := offsets.push bytes.size
     if let some t := e.branch then branches := branches.push (bytes.size, t)
+    if let some tf := e.table then
+      branches := branches.push (start + tf.jaeOffset, tf.defaultPc)
+      tables := tables.push (start + tf.tblOffset, tf.targets)
     if let some f := e.fixup then
       -- ELF P is the displacement field. RIP includes trailing immediates.
       guard (f.offset + 4 ≤ e.bytes.size)
@@ -681,6 +709,15 @@ def assemble (frames : List Encoding) : Option Layout := do
       let i := stop - 4 + j
       if h : i < bytes.size then bytes := bytes.set i (delta >>> (8*j).toUInt64).toUInt8
       else failure
+  for (tblStart, targets) in tables do
+    for target in targets, k in [:targets.size] do
+      let dest ← offsets[target]?
+      guard (dest < bytes.size && tblStart + 4 * (k + 1) ≤ bytes.size)
+      let delta := ((dest : Int) - tblStart).toInt64.toUInt64
+      for j in [:4] do
+        let i := tblStart + 4 * k + j
+        if h : i < bytes.size then bytes := bytes.set i (delta >>> (8*j).toUInt64).toUInt8
+        else failure
   return ⟨bytes, offsets, fixups⟩
 
 def encodeProc (p : WireMachProc) : Option Layout :=

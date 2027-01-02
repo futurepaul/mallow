@@ -377,6 +377,41 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
           have hs' : Satisfies cert.maxRid cert.globals { s with pc := s.pc + 1 } (refineCond abs cond false) env :=
             { refineCond_sound hs hbr with }
           exact finishNext hchk.2 hs'
+  | jmpTable idx scratch base defaultPc targets =>
+      rw [h_ins] at hchk
+      simp only [Bool.and_eq_true, bne_iff_ne, decide_eq_true_eq, List.all_eq_true] at hchk
+      obtain ⟨⟨_, hdef⟩, htgts⟩ := hchk
+      by_cases hk : (s.regs.get idx).toNat < targets.size
+      · simp only [hk, ↓reduceDIte]
+        have hmem : targets[(s.regs.get idx).toNat] ∈ targets.toList :=
+          Array.mem_toList_iff.mpr (Array.getElem_mem hk)
+        have htgt := htgts _ hmem
+        obtain ⟨env', hs'⟩ := writeScalars_sound scratch base targets[(s.regs.get idx).toNat]
+          (BitVec.ofNat 64 (s.regs.get idx).toNat) (BitVec.ofNat 64 targets[(s.regs.get idx).toNat])
+          (cmpFlags .w64 (s.regs.get idx) (BitVec.ofNat 64 targets.size)) hwf hs
+        cases ht : cert.invs[targets[(s.regs.get idx).toNat]]? with
+        | none => simp [ht] at htgt
+        | some tgt =>
+          simp only [ht, Bool.and_eq_true, decide_eq_true_eq] at htgt
+          obtain ⟨env'', sat⟩ := subsumes_sound htgt.2 hs'
+          exact ⟨htgt.1, tgt, env'', rfl, sat⟩
+      · simp only [hk, ↓reduceDIte]
+        obtain ⟨env', hs'⟩ := writeScalars_sound scratch base defaultPc
+          (s.regs.get scratch) (s.regs.get base)
+          (cmpFlags .w64 (s.regs.get idx) (BitVec.ofNat 64 targets.size)) hwf hs
+        have hreg : (s.regs.set scratch (s.regs.get scratch)).set base (s.regs.get base) = s.regs := by
+          cases s.regs with
+          | mk g =>
+            unfold RegFile.set
+            congr 1; funext r
+            by_cases h1 : r = base <;> by_cases h2 : r = scratch <;> simp_all
+        rw [hreg] at hs'
+        cases ht : cert.invs[defaultPc]? with
+        | none => simp [ht] at hdef
+        | some tgt =>
+          simp only [ht, Bool.and_eq_true, decide_eq_true_eq] at hdef
+          obtain ⟨env'', sat⟩ := subsumes_sound hdef.2 hs'
+          exact ⟨hdef.1, tgt, env'', rfl, sat⟩
   | bswap w dst =>
       rw [h_ins] at hchk
       simp only [Bool.and_eq_true, bne_iff_ne] at hchk

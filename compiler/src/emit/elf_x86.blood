@@ -31,6 +31,7 @@ pub struct EncodedProcLayout {
 priv struct Code {
     buf: std.bytes.Bytes
     branches: Vec<(u64, u32)>
+    tables: Vec<(u64, u64, u32, Vec<u32>)>
     relocs: Vec<ElfFixup>
 }
 
@@ -40,11 +41,22 @@ priv fn require_encoding(ok: bool, message: str) fails { ElfEmitError } {
 
 priv fn fits_i32(n: i64) -> bool { n >= -2147483648 && n <= 2147483647 }
 
-priv fn Code.record_patch(mut c: Code, patch: mallow.isa.X86Patch, callees: u64 = 0) fails { ElfEmitError } {
+priv fn Code.record_patch(
+    mut c: Code,
+    patch: mallow.isa.X86Patch,
+    callees: u64 = 0,
+    table_info: Option<(u32, Vec<u32>)> = .None
+) fails { ElfEmitError } {
     match patch {
         .None => {}
         .Invalid => fail ElfEmitError { message: "invalid x86 instruction operands" }
         .Branch(target) => c.branches.push((c.buf.len() - 4, target))
+        .Table { jae_stop, tbl_offset } => {
+            let .Some((def_pc, targets)) = table_info else {
+                fail ElfEmitError { message: "missing x86 jump table metadata" }
+            }
+            c.tables.push((jae_stop, tbl_offset, def_pc, targets.clone()))
+        }
         .Global { offset, id, addend } => c.relocs.push(ElfFixup { offset, target: .Global(id), addend })
         .Callee { offset, id, addend } => {
             require_encoding(id.to_u64() < callees, "invalid callee index")?
@@ -54,11 +66,14 @@ priv fn Code.record_patch(mut c: Code, patch: mallow.isa.X86Patch, callees: u64 
 }
 
 priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64) fails { ElfEmitError } {
+    let table_info: Option<(u32, Vec<u32>)> = if ins is .JmpTable { default_pc, targets, .. } {
+        .Some((default_pc, targets.clone()))
+    } else { .None }
     let patch = mallow.isa.encode_x86_insn(mut c.buf, 0 - pr.caller_depth(pc).to_i64(), ins)
     if patch is .Invalid && ins is .VecPure { op: .RRR { .. } } {
         fail ElfEmitError { message: "invalid vector RRR widths or registers" }
     }
-    c.record_patch(patch, pr.callee_symbols.len())?
+    c.record_patch(patch, pr.callee_symbols.len(), table_info)?
 }
 
 /// First emit fixed-length forms and record all PC boundaries, then patch
@@ -69,14 +84,21 @@ pub fn encode_x86_proc_bytes(pr: X86Proc) -> Result<EncodedProcLayout, ElfEmitEr
 
 priv fn encode_proc(pr: X86Proc) -> EncodedProcLayout fails { ElfEmitError } {
     let .Safe(insns) = pr.body else { fail ElfEmitError { message: "unsafe procedure '${pr.name}'" } }
-    let c = Code { buf: std.bytes.Bytes.new(), branches: [], relocs: [] }
+    let c = Code { buf: std.bytes.Bytes.new(), branches: [], tables: [], relocs: [] }
     let offsets: Vec<u64> = [0]
     for pc in 0..insns.len() {
         let first = c.relocs.len()
         c.insn(insns[pc], pr, pc) catch {
             ElfEmitError { message } => fail ElfEmitError { message: "${pr.name} PC $pc: $message" }
         }
-        c.end_insn(mut offsets, first, if insns[pc] is .StackZero { .. } { 19 } else { 15 })?
+        let max_size: u64 = if insns[pc] is .JmpTable { targets, .. } {
+            31 + 4 * targets.len()
+        } else if insns[pc] is .StackZero { .. } {
+            19
+        } else {
+            15
+        }
+        c.end_insn(mut offsets, first, max_size)?
     }
     finish_proc(move c, move offsets)?
 }
@@ -94,7 +116,7 @@ priv fn Code.end_insn(mut c: Code, mut offsets: Vec<u64>, first: u64, max_size: 
 }
 
 priv fn finish_proc(move c: Code, move offsets: Vec<u64>) -> EncodedProcLayout fails { ElfEmitError } {
-    let Code { buf, branches, relocs } = move c
+    let Code { buf, branches, tables, relocs } = move c
     let bytes = std.bytes.Bytes.into_vec(move buf)
     for fix in branches {
         let target = fix.1.to_u64()
@@ -102,6 +124,23 @@ priv fn finish_proc(move c: Code, move offsets: Vec<u64>) -> EncodedProcLayout f
         let delta = offsets[target].to_i64() - (fix.0 + 4).to_i64()
         require_encoding(fits_i32(delta), "branch outside rel32")?
         for i in 0..4 { bytes[fix.0 + i] = (delta.to_u64() >> (8 * i)).to_u8() }
+    }
+    for tbl in tables {
+        let jae_stop = tbl.0
+        let tbl_off = tbl.1
+        let def_t = tbl.2.to_u64()
+        require_encoding(def_t < offsets.len() - 1 && offsets[def_t] < bytes.len(), "jump table default target outside procedure")?
+        let def_delta = offsets[def_t].to_i64() - jae_stop.to_i64()
+        require_encoding(fits_i32(def_delta), "jump table default outside rel32")?
+        for i in 0..4 { bytes[jae_stop - 4 + i] = (def_delta.to_u64() >> (8 * i)).to_u8() }
+        for k in 0..tbl.3.len() {
+            let t = tbl.3[k].to_u64()
+            require_encoding(t < offsets.len() - 1 && offsets[t] < bytes.len(), "jump table case target outside procedure")?
+            let d = offsets[t].to_i64() - tbl_off.to_i64()
+            require_encoding(fits_i32(d), "jump table entry outside int32")?
+            let pos = tbl_off + 4 * k
+            for i in 0..4 { bytes[pos + i] = (d.to_u64() >> (8 * i)).to_u8() }
+        }
     }
     EncodedProcLayout { bytes, offsets, relocations: relocs }
 }
@@ -1179,7 +1218,7 @@ priv fn unsafe_text(pr: X86Proc, scope: RawScope, globals: Map<str, u32>, procs:
             env.labels.insert(label.to_owned(), pc.to_u32())
         }
     }
-    let c = Code { buf: std.bytes.Bytes.new(), branches: [], relocs: [] }
+    let c = Code { buf: std.bytes.Bytes.new(), branches: [], tables: [], relocs: [] }
     let offsets: Vec<u64> = [0]
     for pc in 0..insns.len() {
         let first = c.relocs.len()

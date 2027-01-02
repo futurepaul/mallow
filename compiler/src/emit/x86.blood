@@ -149,6 +149,12 @@ priv struct PendingFixup {
     target_bb: u32
 }
 
+priv struct PendingTableFixup {
+    insn_idx: u64
+    default_bb: u32
+    target_bbs: Vec<u32>
+}
+
 priv struct X86ProcBuilder {
     recording: bool = false
     gp: X86Bank = X86Bank {}
@@ -176,6 +182,7 @@ priv struct X86ProcBuilder {
     op_end_pc: Vec<u32>
     rotations: Vec<(u32, u32)> = []
     fixups: Vec<PendingFixup>
+    table_fixups: Vec<PendingTableFixup> = []
     pc_labels: Map<u32, str>
     val_const: Map<u32, i64>
     val_cmp: Map<u32, CondExpr>
@@ -326,7 +333,9 @@ priv fn fold_guarded_ends(
         let e = pr.edges[ei]
         preds[e.to.idx.to_u64()].push(ei)
         for a in e.args { uses[a.idx.to_u64()] += 1 }
-        if e.kind is .CondTrue(v) | .CondFalse(v) { uses[v.idx.to_u64()] += 1 }
+        if e.kind is .CondTrue(v) | .CondFalse(v) | .SwitchCase(v, _) | .SwitchDefault(v, _) {
+            uses[v.idx.to_u64()] += 1
+        }
     }
     for e in pr.edges {
         let .CondTrue(cv) = e.kind else { continue }
@@ -945,7 +954,7 @@ priv fn lower_proc_x86(
             if a.idx.to_u64() < n_vals { store_only_cast[a.idx.to_u64()] = false }
         }
         match e.kind {
-            .CondTrue(cv) | .CondFalse(cv) => {
+            .CondTrue(cv) | .CondFalse(cv) | .SwitchCase(cv, _) | .SwitchDefault(cv, _) => {
                 if cv.idx.to_u64() < n_vals { store_only_cast[cv.idx.to_u64()] = false }
             }
             .Fallthrough | .Uncond => {}
@@ -999,7 +1008,7 @@ priv fn lower_proc_x86(
             if a.idx.to_u64() < n_vals { slice_idx_fold[a.idx.to_u64()] = .None }
         }
         match e.kind {
-            .CondTrue(cv) | .CondFalse(cv) => {
+            .CondTrue(cv) | .CondFalse(cv) | .SwitchCase(cv, _) | .SwitchDefault(cv, _) => {
                 if cv.idx.to_u64() < n_vals { slice_idx_fold[cv.idx.to_u64()] = .None }
             }
             .Fallthrough | .Uncond => {}
@@ -1044,6 +1053,9 @@ priv fn lower_proc_x86(
                 if cv.idx.to_u64() < n_vals && val_block[cv.idx.to_u64()] != e.from.idx.to_u64() {
                     lazy_flags[cv.idx.to_u64()] = false
                 }
+            }
+            .SwitchCase(cv, _) | .SwitchDefault(cv, _) => {
+                if cv.idx.to_u64() < n_vals { lazy_flags[cv.idx.to_u64()] = false }
             }
             .Fallthrough | .Uncond => {}
         }
@@ -1389,6 +1401,23 @@ priv fn lower_proc_x86(
             b.insns[fx.insn_idx] = .Jmp { target_pc: tpc }
         }
     }
+    for tfx in b.table_fixups {
+        let def_pc = b.block_start_pc[tfx.default_bb.to_u64()]
+        if !b.pc_labels.contains(def_pc) {
+            b.pc_labels.insert(def_pc, ".L_${pr.name}_bb${tfx.default_bb}")
+        }
+        let pcs: Vec<u32> = Vec.with_capacity(tfx.target_bbs.len())
+        for tbb in tfx.target_bbs {
+            let tpc = b.block_start_pc[tbb.to_u64()]
+            if !b.pc_labels.contains(tpc) {
+                b.pc_labels.insert(tpc, ".L_${pr.name}_bb${tbb}")
+            }
+            pcs.push(tpc)
+        }
+        if b.insns[tfx.insn_idx] is .JmpTable { idx: idx_reg, scratch, base, .. } {
+            b.insns[tfx.insn_idx] = .JmpTable { idx: idx_reg, scratch, base, default_pc: def_pc, targets: move pcs }
+        }
+    }
 
     let real_local = saved_bytes + frame_bytes
     let eff_local = if real_local > local_stack { real_local } else { local_stack }
@@ -1516,7 +1545,7 @@ priv fn fold_zero_idioms(mut insns: Vec<mallow.isa.MachInsn>) {
     while pc > 0 {
         pc -= 1
         match insns[pc] {
-            .Jmp { .. } | .Jcc { .. } | .CmovReg { .. } => live = true
+            .Jmp { .. } | .Jcc { .. } | .JmpTable { .. } | .CmovReg { .. } => live = true
             .CmpImm { w, lhs, imm: 0 } => {
                 insns[pc] = .TestReg { w, lhs, rhs: lhs }
                 live = false
@@ -1886,12 +1915,23 @@ priv fn emit_block_x86(mut b: X86ProcBuilder, bi: u64, next_live: u64, tramp_fin
     let true_edge_idx: Option<u64> = .None
     let false_edge_idx: Option<u64> = .None
     let uncond_edge_idx: Option<u64> = .None
+    let switch_def_idx: Option<u64> = .None
+    let switch_idx_val: Option<u32> = .None
+    let switch_cases: Vec<(u32, u64)> = []
     for ei in 0..b.pr.edges.len() {
         let edge = b.pr.edges[ei]
         if edge.from.idx.to_u64() == bi {
             match edge.kind {
                 .CondTrue(_) => true_edge_idx = .Some(ei)
                 .CondFalse(_) => false_edge_idx = .Some(ei)
+                .SwitchCase(v, k) => {
+                    switch_idx_val = .Some(v.idx)
+                    switch_cases.push((k, ei))
+                }
+                .SwitchDefault(v, _) => {
+                    switch_idx_val = .Some(v.idx)
+                    switch_def_idx = .Some(ei)
+                }
                 .Uncond | .Fallthrough => uncond_edge_idx = .Some(ei)
             }
         }
@@ -1900,6 +1940,28 @@ priv fn emit_block_x86(mut b: X86ProcBuilder, bi: u64, next_live: u64, tramp_fin
     if b.recording {
         b.gp.flow.op()
         b.fp.flow.op()
+        if switch_def_idx is .Some(dei) && switch_idx_val is .Some(iv) && !switch_cases.is_empty() {
+            let _ = load_home_to_reg(mut b, b.homes[iv.to_u64()].primary, .Rax)
+            let seen_to: Set<u64> = Set.new()
+            let all_eis: Vec<u64> = [dei]
+            for pair in switch_cases { all_eis.push(pair.1) }
+            for i in all_eis {
+                let edge = b.pr.edges[i].clone()
+                let to = edge.to.idx.to_u64()
+                if edge.args.is_empty() && !seen_to.insert(to) { continue }
+                let gp: Vec<(u32, u32)> = []
+                let fp: Vec<(u32, u32)> = []
+                for (src, dst) in x86_edge_moves(b, edge.to.idx, edge.args) {
+                    if dst is .Virtual(d, float) && src is .Virtual(s, _) {
+                        if float { fp.push((d, s)) } else { gp.push((d, s)) }
+                    }
+                }
+                b.gp.flow.edge(bi, to, gp)
+                b.fp.flow.edge(bi, to, fp)
+                b.vectors.flow.edge(bi, to, [])
+            }
+            return
+        }
         for ei in [true_edge_idx, false_edge_idx, uncond_edge_idx] {
             let .Some(i) = ei else { continue }
             let edge = b.pr.edges[i].clone()
@@ -1916,6 +1978,26 @@ priv fn emit_block_x86(mut b: X86ProcBuilder, bi: u64, next_live: u64, tramp_fin
             b.fp.flow.edge(bi, to, fp)
             b.vectors.flow.edge(bi, to, [])
         }
+        return
+    }
+    if switch_def_idx is .Some(dei) && switch_idx_val is .Some(iv) && !switch_cases.is_empty() {
+        let n = switch_cases.len()
+        let def_edge = b.pr.edges[dei]
+        let def_bb = tramp_final[def_edge.to.idx.to_u64()]
+        let target_bbs: Vec<u32> = Vec.filled(n, def_bb)
+        for pair in switch_cases {
+            if pair.0.to_u64() < n {
+                target_bbs[pair.0.to_u64()] = tramp_final[b.pr.edges[pair.1].to.idx.to_u64()]
+            }
+        }
+        let r_idx = load_home_to_reg(mut b, b.homes[iv.to_u64()].primary, .Rax)
+        if r_idx == .R10 || r_idx == .R11 {
+            b.insns.push(.MovReg { w: .W64, dst: .Rax, src: r_idx })
+            r_idx = .Rax
+        }
+        let jt_idx = b.insns.len()
+        b.insns.push(.JmpTable { idx: r_idx, scratch: .R10, base: .R11, default_pc: 0, targets: Vec.filled(n, 0u32) })
+        b.table_fixups.push(PendingTableFixup { insn_idx: jt_idx, default_bb: def_bb, target_bbs })
         return
     }
     if true_edge_idx is .Some(tei) {
@@ -4338,6 +4420,11 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, pc: u64, globals:
         .CmpImm { w, lhs, imm } => "cmp ${w.reg_name(lhs)}, $imm"
         .Jmp { target_pc } => "jmp ${gas_label(pr, target_pc)}"
         .Jcc { cond, target_pc } => "${cond.gas_jcc()} ${gas_label(pr, target_pc)}"
+        .JmpTable { idx, scratch, base, default_pc, targets } => {
+            let out = "cmp ${idx.name64()}, ${targets.len()}\n  jae ${gas_label(pr, default_pc)}\n  lea ${base.name64()}, [rip + .Ljt]\n  movsxd ${scratch.name64()}, dword ptr [${base.name64()} + ${idx.name64()}*4]\n  add ${base.name64()}, ${scratch.name64()}\n  jmp ${base.name64()}\n.Ljt:"
+            for t in targets { out.push("\n  .long ${gas_label(pr, t)} - .Ljt") }
+            out
+        }
         .StackStore { reg, disp, is_push } => {
             if is_push {
                 "push ${reg.name64()}"

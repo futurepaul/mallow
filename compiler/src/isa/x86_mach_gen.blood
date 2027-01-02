@@ -3,12 +3,12 @@ namespace mallow.isa
 
 pub const MACH_WIRE_MAGIC: u32 = 827152205
 pub const MACH_WIRE_VERSION: u16 = 1
-pub const MACH_SCHEMA_FINGERPRINT: u64 = 18413748711087036490
+pub const MACH_SCHEMA_FINGERPRINT: u64 = 9273032101518484019
 pub const CERT_WIRE_MAGIC: u32 = 826496845
 pub const POLICY_WIRE_MAGIC: u32 = 827348813
 pub const CERT_WIRE_VERSION: u16 = 2
 pub const CERT_SCHEMA_FINGERPRINT: u64 = 5466499067687135561
-pub const MACH_INSN_COUNT: u64 = 68
+pub const MACH_INSN_COUNT: u64 = 69
 
 pub const MACH_TAG_NOP: u16 = 1
 pub const MACH_TAG_TRAP: u16 = 2
@@ -56,6 +56,7 @@ pub const MACH_TAG_CMP_MEM: u16 = 98
 pub const MACH_TAG_TEST_REG: u16 = 99
 pub const MACH_TAG_JMP: u16 = 100
 pub const MACH_TAG_JCC: u16 = 101
+pub const MACH_TAG_JMP_TABLE: u16 = 102
 pub const MACH_TAG_STACK_STORE: u16 = 112
 pub const MACH_TAG_STACK_LOAD: u16 = 113
 pub const MACH_TAG_STACK_ARR_LOAD: u16 = 114
@@ -631,6 +632,7 @@ pub enum MachInsn {
     TestReg { w: MachWidth, lhs: MachReg, rhs: MachReg }
     Jmp { target_pc: u32 }
     Jcc { cond: MachCond, target_pc: u32 }
+    JmpTable { idx: MachReg, scratch: MachReg, base: MachReg, default_pc: u32, targets: Vec<u32> }
     StackStore { reg: MachReg, disp: i64, is_push: bool }
     StackLoad { reg: MachReg, disp: i64, is_pop: bool }
     StackArrLoad { w: MachWidth, dst: MachReg, base_disp: i64, index: MachReg, scale: u8 }
@@ -1512,6 +1514,17 @@ pub fn encode_mach_insn(mut out: Vec<u8>, insn: MachInsn) {
             out.push_u16_le(MACH_TAG_JCC)
             write_mach_cond(mut out, cond)
             out.push_u32_le(target_pc)
+        }
+        .JmpTable { idx, scratch, base, default_pc, targets } => {
+            out.push_u16_le(MACH_TAG_JMP_TABLE)
+            write_mach_reg(mut out, idx)
+            write_mach_reg(mut out, scratch)
+            write_mach_reg(mut out, base)
+            out.push_u32_le(default_pc)
+            out.push_u32_le(targets.len().to_u32())
+            for item in targets {
+                out.push_u32_le(item)
+            }
         }
         .StackStore { reg, disp, is_push } => {
             out.push_u16_le(MACH_TAG_STACK_STORE)
@@ -2808,6 +2821,7 @@ pub enum X86Patch {
     Global { offset: u64, id: u32, addend: i64 }
     Callee { offset: u64, id: u32, addend: i64 }
     Branch(u32)
+    Table { jae_stop: u64, tbl_offset: u64 }
 }
 
 @derive(Copy)
@@ -2818,6 +2832,10 @@ pub enum X86RM {
 
 priv fn x86_le(mut buf: std.bytes.Bytes, n: u32, value: u64) {
     for i in 0..n { buf.push_byte((value >> (8 * i)).to_u8()) }
+}
+
+priv fn x86_zero_bytes(mut buf: std.bytes.Bytes, n: u32) {
+    for _ in 0..n { buf.push_byte(0u8) }
 }
 
 priv fn x86_wide(w: MachWidth) -> bool {
@@ -3119,6 +3137,7 @@ priv fn x86_encodable(x: MachInsn) -> bool {
         .MaskAlu { op, lhs, rhs, .. } => ((op != MachMaskAluOp.Knot) || (lhs == rhs))
         .ImulImm { w, imm, .. } => ((w != MachWidth.W8) && x86_imm_ok(w, imm))
         .CmpImm { w, imm, .. } => x86_imm_ok(w, imm)
+        .JmpTable { idx, scratch, base, targets, .. } => ((((((((idx != MachReg.Rsp) && (scratch != MachReg.Rsp)) && (base != MachReg.Rsp)) && (idx != scratch)) && (idx != base)) && (scratch != base)) && (targets.len().to_u32() > 0u32)) && (targets.len().to_u32() <= 0x1000u32))
         .StackStore { disp, is_push, .. } => (!is_push || (disp == 0i64))
         .StackLoad { disp, is_pop, .. } => (!is_pop || (disp == 0i64))
         .StackZero { bytes } => (((bytes > 0u32) && (bytes <= 0x1000u32)) && ((bytes % 8u32) == 0u32))
@@ -3835,6 +3854,32 @@ pub fn encode_x86_insn(mut buf: std.bytes.Bytes, sp: i64, ins: MachInsn) -> X86P
             buf.push_byte(0u8)
             buf.push_byte(0u8)
             buf.push_byte(0u8)
+        }
+        .JmpTable { idx, scratch, base, targets, .. } => {
+            let n: u32 = targets.len().to_u32()
+            let load_size: u32 = (if ((base == MachReg.Rbp) || (base == MachReg.R13)) { 5u32 } else { 4u32 })
+            let jmp_size: u32 = (if (x86_gpr(base) >= 8u8) { 3u32 } else { 2u32 })
+            let disp: u32 = ((load_size + 3u32) + jmp_size)
+            let tbl_off: u32 = (0x14u32 + disp)
+            patch = .Table { jae_stop: buf.len() + 0xdu32.to_u64(), tbl_offset: buf.len() + tbl_off.to_u64() }
+            x86_pair(mut buf, mut patch, MachWidth.W64, 0x80u32, 7u8, x86_rm(idx), true)
+            x86_le(mut buf, std.num.min(4u32, MachWidth.W64.bytes()), n.to_u64().to_i64().to_u64())
+            buf.push_byte(0xfu8)
+            buf.push_byte(0x83u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte((0x48u8 | ((x86_gpr(base) >> 3u8) << 2u8)))
+            buf.push_byte(0x8du8)
+            buf.push_byte((((x86_gpr(base) & 7u8) << 3u8) | 5u8))
+            x86_le(mut buf, 4u32, disp.to_u64())
+            x86_extend(mut buf, mut patch, true, MachWidth.W64, MachWidth.W32, scratch, X86RM.Mem(MachAddress { base: .Some(base), index: .Some(idx), scale: 4u8, disp: 0i64, global_rid: .None }))
+            x86_pair(mut buf, mut patch, MachWidth.W64, 0u32, x86_gpr(scratch), x86_rm(base), false)
+            x86_rex(mut buf, MachWidth.W32, (x86_gpr(base) >> 3u8), false)
+            buf.push_byte(0xffu8)
+            buf.push_byte((0xe0u8 | (x86_gpr(base) & 7u8)))
+            x86_zero_bytes(mut buf, (4u32 * targets.len().to_u32()))
         }
         .StackStore { reg, disp, is_push } => {
             if is_push {

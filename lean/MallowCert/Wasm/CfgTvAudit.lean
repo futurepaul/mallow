@@ -42,6 +42,37 @@ def castPair (signed : Bool) :=
     .unop 2 (.un (.sat .w64 .w64 true)) 1],.ret (some 2)⟩]⟩
   checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir ⟨0,f.code.length,#[⟨0,abi ir.params⟩],#[]⟩
 
+def jumpTable (swap : Bool) :=
+  let d2 := if swap then 3 else 2
+  let d3 := if swap then 2 else 3
+  -- 0..4: 5 nested blocks (def=4, c3=3, c2=2, c1=1, c0=0)
+  -- 5..12: clamp i64 arg 0 to i32 in [0..4] and br_table [0,1,d2,d3] 4
+  -- 13..15: end; i32.const 10; ret  (cut 1 at pc 14)
+  -- 16..18: end; i32.const 20; ret  (cut 2 at pc 17)
+  -- 19..21: end; i32.const 30; ret  (cut 3 at pc 20)
+  -- 22..24: end; i32.const 40; ret  (cut 4 at pc 23)
+  -- 25..27: end; i32.const 99; ret  (cut 5 at pc 26)
+  -- 28: end (func)
+  let f : Func := ⟨⟨[.i64],some .i32⟩,[],[
+    .block,.block,.block,.block,.block,
+    .get 0,.unary .wrap,.iconst .w32 4,.get 0,.iconst .w64 4,.cmp .w64 .ltU,.select,
+    .brTable [0,1,d2,d3] 4,
+    .end,.iconst .w32 10,.ret,
+    .end,.iconst .w32 20,.ret,
+    .end,.iconst .w32 30,.ret,
+    .end,.iconst .w32 40,.ret,
+    .end,.iconst .w32 99,.ret,
+    .end]⟩
+  let ir : Proc := ⟨[0],#[
+    ⟨[],[],.switch 0 ⟨5,[]⟩ [⟨1,[]⟩,⟨2,[]⟩,⟨3,[]⟩,⟨4,[]⟩]⟩,
+    ⟨[],[.const 1 10],.ret (some 1)⟩,
+    ⟨[],[.const 2 20],.ret (some 2)⟩,
+    ⟨[],[.const 3 30],.ret (some 3)⟩,
+    ⟨[],[.const 4 40],.ret (some 4)⟩,
+    ⟨[],[.const 5 99],.ret (some 5)⟩]⟩
+  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir
+    ⟨0,f.code.length,#[⟨0,abi ir.params⟩,⟨14,[]⟩,⟨17,[]⟩,⟨20,[]⟩,⟨23,[]⟩,⟨26,[]⟩],#[]⟩
+
 set_option maxRecDepth 8192
 theorem accepts_add : scalar .add 1 = true := by decide +kernel
 theorem rejects_sub : scalar .sub 1 = false := by decide +kernel
@@ -56,6 +87,8 @@ theorem accepts_float_branch : floatBranch .lt = true := by decide +kernel
 theorem rejects_float_branch : floatBranch .ge = false := by decide +kernel
 theorem accepts_cast_pair : castPair true = true := by decide +kernel
 theorem rejects_cast_sign : castPair false = false := by decide +kernel
+theorem accepts_jump_table : jumpTable false = true := by decide +kernel
+theorem rejects_swapped_jump_table : jumpTable true = false := by decide +kernel
 
 end MallowCert.Wasm.Cfg.Audit
 

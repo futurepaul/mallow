@@ -578,7 +578,11 @@ def prep (p : Arm64Policy) (pc : Nat) (i : Arm64Insn) (a : Abs) : Abs :=
     let b := nameReg g n a
     if op == .sub && w == .w64 && composite (b.reg m) then
       bindLoc (g+1) (.reg m) b else nameReg (g+1) m b
-  | .addShift _ _ n m _ | .madd _ _ _ n m _ => nameReg (g+1) m (nameReg g n a)
+  | .addShift _ _ n m _ =>
+    let b := nameReg g n a
+    if (b.reg n matches .codeBase _) && (b.reg m matches .plus ..) then
+      bindLoc (g+1) (.reg m) b else nameReg (g+1) m b
+  | .madd _ _ _ n m _ => nameReg (g+1) m (nameReg g n a)
   | .cmp _ n m =>
     -- CMP followed by CSEL needs the identity of the computed word,
     -- even when an affine operand was already known not to wrap.
@@ -626,7 +630,11 @@ theorem prep_sound (h : Holds im e ν a s) (pc : Nat) (i : Arm64Insn) : ∃ ν',
   case h_1 _ _ n m =>
     obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n
     split <;> first | exact bind_sound h _ _ | exact name_sound h _ _
-  case h_2 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
+  case h_2 n m _ =>
+    obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n
+    by_cases hcond : ((nameReg (ghostAt pc 0) n a).reg n matches .codeBase _) && ((nameReg (ghostAt pc 0) n a).reg m matches .plus ..)
+    · simp only [hcond, ↓reduceIte]; exact bind_sound h _ _
+    · simp only [hcond, Bool.false_eq_true, ↓reduceIte]; exact name_sound h _ _
   case h_3 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
   case h_6 t _ m _ =>
     split

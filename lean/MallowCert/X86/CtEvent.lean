@@ -60,7 +60,8 @@ def address (s : MachineState) (m : MemOp) : Nat :=
 def event (s : MachineState) (z : Aux) (i : Insn) : CtEvent :=
   { pc := s.pc
     branch := (branch i).map fun c => evalCond c s.flags
-    addresses := ((access z i).map (address s)).toList ++ stackAddresses s i
+    addresses := ((access z i).map (address s)).toList ++ stackAddresses s i ++
+      ((tableIdx i).map fun r => (s.regs.get r).toNat).toList
     division := (divisor i).map fun r =>
       ((s.regs.get .rdx).toNat * 2^64 + (s.regs.get .rax).toNat,(s.regs.get r).toNat) }
 
@@ -85,10 +86,19 @@ theorem Low.event (h : Low a s t) (pc : s.pc = t.pc) (bases : Bases s t)
   rw [stack,pc,addr,branches]
   cases hd : divisor i with
   | some r =>
+    have hti : tableIdx i = none := by cases i <;> simp [divisor] at hd <;> rfl
     have pub := obs.2.2.2
     simp [hd] at pub
-    simp only [Option.map_some,h.get .rax pub.1,h.get .rdx pub.2.1,h.get r pub.2.2]
-  | none => simp only [Option.map_none]
+    simp only [Option.map_some,hti,Option.map_none,h.get .rax pub.1,h.get .rdx pub.2.1,h.get r pub.2.2]
+  | none =>
+    have htb : ((tableIdx i).map fun r => (s.regs.get r).toNat) =
+        ((tableIdx i).map fun r => (t.regs.get r).toNat) := by
+      cases hti : tableIdx i with
+      | none => rfl
+      | some r =>
+        have pub : a.x r = .pub := by simpa [hd,hti,Flow.opt] using obs.2.2.2
+        simp [h.get r pub]
+    simp only [Option.map_none,htb]
 
 theorem Low.mem (h : Low a s t) (pub : a.heap = .pub) : s.mem = t.mem := by
   have eq := h.heap pub

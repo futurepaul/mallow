@@ -51,6 +51,14 @@ private def exitField (n blocks : Nat) : WireDecode Exit := do
   | exitValue => return .ret (some (← idField n))
   | exitBr => return .br (← edge n blocks)
   | exitCondBr => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
+  | exitSwitch =>
+    let idx ← idField n
+    let defEdge ← edge n blocks
+    let k ← count 4096
+    guard (0 < k)
+    let mut cs := []
+    for _ in [:k] do cs := (← edge n blocks) :: cs
+    return .switch idx defEdge cs.reverse
   | exitUnreachable => return .unreachable
   | _ => failure
 
@@ -436,11 +444,13 @@ private def dependencies : U → Option Nat × List Nat
 private def edges : Exit → List Edge
   | .br e => [e]
   | .condBr _ t f => [t,f]
+  | .switch _ d cs => d :: cs
   | _ => []
 
 private def mapEdges (f : Edge → Option Edge) : Exit → Option Exit
   | .br e => do pure (.br (← f e))
   | .condBr c t n => do pure (.condBr c (← f t) (← f n))
+  | .switch idx d cs => do pure (.switch idx (← f d) (← cs.mapM f))
   | other => some other
 
 /-- Inlined returns can leave an empty unreachable join. Project the CFG
@@ -469,15 +479,19 @@ private def reachable (ir : Proc) (pcs : Array Nat) (empty : Array Bool) (zeroId
                        else if forwards f t then {b with exit := .br t} else b
     | _ => b}
   let mut seen : Std.HashSet Nat := {}
+  let mut queued : Std.HashSet Nat := Std.HashSet.ofList [0]
   let mut todo := #[0]
-  -- Each visited block adds at most two successors.
-  for _ in [:2 * ir.blocks.size + 1] do
+  -- Each block is queued at most once.
+  for _ in [:ir.blocks.size + 1] do
     let some i := todo.back? | break
     todo := todo.pop
     if seen.contains i then continue
     seen := seen.insert i
     let b ← ir.blocks[i]?
-    for e in edges b.exit do todo := todo.push e.target
+    for e in edges b.exit do
+      if !queued.contains e.target then
+        queued := queued.insert e.target
+        todo := todo.push e.target
   guard todo.isEmpty
   -- Coalesced trampolines can precede a block with a smaller source
   -- index. Topologically order only equal-PC fallthroughs. This satisfies
@@ -529,7 +543,7 @@ private def pruneRenames (ir : Proc) : Option Proc := do
       | .record .. => pure ()
       | _ => for id in (dependencies op).2 do todo := todo.push id
     match b.exit with
-    | .condBr id .. | .ret (some id) => todo := todo.push id
+    | .condBr id .. | .switch id .. | .ret (some id) => todo := todo.push id
     | _ => pure ()
     for e in edges b.exit do
       for (d,a) in e.moves do deps := deps.insert d (a :: deps.getD d [])
@@ -566,7 +580,7 @@ private def imports (ir : Proc) : Option (Array (Std.HashSet Nat)) := do
     defs := defs.push localDefs
     match b.exit with
     | .ret (some x) => todo := todo.push (bi,x)
-    | .condBr x .. => todo := todo.push (bi,x)
+    | .condBr x .. | .switch x .. => todo := todo.push (bi,x)
     | _ => pure ()
     for e in edges b.exit do pred := pred.modify e.target ((bi,e) :: ·)
   -- Bound total work even for adversarial graphs. Exhaustion rejects the

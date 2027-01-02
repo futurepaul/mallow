@@ -55,6 +55,13 @@ private theorem successors {i z a} (h : Low a s t) (pc : s.pc = t.pc)
   case jcc c j =>
     have flags : s.flags = t.flags := h.flags (flowJoin_pub.mp (flowJoin_pub.mp obs).2).1
     cases br : evalCond c t.flags <;> simp [Insn.successor,edges,flags,pc,br]
+  case jmpTable idx scratch base d ts =>
+    have hidx : s.regs.get idx = t.regs.get idx := by
+      have pub := (flowJoin_pub.mp (flowJoin_pub.mp (flowJoin_pub.mp obs).2).2).2
+      exact h.get idx (by simpa [divisor,tableIdx,Flow.opt] using pub)
+    by_cases hk : (t.regs.get idx).toNat < ts.size
+    · simp [Insn.successor,edges,hidx,hk,Array.mem_toList_iff,Array.getElem_mem]
+    · simp [Insn.successor,edges,hidx,hk]
   all_goals simp [Insn.successor,edges,pc]
 
 theorem lockstep (cert : certifyProgram b.prog b.cert = true)

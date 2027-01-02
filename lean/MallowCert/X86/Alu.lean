@@ -50,6 +50,23 @@ theorem writePair_sound {maxRid globals s abs env} (l r src : Reg) (x y : BitVec
   exact ⟨_, writeFresh_sound (dst := r) (cap := cap) (keepFlags := false) (newFlags := f)
     wf mid (Interval.full_contains y) (Tnum.unknown_contains y) derived_valid (by simp)⟩
 
+def AbsState.writeScalars (a : AbsState) (l r : Reg) : AbsState :=
+  (a.writeFresh l .full .unknown .scalar false).writeFresh r .full .unknown .scalar false
+
+theorem writeScalars_sound {maxRid globals s abs env} (l r : Reg) (pc' : Nat) (x y : BitVec 64) (f : Flags)
+    (hwf : abs.wf = true) (hs : Satisfies maxRid globals s abs env) :
+    ∃ env', Satisfies maxRid globals
+      { s with pc := pc', regs := (s.regs.set l x).set r y, flags := f }
+      (abs.writeScalars l r) env' := by
+  have step := writeFresh_sound (dst := l) (cap := .scalar) (keepFlags := false) (newFlags := f)
+    hwf hs (Interval.full_contains x) (Tnum.unknown_contains x) trivial (by simp)
+  have mid : Satisfies maxRid globals { s with regs := s.regs.set l x, flags := f }
+      (abs.writeFresh l .full .unknown .scalar false) _ := { step with }
+  have wf := writeFresh_preserves_wf abs l .full .unknown false hwf (cap := .scalar) (by simp [RegCap.valsLt])
+  have step2 := writeFresh_sound (dst := r) (cap := .scalar) (keepFlags := false) (newFlags := f)
+    wf mid (Interval.full_contains y) (Tnum.unknown_contains y) trivial (by simp)
+  exact ⟨_, { step2 with }⟩
+
 def AbsState.divCap (a : AbsState) (divisor : Reg) : RegCap :=
   (a.regCaps .rax).derived ((a.regCaps .rdx).derived (a.regCaps divisor))
 

@@ -96,6 +96,10 @@ def blockTraceWith {O : Type} (eval : Algebra O) (v r : Values) (next : Nat → 
   | .record _ _ _ p => blockTraceWith eval v r next p
   | .effect e xs k p => .effect e (xs.map (Term.eval eval v r)) (r k) (blockTraceWith eval v r next p)
   | .test c y n => if c.eval eval v r != 0 then blockTraceWith eval v r next y else blockTraceWith eval v r next n
+  | .switch x d cs =>
+    match cs[(x.eval eval v r).toNat]? with
+    | some (dest, env) => next dest (fun id => ((env id).map (Term.eval eval v r)).getD 0)
+    | none => blockTraceWith eval v r next d
   | .ret x => .ret (x.map (Term.eval eval v r))
   | .jump d env => next d (fun id => ((env id).map (Term.eval eval v r)).getD 0)
 
@@ -148,8 +152,15 @@ private theorem block_sound {code rid h v r post s p next}
     intro t ht
     have h := rec t ht
     simp only [model] at h
-    rw [blockTrace,blockTraceWith]
+    dsimp only [blockTrace, blockTraceWith]
     split <;> rename_i cond <;> simp only [cond, ↓reduceIte] at h <;> exact h
+  | switch pc fetch obs _ rec =>
+    apply Realizes.silent (pc.symm ▸ fetch) obs
+    intro t ht
+    have h := rec t ht
+    simp only [model] at h
+    dsimp only [blockTrace, blockTraceWith]
+    split <;> rename_i hcase <;> simp only [hcase, blockTrace, blockTraceWith] at h <;> exact h
   | ret pc fetch ret val =>
     refine .ret (pc.symm ▸ fetch) ret ?_
     intro x hx
@@ -316,8 +327,14 @@ private theorem plan_sound {m : MachineModel O R S A I} {code h v r post s p nex
     apply ImplementsTrace.silent pc fetch obs
     intro t ht
     have h := rec t ht
-    rw [blockTraceWith]
+    dsimp only [blockTraceWith]
     split <;> rename_i cond <;> simp only [cond, ↓reduceIte] at h <;> exact h
+  | switch pc fetch obs _ rec =>
+    apply ImplementsTrace.silent pc fetch obs
+    intro t ht
+    have h := rec t ht
+    dsimp only [blockTraceWith]
+    split <;> rename_i hcase <;> simp only [hcase, blockTraceWith] at h <;> exact h
   | ret pc fetch ret val =>
     refine .ret pc fetch ret ?_
     intro x hx

@@ -20,6 +20,10 @@ def divisor : Insn → Option Reg
   | .divU _ r | .divS _ r => some r
   | _ => none
 
+def tableIdx : Insn → Option Reg
+  | .jmpTable idx _ _ _ _ => some idx
+  | _ => none
+
 def countReg : Insn → Option Reg
   | .shlx _ _ _ r | .shrx _ _ _ r | .sarx _ _ _ r | .bzhi _ _ _ r => some r
   | .rotateCL .. => some .rcx
@@ -30,7 +34,7 @@ def observed (a : Flow) (z : Aux) (i : Insn) : FlowLevel :=
   flowJoin (((access z i).map a.addr).getD .pub)
     (flowJoin (if (branch i).isSome then a.flags else .pub)
       (flowJoin (a.opt (countReg i)) (match divisor i with
-        | none => .pub
+        | none => a.opt (tableIdx i)
         | some r => flowJoin (a.x .rax) (flowJoin (a.x .rdx) (a.x r)))))
 
 def Flow.source (a : Flow) : ScalarSrc → FlowLevel
@@ -102,6 +106,7 @@ def update (a : Flow) (z : Aux) : Insn → Flow
   | .vecToGpr d w _ => a.write d w (a.inputs z)
   | .vecPtest .. => a.setF (a.inputs z)
   | .ucomis _ l r => a.setF (flowJoin (a.v l) (a.v r))
+  | .jmpTable .. => a.setF .pub
   | .nop | .assertFact .. | .jcc .. | .jmp .. | .ret | .trap | .bswap .. | .arrStore ..
   | .kmovFromGpr .. | .kmovToGpr .. | .maskAlu .. | .vecToMask .. | .maskedMove .. | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .unsafeOp => a
 
@@ -114,6 +119,7 @@ def edges (pc : Nat) : Insn → List Nat
   | .ret | .trap => []
   | .jmp j => [j]
   | .jcc _ j => [j,pc+1]
+  | .jmpTable _ _ _ d ts => d :: ts.toList
   | _ => [pc+1]
 
 def inspect (p : Array Insn) (info : Hints) (n : Node) : Option (List Node) := do

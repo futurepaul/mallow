@@ -89,6 +89,14 @@ private def exitField (n blocks : Nat) : WireDecode Exit := do
   | exitBr => return .br (← edge n blocks)
   | exitCondBr => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
   | exitUnreachable => return .unreachable
+  | exitSwitch =>
+    let idx ← idField n
+    let defEdge ← edge n blocks
+    let k ← count 4096
+    guard (0 < k)
+    let mut cases := []
+    for _ in [:k] do cases := (← edge n blocks) :: cases
+    return .switch idx defEdge cases.reverse
   | _ => failure
 
 abbrev U := IrOp Op
@@ -384,15 +392,17 @@ private def dependencies : U → Option Nat × List Nat
 private def edges : Exit → List Edge
   | .br e => [e]
   | .condBr _ t f => [t,f]
+  | .switch _ d cs => d :: cs
   | _ => []
 
 private def mapEdges (f : Edge → Option Edge) : Exit → Option Exit
   | .br e => do pure (.br (← f e))
   | .condBr c t n => do pure (.condBr c (← f t) (← f n))
+  | .switch x d cs => do pure (.switch x (← f d) (← cs.mapM f))
   | other => some other
 
 /-- Inlined returns can leave an empty unreachable join. Project the CFG
-    from the entry, following *both* successors independent of the machine
+    from the entry, following *all* successors independent of the machine
     code. An `.unreachable` terminator on a live path still fails. -/
 private def reachable (ir : Proc) (pcs : Array Nat) : Option (Proc × Array Nat) := do
   -- Validate arity and order even for arguments that will be discarded.
@@ -401,15 +411,19 @@ private def reachable (ir : Proc) (pcs : Array Nat) : Option (Proc × Array Nat)
       let target ← ir.blocks[e.target]?
       guard (e.moves.map Prod.fst == target.params)
   let mut seen : Std.HashSet Nat := {}
+  let mut queued : Std.HashSet Nat := ({} : Std.HashSet Nat).insert 0
   let mut todo := #[0]
-  -- Each visited block adds at most two successors.
-  for _ in [:2 * ir.blocks.size + 1] do
+  -- Each block is pushed at most once.
+  for _ in [:ir.blocks.size + 1] do
     let some i := todo.back? | break
     todo := todo.pop
     if seen.contains i then continue
     seen := seen.insert i
     let b ← ir.blocks[i]?
-    for e in edges b.exit do todo := todo.push e.target
+    for e in edges b.exit do
+      if !queued.contains e.target then
+        queued := queued.insert e.target
+        todo := todo.push e.target
   guard todo.isEmpty
   if seen.size == ir.blocks.size then return (ir,pcs)
   let mut ren : Std.HashMap Nat Nat := {}
@@ -442,7 +456,7 @@ private def pruneRenames (ir : Proc) : Option Proc := do
       | .record .. => pure ()
       | _ => for id in (dependencies op).2 do todo := todo.push id
     match b.exit with
-    | .condBr id .. | .ret (some id) => todo := todo.push id
+    | .condBr id .. | .switch id .. | .ret (some id) => todo := todo.push id
     | _ => pure ()
     for e in edges b.exit do
       for (d,a) in e.moves do deps := deps.insert d (a :: deps.getD d [])
@@ -495,7 +509,7 @@ private def imports (ir : Proc) (physical := false) : Option (Array (Std.HashSet
     defs := defs.push localDefs
     match b.exit with
     | .ret (some x) => if !physical then todo := todo.push (bi,x)
-    | .condBr x .. => todo := todo.push (bi,x)
+    | .condBr x .. | .switch x .. => todo := todo.push (bi,x)
     | _ => pure ()
     for e in edges b.exit do pred := pred.modify e.target ((bi,e) :: ·)
   -- Bound total work even for adversarial graphs. Exhaustion rejects the

@@ -455,7 +455,7 @@ theorem arm64_checkObject_const_time_sound {f p cert o bytes}
     funext a i
     cases i <;> rfl
   have next : Ct.successors (safetyPolicy q) = Ct.successors q := by
-    funext pc a i
+    funext code pc a i
     simp only [Ct.successors,same]
   have inspect : Ct.inspect (safetyPolicy q) = Ct.inspect q := by
     funext code n

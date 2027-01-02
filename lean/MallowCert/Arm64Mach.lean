@@ -426,6 +426,8 @@ inductive Arm64Insn where
   | ret
   | adrp (d : Arm64Reg) (symbol : String)
   | addLo12 (d n : Arm64Reg) (symbol : String)
+  | adr (d : Arm64Reg) (delta : BitVec 21)
+  | br (n : Arm64Reg)
   | brk (k : UInt16) -- terminal debug trap
   | memF (w : Arm64Width) (store : Bool) (t : Arm64VReg) (n : Arm64Reg) (off : Offset)
   | fp (w : Arm64Width) (d : Arm64VReg) (expr : FPExpr)
@@ -491,6 +493,9 @@ def encodeArm64 : Arm64Insn → UInt32
   | .ret => (0xd65f03c0 : UInt32)
   | .adrp d _symbol => (0x90000000 : UInt32) ||| d.code
   | .addLo12 d n _symbol => (0x91000000 : UInt32) ||| d.code ||| (n.code <<< 5)
+  | .adr d k => (0x10000000 : UInt32) ||| ((k.toNat.toUInt32 &&& 3) <<< 29) |||
+      (((k.toNat.toUInt32 >>> 2) &&& 0x7ffff) <<< 5) ||| d.code
+  | .br n => (0xd61f0000 : UInt32) ||| (n.code <<< 5)
   | .brk k => (0xd4200000 : UInt32) ||| (k.toUInt32 <<< 5)
   | .memF w store t n off => (if store then (0xbc000000 : UInt32) else 0xbc400000) |||
       (if w == .w64 then (0x40000000 : UInt32) else 0) ||| t.code ||| (n.code <<< 5) ||| off.encode
@@ -521,8 +526,9 @@ def Arm64Insn.valid : Arm64Insn → Bool
   | .carry _ d n m | .csel _ d n m _ => ![d,n,m].contains .sp
   | .addShift w d n m k => ![d,n,m].contains .sp && k.toNat < w.bits
   | .adjustSP _ m | .tstByte m | .cset _ m _ | .cbz _ m _ | .cbnz _ m _
-  | .tbnz63 m _ | .adrp m _ | .fromF _ m _ | .fcvtz _ _ _ m _
+  | .tbnz63 m _ | .adrp m _ | .adr m _ | .fromF _ m _ | .fcvtz _ _ _ m _
   | .fp _ _ (.bits m) | .fp _ _ (.int _ _ m) => m != .sp
+  | .br n => n != .sp && n != .xzr
   | .mvn _ d n | .bitOne _ d n | .bitop _ _ d n | .cmp _ d n | .tst _ d n | .extend _ d n
   | .stp d n => d != .sp && n != .sp
   | .ldp a other => a != .sp && other != .sp && a != other
@@ -541,7 +547,7 @@ def Arm64Insn.valid : Arm64Insn → Bool
 /-- FNV-1a of the Blood types, encoder and validity checks derived from the
     definitions above. ExportArm64Blood.lean recomputes it and refuses to
     build when they change without this value. -/
-def arm64SchemaFingerprint : UInt64 := 18106494821720743344
+def arm64SchemaFingerprint : UInt64 := 9009482106737427743
 
 
 def vecRegs : List Arm64VReg :=

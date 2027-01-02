@@ -1587,6 +1587,296 @@ priv fn collect_assigned_vars(lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>,
     }
 }
 
+// Explicit bottom-up dense jump-table lowering contract:
+// A runtime integer `match` lowers directly to an O(1) jump table (`SwitchCase` / `SwitchDefault`)
+// whenever `!target.is_gpu()`, there are at least `JUMP_TABLE_MIN_CASES` (4) explicit case values,
+// `max_case - min_case + 1 <= JUMP_TABLE_MAX_SPAN` (4096), and (on Wasm32) at most
+// `WASM_JUMP_TABLE_MAX_ARMS` (512) distinct non-default arm bodies.
+// Smaller (1-3 case) or sparser (`span > 4096`) matches lower to a compare-branch ladder.
+pub const JUMP_TABLE_MIN_CASES: u64 = 4
+pub const JUMP_TABLE_MAX_SPAN: u64 = 4096
+pub const WASM_JUMP_TABLE_MAX_ARMS: u64 = 512
+
+priv fn int_match_limits(repr: mallow.syntax.PrimType) -> (bool, u64, u64) {
+    match repr {
+        .U8 => (false, 255u64, 0u64)
+        .U16 => (false, 65535u64, 0u64)
+        .U32 => (false, 4294967295u64, 0u64)
+        .U64 => (false, std.u64.MAX, 0u64)
+        .I8 => (true, 127u64, 128u64)
+        .I16 => (true, 32767u64, 32768u64)
+        .I32 => (true, 2147483647u64, 2147483648u64)
+        .I64 => (true, 9223372036854775807u64, 9223372036854775808u64)
+        _ => (false, 0u64, 0u64)
+    }
+}
+
+priv fn parse_char_match_pat(pat: str) -> Option<u8> {
+    let bs = std.bytes.of_str(pat)
+    if bs.len() < 3 || bs[0] != '\'' || bs[bs.len() - 1] != '\'' { return .None }
+    if bs.len() == 3 { return .Some(bs[1]) }
+    if bs.len() == 4 && bs[1] == '\\' {
+        let esc = bs[2]
+        if esc == 'n' { return .Some('\n') }
+        if esc == 'r' { return .Some('\r') }
+        if esc == 't' { return .Some('\t') }
+        if esc == '0' { return .Some(0) }
+        if esc == '\\' { return .Some('\\') }
+        if esc == '\'' { return .Some('\'') }
+        return .Some(esc)
+    }
+    .None
+}
+
+priv fn parse_int_match_pat(
+    mut lo: ProcLowerer,
+    pat: str,
+    repr: mallow.syntax.PrimType,
+    sp: mallow.diag.Span
+) -> Option<u64> {
+    let (is_signed, max_pos, max_neg) = int_match_limits(repr)
+    if pat.contains(".") {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "enum pattern '$pat' cannot match integer type"))
+        return .None
+    }
+    if pat.starts_with("'") {
+        let .Some(c) = parse_char_match_pat(pat) else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid character pattern '$pat'"))
+            return .None
+        }
+        let v = c.to_u64()
+        if v > max_pos {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "match pattern '$pat' is out of range for scrutinee type"))
+            return .None
+        }
+        return .Some(v)
+    }
+    if pat.starts_with("-") {
+        if !is_signed {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "negative match pattern '$pat' is out of range for unsigned scrutinee"))
+            return .None
+        }
+        let tail: view str = pat[1..]
+        let .Some(mag) = mallow.syntax.parse_int_lit(tail.to_owned()) else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid negative integer match pattern '$pat'"))
+            return .None
+        }
+        if mag > max_neg {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "match pattern '$pat' is out of range for scrutinee type"))
+            return .None
+        }
+        return .Some(0u64.wrapping_sub(mag))
+    }
+    let bs = std.bytes.of_str(pat)
+    if !bs.is_empty() && bs[0] >= '0' && bs[0] <= '9' {
+        let .Some(v) = mallow.syntax.parse_int_lit(pat) else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid integer match pattern '$pat'"))
+            return .None
+        }
+        if v > max_pos {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "match pattern '$pat' is out of range for scrutinee type"))
+            return .None
+        }
+        return .Some(v)
+    }
+    let .Some(cv) = lo.index.consts.get_cloned(pat) else {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "unknown constant '$pat' in match pattern"))
+        return .None
+    }
+    let const_unsigned = if lo.index.const_types.get_cloned(pat) is .Some(cty) {
+        cty is .U8 | .U16 | .U32 | .U64
+    } else { false }
+    if const_unsigned {
+        let v = cv.to_u64()
+        if v > max_pos {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "constant match pattern '$pat' is out of range for scrutinee type"))
+            return .None
+        }
+        return .Some(v)
+    }
+    if cv < 0 {
+        let mag = 0u64.wrapping_sub(cv.to_u64())
+        if !is_signed || mag > max_neg {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "constant match pattern '$pat' is out of range for scrutinee type"))
+            return .None
+        }
+        return .Some(cv.to_u64())
+    }
+    let v = cv.to_u64()
+    if v > max_pos {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "constant match pattern '$pat' is out of range for scrutinee type"))
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn lower_match_int(
+    mut lo: ProcLowerer,
+    value: ValId,
+    repr: mallow.syntax.PrimType,
+    arms: Vec<mallow.syntax.MatchArm>,
+    sp: mallow.diag.Span
+) {
+    let prior_errors = lo.diags.len()
+    let covered: Set<u64> = Set.new()
+    let wildcard = false
+    let def_arm_idx: Option<u64> = .None
+    let assigned: Vec<str> = []
+    let arm_cases: Vec<Vec<u64>> = []
+    let all_cases: Vec<(u64, u64)> = []
+    for ai in 0..arms.len() {
+        let a = arms[ai]
+        collect_assigned_vars(lo, a.body, mut assigned)
+        if wildcard {
+            lo.diags.push(mallow.diag.Diag.at("E0302", a.span, "unreachable match arm after wildcard"))
+        }
+        let cases_here: Vec<u64> = []
+        if a.patterns.is_empty() {
+            wildcard = true
+            def_arm_idx = .Some(ai)
+        }
+        for pat in a.patterns {
+            if parse_int_match_pat(mut lo, pat, repr, a.span) is .Some(bits) {
+                if !covered.insert(bits) {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", a.span, "duplicate match pattern '$pat'"))
+                } else {
+                    cases_here.push(bits)
+                    all_cases.push((bits, ai))
+                }
+            }
+        }
+        arm_cases.push(move cases_here)
+    }
+    if !wildcard {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "integer match requires a wildcard '_' default arm"))
+        return
+    }
+    if lo.diags.len() != prior_errors { return }
+
+    let before = lo.locals.clone()
+    let carried: Vec<str> = []
+    for var in assigned {
+        if before.get_cloned(var) is .Some(v) && !in_place(lo, val_type(lo, v)) { carried.push(var.clone()) }
+    }
+    let exits: Vec<BlockId> = []
+    let args: Vec<Vec<ValId>> = []
+
+    let is_signed = repr is .I8 | .I16 | .I32 | .I64
+    let min_bits: u64 = 0
+    let max_bits: u64 = 0
+    let use_jump_table = false
+    if all_cases.len() >= JUMP_TABLE_MIN_CASES && !lo.target.is_gpu() {
+        min_bits = all_cases[0].0
+        max_bits = all_cases[0].0
+        for ci in 1..all_cases.len() {
+            let b = all_cases[ci].0
+            if is_signed {
+                if b.to_i64() < min_bits.to_i64() { min_bits = b }
+                if b.to_i64() > max_bits.to_i64() { max_bits = b }
+            } else {
+                if b < min_bits { min_bits = b }
+                if b > max_bits { max_bits = b }
+            }
+        }
+        let diff = max_bits.wrapping_sub(min_bits)
+        let non_def_arms = if arms.len() > 0 { arms.len() - 1 } else { 0 }
+        let wasm_ok = !(lo.target is .Wasm32) || non_def_arms <= WASM_JUMP_TABLE_MAX_ARMS
+        use_jump_table = diff < JUMP_TABLE_MAX_SPAN && wasm_ok
+    }
+
+    if use_jump_table && def_arm_idx is .Some(def_ai) {
+        let span = (max_bits.wrapping_sub(min_bits) + 1).to_u32()
+        let s64 = if repr is .U64 {
+            value
+        } else {
+            let v = alloc_val(mut lo, "match_u64", .Prim(.U64), false)
+            emit_op(mut lo, .Cast { dst: v, src: value, to_ty: .Prim(.U64) })
+            v
+        }
+        let idx_v = if min_bits == 0 {
+            s64
+        } else {
+            let mv = alloc_val(mut lo, "match_min", .Prim(.U64), false)
+            emit_op(mut lo, .Const { dst: mv, value: min_bits.to_i64(), ty: .Prim(.U64), float_text: "" })
+            let iv = alloc_val(mut lo, "match_idx", .Prim(.U64), false)
+            emit_op(mut lo, .BinOp { dst: iv, op: .Sub, lhs: s64, rhs: mv })
+            iv
+        }
+        let arm_bbs: Vec<BlockId> = []
+        for _ in 0..arms.len() { arm_bbs.push(new_block(mut lo, "match_arm")) }
+        let def_bb = arm_bbs[def_ai]
+        let slots: Vec<BlockId> = Vec.filled(span.to_u64(), def_bb)
+        for pair in all_cases {
+            let slot = pair.0.wrapping_sub(min_bits)
+            slots[slot] = arm_bbs[pair.1]
+        }
+        let dispatch_bb = lo.cur_bb
+        for k in 0..span.to_u64() {
+            emit_edge_args(mut lo, dispatch_bb, slots[k], .SwitchCase(idx_v, k.to_u32()), [])
+        }
+        emit_edge_args(mut lo, dispatch_bb, def_bb, .SwitchDefault(idx_v, span), [])
+        lo.block_terminated[dispatch_bb.idx.to_u64()] = true
+
+        for ai in 0..arms.len() {
+            lo.cur_span = arms[ai].span
+            lo.cur_bb = arm_bbs[ai]
+            lo.locals = before.clone()
+            lower_stmts(mut lo, arms[ai].body)
+            if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+                exits.push(lo.cur_bb)
+                args.push(gather_local_args(lo, carried))
+                lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+            }
+        }
+    } else {
+        for i in 0..arms.len() {
+            let arm = arms[i]
+            lo.cur_span = arm.span
+            let body_bb = new_block(mut lo, "match_arm")
+            for bits in arm_cases[i] {
+                if i + 1 == arms.len() { break }
+                let tag = alloc_val(mut lo, "match_case", .Prim(repr), false)
+                emit_op(mut lo, .Const { dst: tag, value: bits.to_i64(), ty: .Prim(repr), float_text: "" })
+                let cond = alloc_val(mut lo, "match_eq", .Prim(.Bool), false)
+                emit_op(mut lo, .BinOp { dst: cond, op: .Eq, lhs: value, rhs: tag })
+                let next = new_block(mut lo, "match_next")
+                emit_edge_args(mut lo, lo.cur_bb, body_bb, .CondTrue(cond), [])
+                emit_edge_args(mut lo, lo.cur_bb, next, .CondFalse(cond), [])
+                lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+                lo.cur_bb = next
+            }
+            let pending = lo.cur_bb
+            if i + 1 == arms.len() {
+                emit_edge_args(mut lo, pending, body_bb, .Uncond, [])
+                lo.block_terminated[pending.idx.to_u64()] = true
+            }
+            lo.cur_bb = body_bb
+            lo.locals = before.clone()
+            lower_stmts(mut lo, arm.body)
+            if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+                exits.push(lo.cur_bb)
+                args.push(gather_local_args(lo, carried))
+                lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+            }
+            if i + 1 < arms.len() { lo.cur_bb = pending }
+        }
+    }
+
+    lo.locals = before
+    if exits.is_empty() { return }
+    let merge = new_block(mut lo, "match_merge")
+    for var in carried {
+        if lo.locals.get_cloned(var) is .Some(v) {
+            let phi = add_block_param(mut lo, merge, var, val_type(lo, v), lo.vals[v.idx.to_u64()].is_saved)
+            lo.locals.insert(var.clone(), phi)
+        }
+    }
+    for i in 0..exits.len() {
+        emit_edge_args(mut lo, exits[i], merge, .Uncond, args[i].clone())
+    }
+    lo.cur_bb = merge
+}
+
 priv fn lower_match(
     mut lo: ProcLowerer,
     subject: mallow.syntax.ExprId,
@@ -1595,8 +1885,12 @@ priv fn lower_match(
 ) {
     // Evaluate once, including when the scrutinee is a procedure call.
     let value = lower_expr(mut lo, subject)
+    if val_type(lo, value) is .Prim(repr) && repr is .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64 {
+        lower_match_int(mut lo, value, repr, arms, sp)
+        return
+    }
     let .Enum { name, repr } = val_type(lo, value) else {
-        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "match requires an enum value"))
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "match requires an enum or integer value"))
         return
     }
     let .Some(ei) = lo.index.enum_by_name.get_cloned(name) else { return }

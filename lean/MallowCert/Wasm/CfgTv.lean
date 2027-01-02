@@ -53,8 +53,12 @@ theorem apply_eval (v r : Values) (o : Op) (x y t : E) :
   unfold applyOp
   split <;> rfl
 
+def switchPlan (x : E) (d : Plan Op) (cs : List (Nat × Terms Op)) : Plan Op :=
+  let n : E := .lit (BitVec.ofNat 64 cs.length)
+  .switch (.app .select (.app (.cmp .w64 .ltU) x n z) (.app (.un .wrap) x z z) n) d cs
+
 -- Source address arithmetic has already been made explicit at i32 width.
-def lang : Language Op := ⟨eval, applyOp, .test, fun a j _ scale off => (a,j,scale,off)⟩
+def lang : Language Op := ⟨eval, applyOp, .test, fun a j _ scale off => (a,j,scale,off), switchPlan⟩
 
 structure Sym where
   loc : Nat → Option E
@@ -163,6 +167,19 @@ def ordinary (m : WasmModule) (a : Sym) (j : Nat) (i : WasmInsn) (k : Nat) : Opt
     some (.next j (a.withStack (.app (.fp w o) x y z :: xs)))
   | _, _ => none
 
+def jumpPC (c : Context) (ls : List Nat) (d : Nat) : Option Nat := do
+  let p ← ls[d]?
+  match (c.code.drop p).head? with
+  | some .loop =>
+    guard (c.levels (p+1) = ls.drop d)
+    return p + 1
+  | some .block | some .ifThen =>
+    let (_, after) ← delimit (c.code.drop (p+1))
+    let j := c.code.length - after.length
+    guard (c.code.drop j = after ∧ c.levels j = ls.drop (d+1))
+    return j
+  | _ => none
+
 def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
     (req : Nat × Nat) : Option Out := do
   let ls := c.levels pc
@@ -178,9 +195,15 @@ def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
       c.code.drop j = alt ∧ c.levels j = pc :: ls)
     return splitTest x (pc+1) j (a.withStack xs)
   | .br d =>
-    let p ← ls[d]?
-    guard ((c.code.drop p).head? = some .loop ∧ c.levels (p+1) = ls.drop d)
-    return .next (p+1) a
+    return .next (← jumpPC c ls d) a
+  | .brTable ds d =>
+    let x :: xs := a.stack | failure
+    guard (ds.length ≤ 4096)
+    let defPc ← jumpPC c ls d
+    let casePcs ← ds.mapM (jumpPC c ls)
+    match x with
+    | .lit k => return .next (casePcs[k.toNat]?.getD defPc) (a.withStack xs)
+    | _ => return .switch x (some defPc) casePcs (a.withStack xs)
   | .end =>
     if ls.isEmpty then return .ret
     guard (c.levels (pc+1) = ls.tail)
@@ -510,6 +533,74 @@ theorem split_ok {x j b k} (h : Agrees v r a t)
     Accurate (model m c) v r s .ifThen t k (splitTest x j b a) := by
   cases x <;> exact ⟨trivial,addr,h⟩
 
+theorem switch_ok : lang.SwitchCorrect := by
+  intro v r x d cs hlen
+  have hlt64 : cs.length < 2^64 := by omega
+  simp only [lang, switchPlan, Plan.follow_switch, Term.eval, eval, comparison, unary, word, bits,
+    truth, Word.bits, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt64]
+  by_cases hk : (x.eval eval v r).toNat < cs.length
+  · have hmod : (((x.eval eval v r).toNat : Int) % (2^32 : Int)).toNat = (x.eval eval v r).toNat := by omega
+    have h64 : (x.eval eval v r).toNat % 2^64 = (x.eval eval v r).toNat := Nat.mod_eq_of_lt (by omega)
+    simp only [hk, decide_true, ↓reduceIte, BitVec.toNat_ofNat,
+      show (1 : Nat) % 2^64 = 1 by decide, show (1 == 0) = false by decide, Bool.false_eq_true]
+    rw [hmod, h64]
+  · have hge : cs.length ≤ (x.eval eval v r).toNat := by omega
+    simp only [hk, decide_false, Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat,
+      show (0 : Nat) % 2^64 = 0 by decide, beq_self_eq_true, Nat.mod_eq_of_lt hlt64,
+      List.getElem?_eq_none (Nat.le_refl cs.length), List.getElem?_eq_none hge]
+
+private theorem jumpPC_ok {s' : WasmMachine} {d j} (hl : s'.labels = (c.levels pc).map c.label)
+    (ok : jumpPC c (c.levels pc) d = some j) (run : branch s' d = .ok t) :
+    At c t j ∧ t.locals = s'.locals ∧ t.stack = s'.stack := by
+  unfold jumpPC at ok
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+  obtain ⟨p, found, ok⟩ := ok
+  cases hhd : (c.code.drop p).head? with
+  | none => simp [hhd] at ok
+  | some insn =>
+    rw [hhd] at ok
+    cases insn <;> simp only at ok <;> try contradiction
+    · cases delim : delimit (c.code.drop (p+1)) with
+      | none => simp [delim] at ok
+      | some pair =>
+        obtain ⟨alt,after⟩ := pair
+        simp [delim,guard,Option.bind_eq_some_iff] at ok
+        obtain ⟨⟨hdrop,hlev⟩,rfl⟩ := ok
+        simp [branch,hl,List.getElem?_map,found,Context.label,hhd,delim,fetch,bind,Except.bind,
+          pure,Except.pure,show (WasmInsn.block == .loop) = false from rfl] at run
+        subst t
+        exact ⟨⟨hdrop.symm,by simp [hlev]⟩,rfl,rfl⟩
+    · simp [guard,Option.bind_eq_some_iff] at ok
+      obtain ⟨hlev,rfl⟩ := ok
+      simp [branch,hl,List.getElem?_map,found,Context.label,hhd,
+        show (WasmInsn.loop == .loop) = true from rfl,fetch,bind,Except.bind,pure,Except.pure] at run
+      subst t
+      exact ⟨⟨rfl,by simp [hlev]⟩,rfl,rfl⟩
+    · cases delim : delimit (c.code.drop (p+1)) with
+      | none => simp [delim] at ok
+      | some pair =>
+        obtain ⟨alt,after⟩ := pair
+        simp [delim,guard,Option.bind_eq_some_iff] at ok
+        obtain ⟨⟨hdrop,hlev⟩,rfl⟩ := ok
+        simp [branch,hl,List.getElem?_map,found,Context.label,hhd,delim,fetch,bind,Except.bind,
+          pure,Except.pure,show (WasmInsn.ifThen == .loop) = false from rfl] at run
+        subst t
+        exact ⟨⟨hdrop.symm,by simp [hlev]⟩,rfl,rfl⟩
+
+private theorem mapM_getElem? {α β} {f : α → Option β} {xs : List α} {ys : List β}
+    (h : xs.mapM f = some ys) :
+    ys.length = xs.length ∧ ∀ k : Nat, (xs[k]?.bind f) = ys[k]? := by
+  induction xs generalizing ys with
+  | nil => simp at h; subst h; exact ⟨rfl, fun _ => rfl⟩
+  | cons x xs ih =>
+    simp only [List.mapM_cons,Option.bind_eq_bind,Option.bind_eq_some_iff,pure,Option.some.injEq] at h
+    obtain ⟨y,hy,ys',hys',rfl⟩ := h
+    obtain ⟨hlen,hget⟩ := ih hys'
+    refine ⟨by simp [hlen], fun k => ?_⟩
+    cases k with
+    | zero => simp [hy]
+    | succ k => exact hget k
+
 theorem lift_ok {i req tr} (h : Agrees v r a s) (addr : At c s pc)
     (ok : lift m c a pc i req = some tr) (step : transitions m s i t) :
     Accurate (model m c) v r s i t req.1 tr := by
@@ -548,13 +639,60 @@ theorem lift_ok {i req tr} (h : Agrees v r a s) (addr : At c s pc)
           simp (config := {ground := true}) [At,zero,test,yes,no,levels,Context.label,hd,delim,addr.2]
     · contradiction
   · rename_i d
-    simp [Option.bind_eq_some_iff,guard] at ok
-    obtain ⟨p,found,⟨hd,levels⟩,rfl⟩ := ok
+    simp [Option.bind_eq_some_iff] at ok
+    obtain ⟨j,hj,rfl⟩ := ok
     have run := step.2.2.2
-    simp [execute,branch,addr.2,List.getElem?_map,found,Context.label,hd,show (WasmInsn.loop == .loop) = true from rfl,fetch,bind,
-      Except.bind,pure,Except.pure] at run
-    subst t
-    exact ⟨trivial,⟨rfl,by simp [levels]⟩,h.same rfl rfl⟩
+    simp only [execute] at run
+    obtain ⟨hat,hloc,hst⟩ := jumpPC_ok (s' := {s with todo := s.todo.tail}) addr.2 hj run
+    exact ⟨trivial,hat,h.same hloc hst⟩
+  · rename_i ds d
+    split at ok
+    · rename_i x xs he
+      simp [guard,Option.bind_eq_some_iff] at ok
+      obtain ⟨_,defPc,hdef,casePcs,hcases,htr⟩ := ok
+      have run := step.2.2.2
+      obtain ⟨tail,stack⟩ := h.stack
+      simp only [he,List.map_cons,List.cons_append] at stack
+      obtain ⟨y,ys,st,eq,rest⟩ := pop stack
+      have num : (x.eval eval v r).toNat = y.bits := nat_eq eq (step.2.1 y (by simp [st]))
+      simp [execute,st,fetch,bind,Except.bind] at run
+      have ⟨hlen,hmap⟩ := mapM_getElem? hcases
+      have hjump : ∀ pc', (casePcs[y.bits]?.getD defPc) = pc' →
+          At c t pc' ∧ t.locals = s.locals ∧ t.stack = ys := by
+        intro pc' hpc'
+        cases hd : ds[y.bits]? with
+        | none =>
+          have hcn : casePcs[y.bits]? = none := by rw [← hmap y.bits, hd]; rfl
+          simp [hcn] at hpc'; subst hpc'
+          rw [hd] at run
+          exact jumpPC_ok (s' := {s with todo := s.todo.tail, stack := ys}) addr.2 hdef run
+        | some depth =>
+          have hcs := hmap y.bits
+          simp only [hd,Option.bind_some] at hcs
+          cases hcp : casePcs[y.bits]? with
+          | none =>
+            have h1 := (List.getElem?_eq_some_iff.mp hd).1
+            have h2 := List.getElem?_eq_none_iff.mp hcp
+            omega
+          | some targetPc =>
+            rw [hcp] at hcs hpc'; simp at hpc'; subst hpc'
+            rw [hd] at run
+            exact jumpPC_ok (s' := {s with todo := s.todo.tail, stack := ys}) addr.2 hcs run
+      cases x with
+      | lit k =>
+        simp only [Option.some.injEq] at htr; subst htr
+        have hk : k.toNat = y.bits := num
+        obtain ⟨hat,hloc,hst⟩ := hjump (casePcs[k.toNat]?.getD defPc) (by rw [hk])
+        exact ⟨trivial,hat,h.keep hloc ⟨tail,by simpa [hst] using rest⟩⟩
+      | _ =>
+        simp only [Option.some.injEq] at htr; subst htr
+        obtain ⟨hat,hloc,hst⟩ := hjump _ rfl
+        refine ⟨trivial,h.keep hloc ⟨tail,by simpa [hst] using rest⟩,?_⟩
+        simp only [model,lang,num]
+        cases hcp : casePcs[y.bits]? with
+        | none => exact ⟨defPc,rfl,by simpa [hcp] using hat⟩
+        | some targetPc => simpa [hcp] using hat
+    · contradiction
   · split at ok
     · cases ok; exact Or.inr rfl
     · rename_i notEmpty
@@ -569,7 +707,8 @@ theorem lift_ok {i req tr} (h : Agrees v r a s) (addr : At c s pc)
     exact ordinary_ok h addr ok.1 ok.2 step
 
 theorem sound (m : WasmModule) (c : Context) : Sound (model m c) where
-  branch := by intro v r x y n; rfl
+  branch := by intro v r x y n; simp [model, lang, Plan.follow]
+  switch := switch_ok
   seed := seed_ok
   read := fun h hx => Agrees.read h hx
   step := lift_ok

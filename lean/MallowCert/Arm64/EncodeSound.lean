@@ -40,7 +40,9 @@ private def decodeBase (word : UInt32) : Option Arm64Insn := Id.run do
     .cset w d (cc (bits 12 ^^^ 1)), .alu .add w d n m, .addShift w d n m (BitVec.ofNat 6 (bits 10)),
     .addImm true w (g 0) (g 5) imm, .addImm false w (g 0) (g 5) imm,
     .b (BitVec.ofNat 26 word.toNat), .bCond (cc word.toNat) delta,
-    .cbz w d delta, .cbnz w d delta]
+    .cbz w d delta, .cbnz w d delta,
+    .adr d (BitVec.ofNat 21 (((bits 5 &&& 0x7ffff) <<< 2) ||| (bits 29 &&& 3))),
+    .br n]
   let alu := [Alu.sub,.and,.orr,.eor,.mul,.umulh,.udiv,.sdiv,.lsl,.lsr,.asr]
   let ext := [Ext.uxtb,.uxth,.sxtb,.sxth,.sxtw]
   let mem := [Access.ldr .w64,.ldr .w32,.str .w64,.str .w32,.ldrb,.strb,.ldrh,.strh,.ldrsb,.ldrsh,.ldrsw]

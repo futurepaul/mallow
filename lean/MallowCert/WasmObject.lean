@@ -447,7 +447,7 @@ private theorem metered_start {p m bytes name args mem c k r s} {F : UInt64}
   · change steps m u 2 = .ok t
     have live : u.done = false := rfl
     simp [steps,step,resolveGuard,rawStep,live,init,execute,fetch,bind,Except.bind,pure,Except.pure,get,t]
-  · exact ⟨rfl,rfl,by change (u.locals.set f.counter v)[f.counter]? = some v; simp [slot],trivial,meterCode_sound body⟩
+  · exact ⟨rfl,rfl,by change (u.locals.set f.counter v)[f.counter]? = some v; simp [slot],trivial,trivial,meterCode_sound body⟩
   · change (f.code.drop 2).length ≤ f.code.length
     simp
 

@@ -242,6 +242,9 @@ private def bodyEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
       return terminal
     guard (t.stack == [.i32])
     return { t with stack := [], origins := [] }
+  | .brTable ds d =>
+    guard (ds.length ≤ 4096 && t.stack == [.i32] && d < t.labels.length && ds.all (· < t.labels.length))
+    return terminal
   | .ret =>
     guard (t.stack == ret && (c.frame == 0 || t.leaving))
     return terminal
@@ -602,7 +605,7 @@ def checkInsn (c : Contract) : WasmInsn → Bool
   | .mem op off cap => checkAccess c op off cap
   | .quot _ _ guarded => guarded
   | .divConst w op k => checkConst w op k
-  | .unreachable | .block | .loop | .ifThen | .otherwise | .end | .br _ | .brIf _
+  | .unreachable | .block | .loop | .ifThen | .otherwise | .end | .br _ | .brIf _ | .brTable _ _
   | .ret | .call _ | .drop | .select | .get _ | .set _ | .tee _ | .globalGet | .globalSet
   | .iconst _ _ | .fconst _ | .dconst _ | .unary _ | .bin _ _ | .cmp _ _ | .float _ _ | .vector _
   | .views _ | .zeroFrame _ | .enter _ _ | .leave _ => true
@@ -610,13 +613,14 @@ def checkInsn (c : Contract) : WasmInsn → Bool
 /-! ## Metering the decoded instruction stream -/
 
 def ordinary (r : Nat) (labels : List Bool) : WasmInsn → Bool
-  | .loop | .unreachable | .otherwise | .block | .brIf _ => false
-  | .br d => decide (labels[d]? = some true)
+  | .loop | .unreachable | .otherwise | .brIf _ => false
+  | .br d => decide (d < labels.length)
+  | .brTable ds d => decide (d < labels.length) && ds.all (fun k => decide (k < labels.length))
   | .set k | .tee k => decide (k ≠ r)
   | _ => true
 
 def meterLabels (labels : List Bool) (i : WasmInsn) :=
-  if i = .ifThen then false :: labels else if i = .end then labels.tail else labels
+  if i = .ifThen || i = .block then false :: labels else if i = .end then labels.tail else labels
 
 /-- Only the complete header can write the counter after initialization.
     The control stack tags loops true and ifs false. A br must restart a
@@ -660,7 +664,7 @@ theorem meterCode_sound {r sig frame n ls xs} (h : meterCode r sig frame n ls xs
     and instructions without such guards may occur in a bounded callee.
     Constant division still has to pass the ordinary checkFunc proof. -/
 def helperInsn : WasmInsn → Bool
-  | .loop | .br _ | .brIf _ | .block | .otherwise | .unreachable
+  | .loop | .brIf _ | .otherwise | .unreachable
   | .enter .. | .mem .. | .views .. | .quot .. => false
   | _ => true
 
@@ -1836,6 +1840,17 @@ theorem progress (layout : SafeWasmModule p m) (a : Active p limits c t s) (n : 
     rw [← empty] at eq
     exact .inr ⟨z,eq,trivial,post⟩
   | brIf d => exact Progress.branchIf a n body
+  | brTable ds d =>
+    simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
+    obtain ⟨⟨_,stack,dlt,all⟩,rfl⟩ := body
+    obtain ⟨x,vs,h,_,tail⟩ := List.map_eq_cons_iff.mp (a.args.types.trans stack)
+    simp at tail; subst vs
+    have targetLt : (ds[x.bits]?.getD d) < t.labels.length := by
+      cases hg : ds[x.bits]? with
+      | none => exact dlt
+      | some k => exact all k (List.mem_of_getElem? hg)
+    obtain ⟨z,eq,post⟩ := n.jump a targetLt
+    exact .inr ⟨z,by simpa [execute,h,fetch,bind,Except.bind] using eq,trivial,post⟩
   | ret =>
     simp [bodyEffect,guard,Option.bind_eq_some_iff,a.stay] at body
     have calls := n.calls
@@ -2144,46 +2159,179 @@ namespace Fuel
 variable {r frame size : Nat} {sig : Signature} {ls : List Bool} {xs ys : List WasmInsn}
 
 private theorem scan_header (r sig frame xs d) :
-    scan (fuelHeader r sig frame ++ xs) (d+1) = scan xs (d+1) := by
+    scan (fuelHeader r sig frame ++ xs) d = scan xs d := by
   cases h : sig.result with
   | none => by_cases z : frame = 0 <;> simp [fuelHeader,zeroReturn,zeroCode,h,z,scan]
   | some ty => cases ty <;> by_cases z : frame = 0 <;> simp [fuelHeader,zeroReturn,zeroCode,h,z,scan]
 
-/-- The false continuation of an if is its matching end. Skipping a
-    nested loop scans past its whole header, including the private if. -/
+theorem scan_length_after {xs alt after d} (h : scan xs d = some (alt,after)) :
+    after.length < xs.length := by
+  induction xs generalizing d alt with
+  | nil => simp [scan] at h
+  | cons i xs ih =>
+    rw [scan] at h
+    split at h
+    · split at h
+      · cases h; simp
+      · have := ih h; simp; omega
+    · split at h
+      · simp only [Option.map_eq_some_iff] at h
+        obtain ⟨⟨a',r'⟩,hr,heq⟩ := h
+        simp only [Prod.mk.injEq] at heq
+        obtain ⟨_,rfl⟩ := heq
+        have := ih hr; simp; omega
+      · have := ih h; simp; omega
+
+theorem scan_after {xs a1 a2 after target k d}
+    (hk : scan xs k = some (a1,after)) (hd : scan xs (k+d+1) = some (a2,target)) :
+    ∃ a3, scan after d = some (a3,target) := by
+  induction xs generalizing k d a1 a2 with
+  | nil => simp [scan] at hk
+  | cons i xs ih =>
+    rw [scan] at hk hd
+    split at hk
+    · subst i
+      simp only [↓reduceIte] at hd
+      have hne : k + d + 1 ≠ 0 := by omega
+      simp only [hne,↓reduceIte,Nat.add_sub_cancel] at hd
+      cases k with
+      | zero =>
+        simp only [↓reduceIte,Option.some.injEq,Prod.mk.injEq] at hk
+        obtain ⟨_,rfl⟩ := hk
+        exact ⟨a2,by simpa using hd⟩
+      | succ k =>
+        have hk' : k + 1 ≠ 0 := by omega
+        simp only [hk',↓reduceIte,Nat.add_sub_cancel] at hk
+        rw [show k + 1 + d = k + d + 1 by omega] at hd
+        exact ih hk hd
+    · rename_i ne
+      simp only [ne,↓reduceIte] at hd
+      by_cases ho : i = .otherwise ∧ k = 0
+      · obtain ⟨rfl,rfl⟩ := ho
+        simp only [and_self,↓reduceIte,Option.map_eq_some_iff] at hk
+        obtain ⟨⟨a',r'⟩,hr,heq⟩ := hk
+        simp only [Prod.mk.injEq] at heq
+        obtain ⟨_,rfl⟩ := heq
+        simp only [↓reduceIte,reduceCtorEq,or_self] at hd
+        exact ih hr hd
+      · simp only [ho,↓reduceIte] at hk
+        have ho2 : ¬(i = .otherwise ∧ k + d + 1 = 0) := by omega
+        simp only [ho2,↓reduceIte] at hd
+        split at hk <;> rename_i hopen
+        · simp only [hopen,↓reduceIte] at hd
+          rw [show k + d + 1 + 1 = (k + 1) + d + 1 by omega] at hd
+          exact ih hk hd
+        · simp only [hopen,↓reduceIte] at hd
+          exact ih hk hd
+
+theorem scan_alt_after {xs alt after d} (h : scan xs d = some (alt,after)) :
+    ∃ a', scan alt 0 = some (a',after) := by
+  induction xs generalizing d alt with
+  | nil => simp [scan] at h
+  | cons i xs ih =>
+    rw [scan] at h
+    split at h
+    · subst i
+      split at h
+      · cases h; exact ⟨.end :: after, by simp [scan]⟩
+      · exact ih h
+    · split at h
+      · rename_i ho
+        obtain ⟨_,rfl⟩ := ho
+        simp only [Option.map_eq_some_iff] at h
+        obtain ⟨⟨a',r'⟩,hr,heq⟩ := h
+        simp only [Prod.mk.injEq] at heq
+        obtain ⟨rfl,rfl⟩ := heq
+        exact ⟨a', hr⟩
+      · exact ih h
+
+def Matched (todo : List WasmInsn) : List Label → Prop
+  | [] => True
+  | l :: ls => (∃ alt, scan todo 0 = some (alt, l.after)) ∧ Matched l.after ls
+
+theorem Matched.drop_header {r sig frame xs ls}
+    (h : Matched (fuelHeader r sig frame ++ xs) ls) : Matched xs ls := by
+  cases ls with
+  | nil => trivial
+  | cons l rest =>
+    obtain ⟨⟨alt,hs⟩,m⟩ := h
+    rw [scan_header] at hs
+    exact ⟨⟨alt,hs⟩,m⟩
+
+theorem Matched.push {i xs alt after r ls}
+    (hi : i = .block ∨ i = .loop ∨ i = .ifThen)
+    (h : Matched (i :: xs) ls) (hd : delimit xs = some (alt,after)) :
+    Matched xs (Label.mk r after :: ls) := by
+  refine ⟨⟨alt,hd⟩,?_⟩
+  cases ls with
+  | nil => trivial
+  | cons l rest =>
+    obtain ⟨⟨a2,hs⟩,m⟩ := h
+    have h1 : scan xs 1 = some (a2,l.after) := by
+      rcases hi with rfl | rfl | rfl <;> simpa [scan] using hs
+    exact ⟨scan_after (k := 0) (d := 0) hd h1, m⟩
+
+theorem Matched.branch {xs ls d l} (h : Matched xs ls) (hf : ls[d]? = some l) :
+    l.after.length < xs.length ∧ Matched l.after (ls.drop (d+1)) := by
+  induction ls generalizing xs d with
+  | nil => simp at hf
+  | cons l0 rest ih =>
+    obtain ⟨⟨alt,hs⟩,m⟩ := h
+    have hlt := scan_length_after hs
+    cases d with
+    | zero =>
+      simp at hf; subst hf
+      exact ⟨hlt,m⟩
+    | succ d =>
+      simp at hf
+      have ⟨hlt',m'⟩ := ih m hf
+      exact ⟨by omega,m'⟩
+
+/-- The false continuation of an if is its matching end, and the suffix
+    after any closing end is also metered. Skipping a nested loop scans
+    past its whole header, including the private if. -/
 theorem scan_metered {alt after d} (code : Metered r sig frame ls xs)
     (ok : scan xs d = some (alt,after)) :
-    Metered r sig frame (ls.drop d) alt ∧ alt.length ≤ xs.length := by
+    Metered r sig frame (ls.drop d) alt ∧ alt.length ≤ xs.length ∧
+    Metered r sig frame (ls.drop (d+1)) after ∧ after.length < xs.length := by
   induction code generalizing d with
   | nil => simp [scan] at ok
   | @loop ls xs _ ih =>
     simp only [scan, reduceCtorEq, ↓reduceIte, false_and, true_or, or_true, scan_header] at ok
-    have ⟨rest,le⟩ := ih ok
-    exact ⟨rest,by simp; omega⟩
+    have ⟨rest,le,mAfter,lt⟩ := ih ok
+    exact ⟨rest,by simp; omega,mAfter,by simp; omega⟩
   | @cons ls i xs op tail ih =>
-    have ne : i ≠ .otherwise ∧ i ≠ .block ∧ i ≠ .loop := by
+    have ne : i ≠ .otherwise ∧ i ≠ .loop := by
       cases i <;> simp [ordinary] at op ⊢
     rw [scan] at ok
     split at ok
     · subst i
       split at ok
-      · subst d; cases ok; exact ⟨.cons op tail, Nat.le_refl _⟩
+      · subst d; cases ok
+        exact ⟨.cons op tail, Nat.le_refl _, by simpa [meterLabels] using tail, by simp⟩
       · cases d with
         | zero => contradiction
         | succ d =>
-          have ⟨rest,le⟩ := ih ok
-          refine ⟨?_,by simp; omega⟩
-          cases ls <;> simpa [meterLabels] using rest
+          have ⟨rest,le,mAfter,lt⟩ := ih ok
+          refine ⟨?_,by simp; omega,?_,by simp; omega⟩
+          · cases ls <;> simpa [meterLabels] using rest
+          · cases ls <;> simpa [meterLabels] using mAfter
     · rename_i nend
-      simp only [ne.1,ne.2.1,ne.2.2,false_and,false_or,↓reduceIte] at ok
-      by_cases hi : i = .ifThen
-      · subst i
-        simp only [↓reduceIte] at ok
-        have ⟨rest,le⟩ := ih ok
-        exact ⟨rest,by simp; omega⟩
-      · rw [ite_eq_right hi] at ok
-        have ⟨rest,le⟩ := ih ok
-        exact ⟨by simpa [meterLabels,hi,nend] using rest,by simp; omega⟩
+      simp only [ne.1,ne.2,false_and,false_or,↓reduceIte] at ok
+      by_cases hi : i = .ifThen ∨ i = .block
+      · rcases hi with rfl | rfl
+        · simp only [↓reduceIte,or_true] at ok
+          have ⟨rest,le,mAfter,lt⟩ := ih ok
+          exact ⟨by simpa [meterLabels] using rest,by simp; omega,by simpa [meterLabels] using mAfter,by simp; omega⟩
+        · simp only [↓reduceIte,true_or] at ok
+          have ⟨rest,le,mAfter,lt⟩ := ih ok
+          exact ⟨by simpa [meterLabels] using rest,by simp; omega,by simpa [meterLabels] using mAfter,by simp; omega⟩
+      · have hni : i ≠ .ifThen := fun h => hi (.inl h)
+        have hnb : i ≠ .block := fun h => hi (.inr h)
+        simp only [hni,hnb,or_self,↓reduceIte] at ok
+        have ⟨rest,le,mAfter,lt⟩ := ih ok
+        exact ⟨by simpa [meterLabels,hni,hnb,nend] using rest,by simp; omega,
+          by simpa [meterLabels,hni,hnb,nend] using mAfter,by simp; omega⟩
 
 def tags (labels : List Label) := labels.map (·.restart.isSome)
 
@@ -2191,26 +2339,32 @@ def Links (r : Nat) (sig : Signature) (frame size : Nat) : List Label → Prop
   | [] => True
   | l :: rest =>
     (∀ body, l.restart = some body → ∃ tail, body = fuelHeader r sig frame ++ tail ∧
-      Metered r sig frame (true :: tags rest) tail ∧ tail.length ≤ size) ∧
+      Metered r sig frame (true :: tags rest) tail ∧ tail.length ≤ size ∧
+      Matched (fuelHeader r sig frame ++ tail) (l :: rest)) ∧
+    (l.restart = none → Metered r sig frame (tags rest) l.after) ∧
     Links r sig frame size rest
 
-theorem restart {labels : List Label} {d : Nat}
-    (links : Links r sig frame size labels) (loop : (tags labels)[d]? = some true) :
-    ∃ l tail, labels[d]? = some l ∧ l.restart = some (fuelHeader r sig frame ++ tail) ∧
-      Metered r sig frame (tags (labels.drop d)) tail ∧ tail.length ≤ size ∧
-      Links r sig frame size (labels.drop d) := by
+theorem lookup_link {labels : List Label} {d : Nat}
+    (links : Links r sig frame size labels) (lt : d < labels.length) :
+    ∃ l, labels[d]? = some l ∧
+      ((∃ tail, l.restart = some (fuelHeader r sig frame ++ tail) ∧
+        Metered r sig frame (tags (labels.drop d)) tail ∧ tail.length ≤ size ∧
+        Matched (fuelHeader r sig frame ++ tail) (labels.drop d) ∧
+        Links r sig frame size (labels.drop d)) ∨
+       (l.restart = none ∧ Metered r sig frame (tags (labels.drop (d+1))) l.after ∧
+        Links r sig frame size (labels.drop (d+1)))) := by
   induction labels generalizing d with
-  | nil => simp [tags] at loop
+  | nil => simp at lt
   | cons l ls ih =>
-    have ⟨front,rest⟩ := (show _ ∧ Links r sig frame size ls from links)
+    have ⟨front,fwd,rest⟩ := links
     cases d with
     | zero =>
       cases h : l.restart with
-      | none => simp [tags,h] at loop
+      | none => exact ⟨l,rfl,.inr ⟨h,fwd h,rest⟩⟩
       | some body =>
-        obtain ⟨tail,rfl,metered,le⟩ := front body h
-        exact ⟨l,tail,rfl,h,by simpa [tags,h] using metered,le,links⟩
-    | succ d => exact ih rest loop
+        obtain ⟨tail,rfl,metered,le,m⟩ := front body h
+        exact ⟨l,rfl,.inl ⟨tail,h,by simpa [tags,h] using metered,le,m,links⟩⟩
+    | succ d => exact ih rest (by simp at lt; omega)
 
 end Fuel
 
@@ -2273,7 +2427,7 @@ private theorem pure_ok {α : Type} {a b : α} : (pure a : Exec α) = .ok b ↔ 
   by simp [pure,Except.pure]
 
 private def straight : WasmInsn → Bool
-  | .ifThen | .end | .br _ | .ret | .call _ => false
+  | .block | .ifThen | .end | .br _ | .brTable _ _ | .ret | .call _ => false
   | _ => true
 
 set_option maxHeartbeats 1500000 in
@@ -2298,6 +2452,7 @@ private theorem advance (ok : execute m s i = .ok z) (good : ordinary r (tags s.
 def Position (f : Func) (frame : Nat) (v : Value) (s : WasmMachine) : Prop :=
   s.f = f ∧ s.calls = [] ∧ s.locals[f.counter]? = some v ∧
   Links f.counter f.sig frame f.code.length s.labels ∧
+  Matched s.todo s.labels ∧
   Metered f.counter f.sig frame (tags s.labels) s.todo
 
 def Move (m : WasmModule) (f : Func) (frame : Nat) (v : Value) (s z : WasmMachine) : Prop :=
@@ -2305,41 +2460,75 @@ def Move (m : WasmModule) (f : Func) (frame : Nat) (v : Value) (s z : WasmMachin
   (∃ xs, z.todo = fuelHeader f.counter f.sig frame ++ xs ∧
     Position f frame v {z with todo := xs} ∧ xs.length ≤ f.code.length) ∨
   ∃ k fn a, s.todo.head? = some (.call k) ∧ m.funcs[k]? = some fn ∧
-    z.f = fn ∧ z.todo = fn.code ∧ z.calls = [a] ∧
+    z.f = fn ∧ z.todo = fn.code ∧ z.labels = [] ∧ z.calls = [a] ∧
     ∀ vs mem, Position f frame v (resume a [] vs mem) ∧ a.todo.length < s.todo.length
+
+private theorem branch_move {xs st d}
+    (calls : s.calls = []) (src : s.locals[s.f.counter]? = some v)
+    (links : Links s.f.counter s.f.sig frame s.f.code.length s.labels)
+    (matched : Matched xs s.labels) (short : xs.length < s.todo.length)
+    (lt : d < s.labels.length) (ex : branch {s with todo := xs, stack := st} d = .ok z) :
+    Move m s.f frame v s z := by
+  obtain ⟨l,found,res⟩ := lookup_link links lt
+  rcases res with ⟨rest,target,body,le,m,kept⟩ | ⟨none,body,kept⟩
+  · simp [branch,fetch,found,target,bind,Except.bind,pure,Except.pure] at ex
+    subst z
+    exact .inr (.inr (.inl ⟨rest,rfl,⟨rfl,calls,src,kept,m.drop_header,body⟩,le⟩))
+  · have ⟨hlt,m'⟩ := matched.branch found
+    simp [branch,fetch,found,none,bind,Except.bind,pure,Except.pure] at ex
+    subst z
+    exact .inr (.inl ⟨⟨rfl,calls,src,kept,m',body⟩,by dsimp only; omega⟩)
 
 theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code.length)
     (ne : f.counter ≠ f.fp) (live : s.done = false) (ok : rawStep m s = .ok z) :
     Move m f frame v s z := by
-  obtain ⟨eq,calls,src,links,code⟩ := pos
+  obtain ⟨eq,calls,src,links,matched,code⟩ := pos
   subst f
-  generalize h : s.todo = todo at code
+  generalize h : s.todo = todo at code matched
   cases code with
   | nil => simp [rawStep,live,h,fetch,bind,Except.bind] at ok
   | @loop _ xs body =>
     have ex : execute m {s with todo := fuelHeader s.f.counter s.f.sig frame ++ xs} .loop = .ok z := by
       simpa [rawStep,h,live,fetch,bind,Except.bind] using ok
     simp only [execute,bind_ok] at ex
-    obtain ⟨⟨alt,after⟩,_,ex⟩ := ex
-    have le : xs.length ≤ s.f.code.length := by rw [h] at length; simp at length; omega
-    cases ex
-    refine .inr (.inr (.inl ⟨xs,rfl,⟨rfl,calls,src,?_,body⟩,le⟩))
-    exact ⟨fun _ he => ⟨xs,(Option.some.inj he).symm,body,le⟩,links⟩
+    obtain ⟨⟨alt,after⟩,hd,ex⟩ := ex
+    cases hdel : delimit (fuelHeader s.f.counter s.f.sig frame ++ xs) with
+    | none => simp [hdel,fetch] at hd
+    | some pair =>
+      simp only [hdel,fetch,Except.ok.injEq] at hd
+      obtain ⟨rfl,rfl⟩ := hd
+      have le : xs.length ≤ s.f.code.length := by rw [h] at length; simp at length; omega
+      have mPush := matched.push (.inr (.inl rfl)) (r := some (fuelHeader s.f.counter s.f.sig frame ++ xs)) hdel
+      cases ex
+      refine .inr (.inr (.inl ⟨xs,rfl,⟨rfl,calls,src,?_,mPush.drop_header,body⟩,le⟩))
+      exact ⟨fun _ he => ⟨xs,(Option.some.inj he).symm,body,le,mPush⟩,fun he => (nomatch he),links⟩
   | @cons _ i xs good tail =>
     have short : xs.length < s.todo.length := by simp [h]
     have ex : execute m {s with todo := xs} i = .ok z := by
       simpa [rawStep,h,live,fetch,bind,Except.bind] using ok
+    have mTail : i ≠ .block → i ≠ .loop → i ≠ .ifThen → i ≠ .end → i ≠ .otherwise → Matched xs s.labels := by
+      intro h1 h2 h3 h4 h5
+      cases ls : s.labels with
+      | nil => trivial
+      | cons l rest =>
+        rw [ls] at matched
+        obtain ⟨⟨alt,hs⟩,m'⟩ := matched
+        exact ⟨⟨alt,by simpa [scan,h1,h2,h3,h4,h5] using hs⟩,m'⟩
     cases reg : straight i with
     | true =>
       have ⟨he,hc,hv,hl,ht⟩ := advance ex good reg ne
       have same : meterLabels (tags s.labels) i = tags s.labels := by
         cases i <;> first | rfl | contradiction
+      have mxs : Matched xs s.labels := by
+        cases i <;> simp only [straight,ordinary] at reg good <;> try contradiction
+        all_goals exact mTail (by simp) (by simp) (by simp) (by simp) (by simp)
       rw [same] at tail
       exact .inr (.inl ⟨⟨he,hc.trans calls,hv.trans src,hl.symm ▸ links,
-        by rw [hl,ht]; exact tail⟩,by rw [ht]; exact short⟩)
+        by rw [hl,ht]; exact mxs,by rw [hl,ht]; exact tail⟩,by rw [ht]; exact short⟩)
     | false =>
       cases i <;> simp only [straight] at reg <;> try contradiction
       case call k =>
+        have mxs := mTail (by simp) (by simp) (by simp) (by simp) (by simp)
         cases found : m.funcs[k]? with
         | none => simp [execute,found,fetch,bind,Except.bind] at ex
         | some fn =>
@@ -2347,9 +2536,9 @@ theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code
           subst z
           refine .inr (.inr (.inr ⟨k,fn,
             {s.toActivation with todo := xs,stack := s.stack.drop fn.sig.args.length},
-            by simp [h],found,rfl,rfl,?_,?_⟩))
+            by simp [h],found,rfl,rfl,rfl,?_,?_⟩))
           · simp [callState,calls]
-          · exact fun _ _ => ⟨⟨rfl,rfl,src,links,tail⟩,short⟩
+          · exact fun _ _ => ⟨⟨rfl,rfl,src,links,mxs,tail⟩,short⟩
       case ret =>
         simp [execute,finish,calls,pure,Except.pure] at ex
         subst z; exact .inl rfl
@@ -2361,19 +2550,48 @@ theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code
         | cons l rest =>
           simp [execute,ls,pure,Except.pure] at ex
           subst z
-          rw [ls] at links tail
-          exact .inr (.inl ⟨⟨rfl,calls,src,links.2,tail⟩,short⟩)
+          rw [ls] at links tail matched
+          obtain ⟨⟨_,hs⟩,m'⟩ := matched
+          simp [scan] at hs
+          rw [← hs.2] at m'
+          exact .inr (.inl ⟨⟨rfl,calls,src,links.2.2,m',tail⟩,short⟩)
+      case block =>
+        cases delim : delimit xs with
+        | none => simp [execute,delim,fetch,bind,Except.bind] at ex
+        | some pair =>
+          obtain ⟨alt,after⟩ := pair
+          have ⟨_,_,afterCode,_⟩ := scan_metered tail (d := 0) delim
+          simp [execute,delim,fetch,bind,Except.bind,pure,Except.pure,
+            show (WasmInsn.block != .ifThen) = true from rfl,
+            show (WasmInsn.block == .loop) = false from rfl] at ex
+          subst z
+          have mPush := matched.push (.inl rfl) (r := none) delim
+          exact .inr (.inl ⟨⟨rfl,calls,src,⟨fun _ e => (nomatch e),fun _ => afterCode,links⟩,mPush,tail⟩,short⟩)
       case br d =>
-        obtain ⟨l,rest,found,target,body,le,kept⟩ := restart links (of_decide_eq_true good)
-        simp [execute,branch,fetch,found,target,bind,Except.bind,pure,Except.pure] at ex
-        subst z
-        exact .inr (.inr (.inl ⟨rest,rfl,⟨rfl,calls,src,kept,body⟩,le⟩))
+        have mxs := mTail (by simp) (by simp) (by simp) (by simp) (by simp)
+        have lt : d < s.labels.length := by simpa [ordinary,tags] using good
+        exact branch_move calls src links mxs short lt ex
+      case brTable ds d =>
+        have mxs := mTail (by simp) (by simp) (by simp) (by simp) (by simp)
+        simp only [ordinary,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true,tags,List.length_map] at good
+        cases top : s.stack.head? with
+        | none => simp [execute,top,fetch,bind,Except.bind] at ex
+        | some x =>
+          simp only [execute,top,fetch,bind,Except.bind] at ex
+          have targetLt : (ds[x.bits]?.getD d) < s.labels.length := by
+            cases hg : ds[x.bits]? with
+            | none => exact good.1
+            | some k => exact good.2 k (List.mem_of_getElem? hg)
+          exact branch_move calls src links mxs short targetLt ex
       case ifThen =>
         cases delim : delimit xs with
         | none => simp [execute,delim,fetch,bind,Except.bind] at ex
         | some pair =>
           obtain ⟨alt,after⟩ := pair
-          have ⟨altCode,le⟩ := scan_metered tail (d := 0) delim
+          have ⟨altCode,le,afterCode,_⟩ := scan_metered tail (d := 0) delim
+          have mPush := matched.push (.inr (.inr rfl)) (r := none) delim
+          have ⟨a',hAlt⟩ := scan_alt_after delim
+          have mAlt : Matched alt (Label.mk none after :: s.labels) := ⟨⟨a',hAlt⟩,mPush.2⟩
           cases top : s.stack.head? with
           | none => simp [execute,delim,top,fetch,bind,Except.bind,if_test] at ex
           | some x =>
@@ -2382,7 +2600,8 @@ theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code
               show (WasmInsn.ifThen == WasmInsn.loop) = false by rfl,
               Bool.false_eq_true,↓reduceIte,Except.ok.injEq] at ex
             subst z
-            refine .inr (.inl ⟨⟨rfl,calls,src,⟨fun _ e => (nomatch e),links⟩,?_⟩,?_⟩)
+            refine .inr (.inl ⟨⟨rfl,calls,src,⟨fun _ e => (nomatch e),fun _ => afterCode,links⟩,?_,?_⟩,?_⟩)
+            · dsimp only; split <;> assumption
             · dsimp only; split <;> assumption
             · dsimp only; split <;> omega
 
@@ -2459,9 +2678,28 @@ private theorem noDivide {w op x y} : divide w op false x y ≠ .error .explicit
 private theorem noFinish : finish s ≠ .error .explicit := by
   unfold finish; split <;> exact fun e => nomatch e
 
+private theorem noBranch {s : WasmMachine} {d : Nat} : branch s d ≠ .error .explicit := by
+  unfold branch
+  cases s.labels[d]? with
+  | none => simp [fetch,bind,Except.bind]
+  | some l => cases hr : l.restart <;> simp [hr,fetch,bind,Except.bind,pure,Except.pure]
+
 private theorem noTrap {i} (ok : helperInsn i) : execute m s i ≠ .error .explicit := by
   cases i <;> simp only [helperInsn] at ok <;> try contradiction
   case' float w op => cases w
+  case br d => exact noBranch
+  case brTable ds d =>
+    simp only [execute]
+    cases s.stack.head? with
+    | none => simp [fetch,bind,Except.bind]
+    | some x => simp only [fetch,bind,Except.bind]; exact noBranch
+  case block =>
+    simp only [execute]
+    cases delimit s.todo with
+    | none => simp [fetch,bind,Except.bind]
+    | some pair =>
+      simp [fetch,bind,Except.bind,pure,Except.pure,
+        show (WasmInsn.block != .ifThen) = true from rfl]
   all_goals
     simp [execute,bind_trap,noFetch,noDivide,noFinish,pure,Except.pure,if_test]
     <;> split <;> first | apply noFinish | exact fun e => nomatch e
@@ -2488,16 +2726,27 @@ private def Back (a : Activation) (rest : List Activation) (z : WasmMachine) : P
 private def Returns (p : Policy) (limits : List (Span × Bool)) (root : Nat)
     (result : List WasmValType) (m : WasmModule) (costs : Costs) : Prop :=
   ∀ {k : Nat} {f n s a rest}, costs[k]?.join = some n → m.funcs[k]? = some f →
-    SafeState p limits root result s → s.f = f → s.todo = f.code → s.calls = a :: rest →
+    SafeState p limits root result s → s.f = f → s.todo = f.code → s.labels = [] → s.calls = a :: rest →
     ∃ j z, j ≤ n ∧ steps m s j = .ok z ∧ Back a rest z
 
 private theorem helper_move {a rest i xs} (calls : s.calls = a :: rest)
-    (ok : helperInsn i)
+    (ok : helperInsn i) (noloop : ∀ l ∈ s.labels, l.restart = none)
+    (matched : Matched (i :: xs) s.labels)
     (ex : execute m {s with todo := xs} i = .ok z) :
     Back a rest z ∨
-    (z.f = s.f ∧ z.calls = s.calls ∧ z.todo.length ≤ xs.length) ∨
+    (z.f = s.f ∧ z.calls = s.calls ∧ z.todo.length ≤ xs.length ∧
+      (∀ l ∈ z.labels, l.restart = none) ∧ Matched z.todo z.labels) ∨
     ∃ k fn b, i = .call k ∧ m.funcs[k]? = some fn ∧ z.f = fn ∧
-      z.todo = fn.code ∧ z.calls = b :: s.calls ∧ b.f = s.f ∧ b.todo = xs := by
+      z.todo = fn.code ∧ z.labels = [] ∧ z.calls = b :: s.calls ∧ b.f = s.f ∧ b.todo = xs ∧
+      b.labels = s.labels ∧ Matched xs s.labels := by
+  have mTail : i ≠ .block → i ≠ .loop → i ≠ .ifThen → i ≠ .end → i ≠ .otherwise → Matched xs s.labels := by
+    intro h1 h2 h3 h4 h5
+    cases ls : s.labels with
+    | nil => trivial
+    | cons l rest =>
+      rw [ls] at matched
+      obtain ⟨⟨alt,hs⟩,m'⟩ := matched
+      exact ⟨⟨alt,by simpa [scan,h1,h2,h3,h4,h5] using hs⟩,m'⟩
   cases reg : straight i with
   | true =>
     obtain ⟨r,ne,good⟩ : ∃ r, r ≠ s.f.fp ∧ ordinary r (tags s.labels) i := by
@@ -2505,8 +2754,11 @@ private theorem helper_move {a rest i xs} (calls : s.calls = a :: rest)
       case set k => exact ⟨k+s.f.fp+1,by omega,by simp [ordinary]; omega⟩
       case tee k => exact ⟨k+s.f.fp+1,by omega,by simp [ordinary]; omega⟩
       all_goals exact ⟨s.f.fp+1,by omega,rfl⟩
-    have ⟨hf,hc,_,_,ht⟩ := advance ex good reg ne
-    exact .inr (.inl ⟨hf,hc,by rw [ht]; exact Nat.le_refl _⟩)
+    have mxs : Matched xs s.labels := by
+      cases i <;> simp only [helperInsn,straight] at ok reg <;> try contradiction
+      all_goals exact mTail (by simp) (by simp) (by simp) (by simp) (by simp)
+    have ⟨hf,hc,_,hl,ht⟩ := advance ex good reg ne
+    exact .inr (.inl ⟨hf,hc,by rw [ht]; exact Nat.le_refl _,hl ▸ noloop,by rw [hl,ht]; exact mxs⟩)
   | false =>
     cases i <;> simp only [helperInsn,straight] at ok reg <;> try contradiction
     case ret =>
@@ -2519,26 +2771,81 @@ private theorem helper_move {a rest i xs} (calls : s.calls = a :: rest)
         subst z; exact .inl ⟨_,_,rfl⟩
       | cons l ls =>
         simp [execute,h,pure,Except.pure] at ex
-        subst z; exact .inr (.inl ⟨rfl,rfl,Nat.le_refl _⟩)
+        subst z
+        rw [h] at matched noloop
+        obtain ⟨⟨_,hs⟩,m'⟩ := matched
+        simp [scan] at hs
+        rw [← hs.2] at m'
+        exact .inr (.inl ⟨rfl,rfl,Nat.le_refl _,fun l' hl' => noloop l' (List.mem_cons_of_mem _ hl'),m'⟩)
     case call k =>
+      have mxs := mTail (by simp) (by simp) (by simp) (by simp) (by simp)
       cases h : m.funcs[k]? with
       | none => simp [execute,fetch,h,bind,Except.bind] at ex
       | some fn =>
         simp [execute,fetch,h,bind,Except.bind,pure,Except.pure] at ex
-        subst z; exact .inr (.inr ⟨k,fn,_,rfl,h,rfl,rfl,rfl,rfl,rfl⟩)
+        subst z; exact .inr (.inr ⟨k,fn,_,rfl,h,rfl,rfl,rfl,rfl,rfl,rfl,rfl,mxs⟩)
+    case block =>
+      cases h : delimit xs with
+      | none => simp [execute,fetch,h,bind,Except.bind] at ex
+      | some pair =>
+        obtain ⟨alt,after⟩ := pair
+        simp [execute,h,fetch,bind,Except.bind,pure,Except.pure,
+          show (WasmInsn.block != .ifThen) = true from rfl,
+          show (WasmInsn.block == .loop) = false from rfl] at ex
+        subst z
+        have mPush := matched.push (.inl rfl) (r := none) h
+        refine .inr (.inl ⟨rfl,rfl,Nat.le_refl _,?_,mPush⟩)
+        intro l' hl'
+        rcases List.mem_cons.mp hl' with rfl | hmem
+        · rfl
+        · exact noloop l' hmem
+    case br d =>
+      have mxs := mTail (by simp) (by simp) (by simp) (by simp) (by simp)
+      simp only [execute,branch,bind_ok] at ex
+      obtain ⟨l,hf,ex⟩ := ex
+      simp only [fetch] at hf
+      cases hget : s.labels[d]? with
+      | none => simp [hget] at hf
+      | some l' =>
+        simp [hget] at hf; subst hf
+        have hr := noloop l' (List.mem_of_getElem? hget)
+        simp [hr,pure_ok] at ex; subst z
+        have ⟨hlt,m'⟩ := mxs.branch hget
+        exact .inr (.inl ⟨rfl,rfl,by dsimp only; omega,fun x hx => noloop x (List.mem_of_mem_drop hx),m'⟩)
+    case brTable ds d =>
+      have mxs := mTail (by simp) (by simp) (by simp) (by simp) (by simp)
+      simp only [execute,branch,bind_ok] at ex
+      obtain ⟨x,hx,l,hf,ex⟩ := ex
+      simp only [fetch] at hf
+      cases hget : s.labels[ds[x.bits]?.getD d]? with
+      | none => simp [hget] at hf
+      | some l' =>
+        simp [hget] at hf; subst hf
+        have hr := noloop l' (List.mem_of_getElem? hget)
+        simp [hr,pure_ok] at ex; subst z
+        have ⟨hlt,m'⟩ := mxs.branch hget
+        exact .inr (.inl ⟨rfl,rfl,by dsimp only; omega,fun x hx => noloop x (List.mem_of_mem_drop hx),m'⟩)
     case ifThen =>
       cases h : delimit xs with
       | none => simp [execute,fetch,h,bind,Except.bind] at ex
       | some pair =>
         obtain ⟨alt,after⟩ := pair
         have le := scan_length (d := 0) h
+        have mPush := matched.push (.inr (.inr rfl)) (r := none) h
+        have ⟨a',hAlt⟩ := scan_alt_after h
+        have mAlt : Matched alt (Label.mk none after :: s.labels) := ⟨⟨a',hAlt⟩,mPush.2⟩
         cases top : s.stack.head? with
         | none => simp [execute,h,top,fetch,if_test,bind,Except.bind] at ex
         | some x =>
           simp [execute,h,top,fetch,if_test,if_tag,bind,Except.bind,pure,Except.pure] at ex
           subst z
-          refine .inr (.inl ⟨rfl,rfl,?_⟩)
-          dsimp only; split <;> first | exact le | exact Nat.le_refl _
+          refine .inr (.inl ⟨rfl,rfl,?_,?_,?_⟩)
+          · dsimp only; split <;> first | exact le | exact Nat.le_refl _
+          · intro l' hl'
+            rcases List.mem_cons.mp hl' with rfl | hmem
+            · rfl
+            · exact noloop l' hmem
+          · dsimp only; split <;> assumption
 
 /-- Induction on the remaining suffix counts a whole nested invocation
     as one instruction plus its certified cost. Only the operand stack and
@@ -2546,7 +2853,8 @@ private theorem helper_move {a rest i xs} (calls : s.calls = a :: rest)
 private theorem helper_run {costs a rest} (layout : SafeWasmModule p m)
     (children : Returns p limits root result m costs)
     (ready : callsReady costs f) (good : f.code.all helperInsn)
-    (safe : SafeState p limits root result s) (fn : s.f = f) (calls : s.calls = a :: rest) :
+    (safe : SafeState p limits root result s) (fn : s.f = f) (calls : s.calls = a :: rest)
+    (noloop : ∀ l ∈ s.labels, l.restart = none) (matched : Matched s.todo s.labels) :
     ∃ j z, j ≤ s.todo.length * stepCost costs f ∧ steps m s j = .ok z ∧ Back a rest z := by
   induction len : s.todo.length using Nat.strongRecOn generalizing s with
   | ind n ih =>
@@ -2574,17 +2882,17 @@ private theorem helper_run {costs a rest} (layout : SafeWasmModule p m)
       subst n
       rw [Nat.succ_mul]
       have pos : 0 < stepCost costs f := Nat.succ_pos _
-      rcases helper_move calls ok (raw.symm.trans next) with back | ⟨hf,hc,le⟩ |
-        ⟨k,g,b,rfl,found,hf,ht,hc,bf,bt⟩
+      rcases helper_move calls ok noloop (code ▸ matched) (raw.symm.trans next) with back |
+        ⟨hf,hc,le,nl',m'⟩ | ⟨k,g,b,rfl,found,hf,ht,hzl,hc,bf,bt,bl,bm⟩
       · exact ⟨1,t,by omega,by simp [steps,go,bind,Except.bind],back⟩
-      · obtain ⟨j,z,lt,eq,back⟩ := ih t.todo.length (by omega) state (hf.trans fn) (hc.trans calls) rfl
+      · obtain ⟨j,z,lt,eq,back⟩ := ih t.todo.length (by omega) state (hf.trans fn) (hc.trans calls) nl' m' rfl
         have := Nat.mul_le_mul_right (stepCost costs f) le
         exact ⟨j+1,z,by omega,by simp [steps,go,bind,Except.bind,eq],back⟩
       · obtain ⟨cost,hcost,lt⟩ := child_cost ready (head.resolve_left (by simp))
-        obtain ⟨j,u,le,eq,vs,mem,rfl⟩ := children hcost found state hf ht hc
+        obtain ⟨j,u,le,eq,vs,mem,rfl⟩ := children hcost found state hf ht hzl hc
         have sub : (resume b s.calls vs mem).todo.length = xs.length := congrArg List.length bt
         obtain ⟨l,z,hl,tail,back⟩ := ih xs.length (by omega) (after_steps layout state eq)
-          (bf.trans fn) calls sub
+          (bf.trans fn) calls (by simpa [resume,bl] using noloop) (by simpa [resume,bt,bl] using bm) sub
         refine ⟨j+l+1,z,by omega,?_,back⟩
         rw [steps,go]
         change steps m t (j+l) = _
@@ -2598,14 +2906,14 @@ private theorem costs_sound (layout : SafeWasmModule p m) (depth : Nat) :
     intro k f n s a rest h
     simp [callCosts] at h
   | succ d ih =>
-    intro k f n s a rest h found safe fn code calls
+    intro k f n s a rest h found safe fn code hls calls
     simp only [callCosts,List.getElem?_toArray,List.getElem?_map,found,Option.map_some,Option.join_some,
       Bool.not_true,Bool.false_or,↓reduceIte] at h
     split at h
     · rename_i check
       cases h
       have ⟨ready,good⟩ := Bool.and_eq_true_iff.mp check
-      simpa only [code] using helper_run layout ih ready good safe fn calls
+      simpa only [code] using helper_run layout ih ready good safe fn calls (by simp [hls]) (by simp [hls,Matched])
     · contradiction
 
 def passCost (m : WasmModule) (f : Func) :=
@@ -2634,7 +2942,7 @@ theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
       | false =>
         have met : returningGuard s = true := by
           simp only [returningGuard,pos.1,meter,Bool.true_and,decide_eq_true_eq]
-          have code := pos.2.2.2.2
+          have code := pos.2.2.2.2.2
           generalize s.todo = todo at code ⊢
           cases code with
           | nil => simp
@@ -2647,14 +2955,14 @@ theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
         rcases effect with ⟨ok,_⟩ | ⟨_,_,eq,_⟩
         · have scale : 0 < stepCost (helperCosts m) f := Nat.succ_pos _
           rcases move pos length ne live ok with done | ⟨go,lt⟩ | ⟨xs,code,point,le⟩ |
-            ⟨k,fn,a,head,found,hf,ht,hc,back⟩
+            ⟨k,fn,a,head,found,hf,ht,hzl,hc,back⟩
           · exact ⟨t,stable m done _,done⟩
           · have := spend (scale := stepCost (helperCosts m) f) lt
             exact ih n (by omega) state go within (by omega) (by omega)
           · cases h : t.done with
             | true => exact ⟨t,stable m h _,h⟩
             | false =>
-              obtain ⟨same,calls,src,links,body⟩ := point
+              obtain ⟨same,calls,src,links,matched,body⟩ := point
               have enough : 8 ≤ n := by
                 have : s.todo.length > 0 := by
                   apply Classical.byContradiction; intro no
@@ -2673,7 +2981,7 @@ theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
                 rw [eq]
                 have idx : f.counter < t.locals.length := (List.getElem?_eq_some_iff.mp src).choose
                 have atU : Position f frame w u :=
-                  ⟨same,calls,by simp [u,idx],links,body⟩
+                  ⟨same,calls,by simp [u,idx],links,matched,body⟩
                 have sub : w.bits + 1 = v.bits := debit_bits zero within
                 rw [← sub,Nat.mul_succ] at budget
                 have := Nat.mul_le_mul_right (stepCost (helperCosts m) f) le
@@ -2686,7 +2994,7 @@ theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
           · have mem := (member_of_head safe live head).resolve_left (by simp)
             rw [pos.1] at mem
             obtain ⟨cost,hcost,lt⟩ := child_cost ready mem
-            obtain ⟨j,u,le,eq,vs,mem,rfl⟩ := costs_sound layout m.funcs.length hcost found state hf ht hc
+            obtain ⟨j,u,le,eq,vs,mem,rfl⟩ := costs_sound layout m.funcs.length hcost found state hf ht hzl hc
             have ⟨go,short⟩ := back vs mem
             have := spend (scale := stepCost (helperCosts m) f) short
             rw [← Nat.add_sub_of_le (show j ≤ n by omega),steps_add,eq]

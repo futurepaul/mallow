@@ -327,7 +327,7 @@ theorem known_sound (h : Holds im e ν a s) {c} (ok : known a c = true) : s.nzcv
 def liveBranch (n : Node) : List Node :=
   if infeasible n.2.edges then [] else [n]
 
-def edgesCore (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) := do
+def edgesCore (p : Arm64Policy) (code : Array Arm64Insn) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) := do
   let a := prep p pc i a₀
   let jump := fun (d : Int) (b : Abs) => do
     guard (0 ≤ (pc : Int) + d)
@@ -350,19 +350,28 @@ def edgesCore (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option
     let taken ← jump k.toInt (assumeZ p a w n false)
     return liveBranch taken ++ liveBranch (pc+1,assumeZ p a w n true)
   | .tb _ _ _ k | .tbnz63 _ k => return [← jump k.toInt a,(pc+1,a)]
+  | .adr d delta =>
+    guard (delta.toInt % 4 == 0 && 0 ≤ (pc : Int) + delta.toInt / 4 &&
+      ((pc : Int) + delta.toInt / 4).toNat ≤ code.size)
+    return [(pc+1, ← put a d (.codeBase ((pc : Int) + delta.toInt / 4).toNat))]
+  | .br n =>
+    let N ← tableSize code pc n
+    let .codeEntry basePc idx := a.reg n | none
+    guard (basePc == pc + 1 && upper a.edges idx < N && (p.stop == 0 || pc + N < p.stop))
+    return (List.range' (pc + 1) N).map (·, a)
   | _ => return [(pc+1,← advance p a i)]
 
-def edges (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) :=
+def edges (p : Arm64Policy) (code : Array Arm64Insn) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) :=
   -- Contradictory guards can reach a later join syntactically. Only check
   -- infeasibility when the ordinary transfer fails, avoiding per-instruction graph scans.
-  match edgesCore p pc a₀ i with
+  match edgesCore p code pc a₀ i with
   | some next => some next
   | none => if infeasible a₀.edges then some [] else none
 
 def inspect (p : Arm64Policy) (code : Array Arm64Insn) (n : Node) : Option (List Node) := do
   let i ← code[n.1]?
   guard (i.valid && (p.stop == 0 || (p.start ≤ n.1 && n.1 < p.stop)))
-  edges p n.1 n.2 i
+  edges p code n.1 n.2 i
 
 def Backed (a : Abs) : Prop :=
   ∀ r ∈ Arm64Reg.x30 :: savedX, a.reg r = .ref r.entryId ∨
@@ -408,7 +417,7 @@ private def insertEdge (es : List SymEdge) (d : SymEdge) : List SymEdge :=
   if d.lhs == d.rhs || prove es d.lhs d.rhs d.offset then es else d :: es
 
 private def Value.mentions : Value → List Sym
-  | .ref i | .plus i _ | .dataAddr _ i _ _ | .localAddr _ i _ _ => [i]
+  | .ref i | .plus i _ | .dataAddr _ i _ _ | .localAddr _ i _ _ | .codeEntry _ i => [i]
   | .addr b l i _ _ => [b,l,i]
   | .derived _ i j => [i,j]
   | .test (some (i,_,l)) _ => [i,l]
@@ -663,7 +672,7 @@ def inferGraph (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : G
     if start ≤ cut.pc then heads := heads.setIfInBounds (cut.pc-start) true
   for i in [start:stop] do
     let some ins := code[i]? | continue
-    for t in exits i ins do
+    for t in exits code i ins do
       if start ≤ t && t < stop then
         preds := preds.modify (t-start) (· + 1)
         if t ≤ i then heads := heads.set! (t-start) true

@@ -505,6 +505,7 @@ inductive Insn where
   | divS      (w : Width) (divisor : Reg)
   | jmp       (target : Nat)
   | jcc       (cond : Cond) (target : Nat)
+  | jmpTable  (idx scratch base : Reg) (defaultPc : Nat) (targets : Array Nat)
   | stackStore (r : Reg) (disp : Int) (push : Bool)
   | stackLoad  (r : Reg) (disp : Int) (pop : Bool)
   | callerStackLoad (w : Width) (dst : Reg) (callerOff : UInt32)
@@ -556,6 +557,7 @@ def Insn.stackSafe : Insn → Bool
   | .maskedMove _ _ _ _ _ m => m.addr.base != some .rsp && m.addr.index != some .rsp
   | .bzhi _ _ r c | .xchg _ r c
   | .shrx _ _ r c | .shlx _ _ r c | .sarx _ _ r c | .cmpReg _ r c | .testReg _ r c => r != .rsp && c != .rsp
+  | .jmpTable idx scratch base _ _ => idx != .rsp && scratch != .rsp && base != .rsp
   | .count _ _ (.mem _) | .crc32 _ (.mem _)
   | .nop | .assertFact .. | .movImm .. | .movzxMem .. | .movsxMem .. | .loadMem .. | .storeImm ..
   | .aluImm .. | .incDec .. | .setcc .. | .unary64 .. | .rotateCL .. | .cqo .. | .jmp ..
@@ -999,6 +1001,17 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
       | .jcc cond target =>
           let nextPc := if evalCond cond s.flags then target else s.pc + 1
           .next { s with pc := nextPc }
+      | .jmpTable idx scratch base defaultPc targets =>
+          let iv := s.regs.get idx
+          let k := iv.toNat
+          let fl := cmpFlags .w64 iv (BitVec.ofNat 64 targets.size)
+          if h : k < targets.size then
+            let t := targets[k]
+            .next { s with pc := t,
+                           regs := (s.regs.set scratch (BitVec.ofNat 64 k)).set base (BitVec.ofNat 64 t),
+                           flags := fl }
+          else
+            .next { s with pc := defaultPc, flags := fl }
       | .stackStore r disp push =>
           let sp := if push then s.mem.spDelta - 8 else s.mem.spDelta
           let addr := sp + disp

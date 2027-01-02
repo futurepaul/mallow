@@ -606,3 +606,46 @@ test "raw byte escapes 0x00..0xFF survive lex, expand, comptime, and fmt without
     let bad = lex("\"\\x")
     assert mallow.diag.has_code(bad.diags, "E0101")
 }
+
+test "runtime integer match patterns round-trip through formatter and preserve match target" {
+    let src = """
+        target x86_64, arm64, wasm32;
+        const PT_ENUM: i32 = 10;
+        export proc dispatch(op: i32, ch: u8) -> i32 {
+          lease out: i32 = 0;
+          match target {
+            x86_64 => { out = 1; }
+            _ => { out = 2; }
+          }
+          match op {
+            -2 => { out = out - 2; }
+            -1 | 0 => { out = out + 1; }
+            1 | 2 => { out = out + 3; }
+            PT_ENUM => { out = out + 10; }
+            _ => { out = out + 99; }
+          }
+          match ch {
+            'a' => { out = out + 1; }
+            '\\n' | '\\t' => { out = out + 2; }
+            0x20 => { out = out + 3; }
+            0b1000_0000 => { out = out + 4; }
+            _ => { out = out + 5; }
+          }
+          return out;
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let .Ok(once) = format_source(src) else { assert false; return }
+    assert once.contains("match target {")
+    assert once.contains("-2 => {")
+    assert once.contains("-1 | 0 => {")
+    assert once.contains("PT_ENUM => {")
+    assert once.contains("'\\n' | '\\t' => {")
+    assert once.contains("0b1000_0000 => {")
+    let .Ok(twice) = format_source(once) else { assert false; return }
+    assert once == twice
+
+    let bad = parse_source("target x86_64; export proc f(x: u32) { match x { _ | 1 => {} } }")
+    assert bad.diags.any({ d => d.code == "E0102" && d.message.contains("wildcard '_'") })
+}

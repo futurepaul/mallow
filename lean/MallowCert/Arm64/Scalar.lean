@@ -200,6 +200,8 @@ def sumVal (v w : Value) (shift : Nat) : Value :=
   | .localAddr d Sym.zero 0 0,.lit k => .localAddr d (Sym.const k.toNat) shift 0
   | .dataAddr g Sym.zero 0 0,.ref i => .dataAddr g i shift 0
   | .dataAddr g Sym.zero 0 0,.lit k => .dataAddr g (Sym.const k.toNat) shift 0
+  | .codeBase basePc,.ref i => if shift = 2 then .codeEntry basePc i else .top
+  | .codeBase basePc,.lit k => if shift = 2 then .codeEntry basePc (Sym.const k.toNat) else .top
   | _,_ => .top
 
 theorem sum_sound {v w : Value} {x y : X}
@@ -224,6 +226,22 @@ theorem sum_sound {v w : Value} {x y : X}
     · rename_i zero
       simp only [Value.den] at hv hw ⊢
       rw [hv,hw,zero,BitVec.shiftLeft_zero,BitVec.add_comm]
+    · trivial
+  case h_15 =>
+    split
+    · rename_i hk
+      subst hk
+      simp only [Value.den] at hv hw ⊢
+      refine ⟨?_, hv ▸ x.isLt⟩
+      rw [← hv, BitVec.ofNat_toNat, BitVec.setWidth_eq, hw]
+    · trivial
+  case h_16 =>
+    split
+    · rename_i hk
+      subst hk
+      simp only [Value.den, env_const] at hv hw ⊢
+      refine ⟨?_, hv ▸ x.isLt⟩
+      rw [← hv, BitVec.ofNat_toNat, BitVec.setWidth_eq, hw, BitVec.ofNat_toNat, BitVec.setWidth_eq]
     · trivial
   all_goals simp only [Value.den,env_zero,env_sp,env_const,pow,shift,cast,BitVec.ofNat_toNat,BitVec.setWidth_eq] at hv hw ⊢
   all_goals first

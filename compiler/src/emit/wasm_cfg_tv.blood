@@ -274,6 +274,28 @@ priv fn wasm_cfg_proc(mut report: WasmCfgReport, ctx: WasmProcCtx, mi: u64, elid
                 out.push(CFG_TV_EXIT_VALUE)
                 out.push_u32_le(v.idx * 2)
             } else { out.push(CFG_TV_EXIT_VOID) }
+        } else if exits[bi].any({ ei => pr.edges[ei].kind is .SwitchDefault(_, _) }) {
+            let def_ei: Option<u64> = .None
+            let idx_v: Option<u32> = .None
+            let cases: Vec<(u32, u64)> = []
+            for ei in exits[bi] {
+                match pr.edges[ei].kind {
+                    .SwitchDefault(v, _) => { idx_v = .Some(v.idx); def_ei = .Some(ei) }
+                    .SwitchCase(v, k) => { idx_v = .Some(v.idx); cases.push((k, ei)) }
+                    _ => {}
+                }
+            }
+            let .Some(dei) = def_ei else { fail ElfEmitError { message: "wasm32 CFG-TV missing switch default" } }
+            let .Some(iv) = idx_v else { fail ElfEmitError { message: "wasm32 CFG-TV missing switch index" } }
+            let ordered: Vec<u64> = Vec.filled(cases.len(), dei)
+            for pair in cases {
+                if pair.0.to_u64() < ordered.len() { ordered[pair.0.to_u64()] = pair.1 }
+            }
+            out.push(CFG_TV_EXIT_SWITCH)
+            out.push_u32_le(iv * 2)
+            wasm_cfg_edge(mut out, pr, pr.edges[dei])?
+            out.push_u32_le(ordered.len().to_u32())
+            for cei in ordered { wasm_cfg_edge(mut out, pr, pr.edges[cei])? }
         } else if exits[bi].len() == 1 {
             out.push(CFG_TV_EXIT_BR)
             wasm_cfg_edge(mut out, pr, pr.edges[exits[bi][0]])?

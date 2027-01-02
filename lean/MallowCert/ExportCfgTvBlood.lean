@@ -71,6 +71,7 @@ def exportCfgTvBlood : String :=
     ("CFG_TV_EXIT_BR", exitBr),
     ("CFG_TV_EXIT_COND_BR", exitCondBr),
     ("CFG_TV_EXIT_UNREACHABLE", exitUnreachable),
+    ("CFG_TV_EXIT_SWITCH", exitSwitch),
     ("CFG_TV_BIN_ADD", binAdd),
     ("CFG_TV_BIN_SUB", binSub),
     ("CFG_TV_BIN_MUL", binMul),

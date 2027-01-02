@@ -52,6 +52,13 @@ private def exitField (n blocks : Nat) : WireDecode Exit := do
   | exitBr => return .br (← edge n blocks)
   | exitCondBr => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
   | exitUnreachable => return .unreachable
+  | exitSwitch =>
+    let idx ← idField n
+    let defEdge ← edge n blocks
+    let k ← count 4096
+    let mut cs := []
+    for _ in [:k] do cs := (← edge n blocks) :: cs
+    return .switch idx defEdge cs.reverse
   | _ => failure
 
 abbrev U := IrOp Op
@@ -384,6 +391,17 @@ private def finish (ts : Array UInt8) (rt : UInt8) (e : Exit) : Option (List U �
     let (left,y) ← convertEdge ts (n+5) a
     let (right,z) ← convertEdge ts (2*n+5) b
     return (truthOp ts (n+2) x :: left ++ right,.condBr (n+2) y z)
+  | .switch x d cs =>
+    let (defOps,d') ← convertEdge ts (n+5) d
+    let mut ops := asWord ts x (n+2) .w64 ++ defOps
+    let mut cs' := []
+    let mut i := 0
+    for c in cs do
+      let (cOps,c') ← convertEdge ts ((i+2)*n+5) c
+      ops := ops ++ cOps
+      cs' := c' :: cs'
+      i := i + 1
+    return (ops,.switch (n+2) d' cs'.reverse)
   | .unreachable => return ([],e)
 
 private def dependencies : U → Option Nat × List Nat
@@ -399,15 +417,17 @@ private def dependencies : U → Option Nat × List Nat
 private def edges : Exit → List Edge
   | .br e => [e]
   | .condBr _ t f => [t,f]
+  | .switch _ d cs => d :: cs
   | _ => []
 
 private def mapEdges (f : Edge → Option Edge) : Exit → Option Exit
   | .br e => do pure (.br (← f e))
   | .condBr c t n => do pure (.condBr c (← f t) (← f n))
+  | .switch x d cs => do pure (.switch x (← f d) (← cs.mapM f))
   | other => some other
 
 /-- Inlined returns can leave an empty unreachable join. Project the CFG
-    from the entry, following *both* successors independent of the machine
+    from the entry, following *all* successors independent of the machine
     code. An `.unreachable` terminator on a live path still fails. -/
 private def reachable (ir : Proc) (pcs : Array Nat) : Option (Proc × Array Nat) := do
   -- Validate the original substitution before any block renumbering.
@@ -416,15 +436,19 @@ private def reachable (ir : Proc) (pcs : Array Nat) : Option (Proc × Array Nat)
       let target ← ir.blocks[e.target]?
       guard (e.moves.map Prod.fst == target.params)
   let mut seen : Std.HashSet Nat := {}
+  let mut queued : Std.HashSet Nat := ({} : Std.HashSet Nat).insert 0
   let mut todo := #[0]
-  -- Each visited block adds at most two successors.
-  for _ in [:2 * ir.blocks.size + 1] do
+  -- Each block is pushed at most once.
+  for _ in [:ir.blocks.size + 1] do
     let some i := todo.back? | break
     todo := todo.pop
     if seen.contains i then continue
     seen := seen.insert i
     let b ← ir.blocks[i]?
-    for e in edges b.exit do todo := todo.push e.target
+    for e in edges b.exit do
+      if !queued.contains e.target then
+        queued := queued.insert e.target
+        todo := todo.push e.target
   guard todo.isEmpty
   let order := (Array.range ir.blocks.size).filter seen.contains
   let mut ren : Std.HashMap Nat Nat := {}
@@ -464,6 +488,7 @@ private def imports (ir : Proc) : Option (Array (Std.HashSet Nat)) := do
     match b.exit with
     | .ret (some x) => todo := todo.push (bi,x)
     | .condBr x .. => todo := todo.push (bi,x)
+    | .switch x .. => todo := todo.push (bi,x)
     | _ => pure ()
     for e in edges b.exit do pred := pred.modify e.target ((bi,e) :: ·)
   -- Bound total work even for adversarial graphs. Exhaustion rejects the

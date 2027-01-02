@@ -22,6 +22,7 @@ def update (p : Arm64Policy) (a : Flow) : Arm64Insn → Option Flow
   | .mov _ d n => a.write d (a.x n) (a.literal n)
   | .movz _ d .. => a.write d .pub true
   | .adrp d _ => a.write d .pub
+  | .adr d _ => a.write d .pub
   | .movk _ d .. => a.write d (a.x d) (a.literal d)
   | .addImm sub w d n k =>
     if d = .sp then do
@@ -83,6 +84,7 @@ def event (im : Image) (s : State) (i : Arm64Insn) : CtEvent :=
   | .cbnz w n _ => test (!(clip w (s.read n) == 0))
   | .tbnz63 n _ => test (s.read n).msb
   | .tb nz n k _ => test ((s.read n).getLsbD k.toNat == nz)
+  | .br n => { pc := s.pc, addresses := [(s.read n).toNat] }
   | .alu op w _ n m =>
     let pair := ((clip w (s.read n)).toNat, (clip w (s.read m)).toNat)
     { pc := s.pc, division := if op == .udiv || op == .sdiv then some pair else none }
@@ -96,7 +98,7 @@ def event (im : Image) (s : State) (i : Arm64Insn) : CtEvent :=
 
 def observed (a : Flow) : Arm64Insn → FlowLevel
   | .bCond .. => a.flags
-  | .cbz _ n _ | .cbnz _ n _ | .tbnz63 n _ | .tb _ n .. => a.x n
+  | .cbz _ n _ | .cbnz _ n _ | .tbnz63 n _ | .tb _ n .. | .br n => a.x n
   | .ret => a.x .x30
   | .alu op _ _ n m => if op == .udiv || op == .sdiv then flowJoin (a.x n) (a.x m) else .pub
   | .mem _ _ n off | .memF _ _ _ n off | .ldrQ _ n off | .strQ _ n off => a.addr n off
@@ -131,6 +133,7 @@ theorem Low.write (h : Low im e a s t) {d l x y lit} (ok : a.write d l lit = som
 set_option maxHeartbeats 1800000 in
 theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e)
     {ν A} (ha : Holds im e ν A s) (safe : storage p A a i = true)
+    (pc : s.pc = t.pc)
     (valid : i.valid = true) (obs : observed a i = .pub) (ok : update p a i = some b)
     (hs : step im s i = some u) (ht : step im t i = some v) : Post im e b s t u v := by
   have st := ha.stack
@@ -184,6 +187,11 @@ theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e)
     refine ⟨by simp,by simp,h'.write ok ?_⟩
     intro hl
     first | rfl | rw [h.x _ hl]
+  case adr d delta =>
+    simp [step,valid,guard,Option.bind_eq_some_iff] at hs ht
+    obtain ⟨_,rfl⟩ := hs
+    obtain ⟨_,rfl⟩ := ht
+    exact ⟨by simp,by simp,h'.write ok fun _ => by rw [pc]⟩
   case alu =>
     simp [step,valid,guard,Option.bind_eq_some_iff] at hs ht
     obtain ⟨_,rfl⟩ := hs; obtain ⟨_,rfl⟩ := ht

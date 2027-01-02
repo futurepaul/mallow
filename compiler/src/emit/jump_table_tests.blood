@@ -1,0 +1,424 @@
+namespace mallow.emit
+
+priv fn jt_vm_source(arms_count: u64, bounded_loop: bool) -> str {
+    let arms: str = ""
+    for i in 0..arms_count {
+        if i == 0 {
+            arms.push("            OP_ZERO => { acc = acc + 1; }\n")
+        } else if i == 1 {
+            arms.push("            1 | 2 => { acc = acc + 7; }\n")
+        } else if i == 2 {
+            continue
+        } else if i == 3 {
+            arms.push("            OP_THREE => { acc = acc * 3 + 1; }\n")
+        } else {
+            arms.push("            $i => { acc = acc ^ ${i * 131 + 17}; }\n")
+        }
+    }
+    arms.push("            _ => { acc = acc + 9999; }\n")
+    if bounded_loop {
+        """
+        target x86_64, arm64, wasm32;
+        const OP_ZERO: u64 = 0;
+        const OP_THREE: u64 = 3;
+        export bounded(fuel) proc vm_bounded(ops: slice<u64>, fuel: u64) -> u64 {
+            lease acc: u64 = 1;
+            lease pc: u64 = 0;
+            while pc < ops.len {
+                lease op: u64 = ops[pc];
+                match op {
+        $arms
+                }
+                pc = pc + 1;
+            }
+            return acc;
+        }
+        """
+    } else {
+        """
+        target x86_64, arm64, wasm32;
+        const OP_ZERO: u64 = 0;
+        const OP_THREE: u64 = 3;
+        export proc vm_run(ops: slice<u64>) -> u64 {
+            lease acc: u64 = 1;
+            for pc in 0..ops.len {
+                lease op: u64 = ops[pc];
+                match op {
+        $arms
+                }
+            }
+            return acc;
+        }
+        export proc signed_dispatch(x: i32) -> i32 {
+            lease res: i32 = 0;
+            match x {
+                -2 => { res = -20; }
+                -1 => { res = -10; }
+                0 => { res = 100; }
+                1 | 2 => { res = 200; }
+                5 => { res = 500; }
+                _ => { res = -999; }
+            }
+            return res;
+        }
+        """
+    }
+}
+
+@timeout(ms: 120000)
+test "dense 64-arm jump table certifies with CFG-TV across x86-64 ELF, ARM64 ELF/Mach-O, and Wasm32 and runs live" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = jt_vm_source(64, false)
+
+        // 1. x86-64 ELF: safety + CFG-TV + honest JmpTable instruction + live native execution
+        let cx = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert cx.diags.is_empty()
+        assert mallow.verify.verify_module(cx.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let xpol = mallow.verify.public_policy_wire(cx.ir)
+        let xm = lower_to_x86(cx.ir, mallow.verify.analyze_callgraph(cx.ir, 0))?
+        let xcert = certify_with_policy(cx.ir, xm, xpol)?
+        assert xcert.cfg.checked_procs == 2 && xcert.cfg.skipped_procs == 0
+        let .Safe(xbody) = xm.procs[0].body.clone() else { assert false; return }
+        assert xbody.any({ ins => ins is .JmpTable { .. } })
+        let xjcc: u64 = 0
+        for ins in xbody { if ins is .Jcc { .. } { xjcc += 1 } }
+        assert xjcc <= 4
+        run_object(emit_x86_elf64(xm)?, """
+            extern uint64_t vm_run(const uint64_t *ops, uint64_t len);
+            extern int32_t signed_dispatch(int32_t x);
+            int main(void) {
+                uint64_t ops[72];
+                for (uint64_t i = 0; i < 64; i++) ops[i] = i;
+                ops[64] = 64; ops[65] = 65; ops[66] = 4095; ops[67] = 4096;
+                ops[68] = 0x7fffffffULL; ops[69] = 0x8000000000000000ULL;
+                ops[70] = 0xfffffffffffffffeULL; ops[71] = 0xffffffffffffffffULL;
+                uint64_t want = 1;
+                for (uint64_t i = 0; i < 72; i++) {
+                    uint64_t op = ops[i];
+                    if (op == 0) want += 1;
+                    else if (op == 1 || op == 2) want += 7;
+                    else if (op == 3) want = want * 3 + 1;
+                    else if (op < 64) want ^= (op * 131 + 17);
+                    else want += 9999;
+                }
+                if (vm_run(ops, 72) != want) return 1;
+                int32_t xs[] = { -2147483647 - 1, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 2147483647 };
+                int32_t ws[] = { -999, -999, -20, -10, 100, 200, 200, -999, -999, 500, -999, -999 };
+                for (int i = 0; i < 12; i++) if (signed_dispatch(xs[i]) != ws[i]) return 2 + i;
+                return 0;
+            }
+            """)?
+
+        // 2. ARM64 ELF + Mach-O: safety + CFG-TV + honest ADR/BR jump table
+        let ca = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert ca.diags.is_empty()
+        assert mallow.verify.verify_module(ca.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (apol, acert, aobj, acfg) = arm64_cfg_artifact([ca.ir.clone()], fmt)?
+            assert acfg.checked_procs == 2 && acfg.skipped_procs == 0
+            check_arm64_artifact(apol, acert, aobj, acfg)?
+            let acode = arm64_code(ca.ir.index, ca.ir.procs[0], Set.new(), Set.new(), fmt is .MachO64)
+            assert acode.insns.any({ ins => ins is .Adr { .. } })
+            assert acode.insns.any({ ins => ins is .Br { .. } })
+        }
+
+        // 3. Wasm32: safety + CFG-TV + native br_table (0x0e) + live Node execution
+        let cw = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert cw.diags.is_empty()
+        assert mallow.verify.verify_module(cw.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let .Ok(wa) = emit_wasm_artifact(cw.ir) else { assert false; return }
+        assert wa.cfg.checked_procs == 2 && wa.cfg.skipped_procs == 0
+        wasm_cfg_check("vm64", wa)
+        assert wa.wasm.contains(mallow.isa.WASM_BR_TABLE)
+
+        let tmp = std.r#test.TempDir.with_prefix("mw_jt_wasm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let wpath = "${tmp.path()}/vm64.wasm"
+        std.sys.Fs.write(wpath, wa.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const fs = require('fs');
+            const assert = require('assert/strict');
+            const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+            const { vm_run, signed_dispatch, memory } = new WebAssembly.Instance(mod).exports;
+            const ops = new BigUint64Array(memory.buffer, 4096, 72);
+            for (let i = 0; i < 64; i++) ops[i] = BigInt(i);
+            ops[64] = 64n; ops[65] = 65n; ops[66] = 4095n; ops[67] = 4096n;
+            ops[68] = 0x7fffffffn; ops[69] = 0x8000000000000000n;
+            ops[70] = 0xfffffffffffffffen; ops[71] = 0xffffffffffffffffn;
+            let want = 1n;
+            for (let i = 0; i < 72; i++) {
+                const op = ops[i];
+                if (op === 0n) want = (want + 1n) & 0xffffffffffffffffn;
+                else if (op === 1n || op === 2n) want = (want + 7n) & 0xffffffffffffffffn;
+                else if (op === 3n) want = (want * 3n + 1n) & 0xffffffffffffffffn;
+                else if (op < 64n) want = want ^ (op * 131n + 17n);
+                else want = (want + 9999n) & 0xffffffffffffffffn;
+            }
+            assert.equal(BigInt.asUintN(64, vm_run(4096, 72)), want);
+            const xs = [-2147483648, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 2147483647];
+            const ws = [-999, -999, -20, -10, 100, 200, 200, -999, -999, 500, -999, -999];
+            for (let i = 0; i < xs.length; i++) assert.equal(signed_dispatch(xs[i]), ws[i]);
+            """, wpath]
+        let _ = std.sys.Process.run(node)?
+    }
+}
+
+@timeout(ms: 120000)
+test "64-arm jump table works inside bounded(fuel) loops across x86-64, ARM64 ELF/Mach-O, and Wasm32" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = jt_vm_source(64, true)
+
+        // x86-64 ELF bounded(fuel)
+        let cx = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert cx.diags.is_empty()
+        let xpol = mallow.verify.public_policy_wire(cx.ir)
+        let xm = lower_to_x86(cx.ir, mallow.verify.analyze_callgraph(cx.ir, 0))?
+        let xelf = emit_x86_elf64(xm)?
+        let xwire = serialize_lean_cert(cx.ir, xm, .Inproc)?
+        assert mallow.verify.check_object_wire_inproc(xpol, xwire.cert_wire, xelf) is .Ok
+        run_object(xelf, """
+            extern uint64_t vm_bounded(const uint64_t *ops, uint64_t len, uint64_t fuel);
+            int main(void) {
+                uint64_t ops[66];
+                for (uint64_t i = 0; i < 64; i++) ops[i] = i;
+                ops[64] = 999; ops[65] = 0xffffffffffffffffULL;
+                uint64_t want = 1;
+                for (uint64_t i = 0; i < 66; i++) {
+                    uint64_t op = ops[i];
+                    if (op == 0) want += 1;
+                    else if (op == 1 || op == 2) want += 7;
+                    else if (op == 3) want = want * 3 + 1;
+                    else if (op < 64) want ^= (op * 131 + 17);
+                    else want += 9999;
+                }
+                if (vm_bounded(ops, 66, 100) != want) return 1;
+                if (vm_bounded(ops, 66, 10) != 0) return 2;
+                return 0;
+            }
+            """)?
+
+        // ARM64 ELF & Mach-O bounded(fuel)
+        let ca = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert ca.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (apol, acert, aobj, _) = arm64_cfg_artifact([ca.ir.clone()], fmt)?
+            assert mallow.verify.check_arm64_object_inproc(apol, acert, aobj) is .Ok
+        }
+
+        // Wasm32 bounded(fuel) + live Node execution
+        let cw = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert cw.diags.is_empty()
+        let .Ok(wa) = emit_wasm_artifact(cw.ir) else { assert false; return }
+        assert mallow.verify.check_wasm_object_inproc(wa.policy, wa.cert, wa.wasm) is .Ok
+        let tmp = std.r#test.TempDir.with_prefix("mw_jt_bounded_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let wpath = "${tmp.path()}/vm_bounded.wasm"
+        std.sys.Fs.write(wpath, wa.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const fs = require('fs');
+            const assert = require('assert/strict');
+            const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+            const { vm_bounded, memory } = new WebAssembly.Instance(mod).exports;
+            const ops = new BigUint64Array(memory.buffer, 4096, 66);
+            for (let i = 0; i < 64; i++) ops[i] = BigInt(i);
+            ops[64] = 999n; ops[65] = 0xffffffffffffffffn;
+            let want = 1n;
+            for (let i = 0; i < 66; i++) {
+                const op = ops[i];
+                if (op === 0n) want = (want + 1n) & 0xffffffffffffffffn;
+                else if (op === 1n || op === 2n) want = (want + 7n) & 0xffffffffffffffffn;
+                else if (op === 3n) want = (want * 3n + 1n) & 0xffffffffffffffffn;
+                else if (op < 64n) want = want ^ (op * 131n + 17n);
+                else want = (want + 9999n) & 0xffffffffffffffffn;
+            }
+            assert.equal(BigInt.asUintN(64, vm_bounded(4096, 66, 100n)), want);
+            assert.equal(BigInt.asUintN(64, vm_bounded(4096, 66, 10n)), 0n);
+            """, wpath]
+        let _ = std.sys.Process.run(node)?
+    }
+}
+
+test "CFG-TV rejects swapped jump-table arms with fresh safety certificates across x86-64, ARM64 ELF/Mach-O, and Wasm32" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64, arm64, wasm32;
+            export proc probe(op: u64) -> u64 {
+                lease r: u64 = 0;
+                match op {
+                    0 => { r = 10; }
+                    1 => { r = 20; }
+                    2 => { r = 30; }
+                    3 => { r = 40; }
+                    4 => { r = 50; }
+                    5 => { r = 60; }
+                    _ => { r = 99; }
+                }
+                return r;
+            }
+            """
+
+        // 1. x86-64 ELF: swap targets[3] <-> targets[4] with fresh safety cert
+        let cx = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert cx.diags.is_empty()
+        let xpol = mallow.verify.public_policy_wire(cx.ir)
+        let xm0 = lower_to_x86(cx.ir, mallow.verify.analyze_callgraph(cx.ir, 0))?
+        let xgood = certify_with_policy(cx.ir, xm0, xpol)?
+        assert xgood.cfg.checked_procs == 1 && xgood.cfg.skipped_procs == 0
+
+        let xm = xm0.clone()
+        let .Safe(xbody) = xm.procs[0].body.clone() else { assert false; return }
+        let xmut = false
+        for i in 0..xbody.len() {
+            if xbody[i].clone() is .JmpTable { idx, scratch, base, default_pc, targets } {
+                assert targets.len() == 6 && targets[3] != targets[4]
+                let swapped = targets.clone()
+                let tmp = swapped[3]
+                swapped[3] = swapped[4]
+                swapped[4] = tmp
+                xbody[i] = .JmpTable { idx, scratch, base, default_pc, targets: move swapped }
+                xmut = true
+                break
+            }
+        }
+        assert xmut
+        xm.procs[0].body = .Safe(move xbody)
+        let xbad_elf = emit_x86_elf64(xm)?
+        let xbad_wire = serialize_lean_cert(cx.ir, xm, .Inproc)?
+        assert mallow.verify.check_object_wire_inproc(xpol, xbad_wire.cert_wire, xbad_elf) is .Ok
+        assert mallow.verify.check_x86_cfg_tv_inproc(xgood.cfg.wire(), xpol, xbad_wire.cert_wire, xbad_elf) is .Rejected
+
+        // 2. ARM64 ELF & Mach-O: swap trampoline target labels for entries 3 and 4 with fresh safety cert
+        let ca = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert ca.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (apol, acert, aorig, acfg) = arm64_cfg_artifact([ca.ir.clone()], fmt)?
+            assert acfg.checked_procs == 1 && acfg.skipped_procs == 0
+            check_arm64_artifact(apol, acert, aorig, acfg)?
+
+            let code = arm64_code(ca.ir.index, ca.ir.procs[0], Set.new(), Set.new(), fmt is .MachO64)
+            let br_pc: Option<u64> = .None
+            for i in 0..code.insns.len() {
+                if code.insns[i] is .Br { .. } { br_pc = .Some(i); break }
+            }
+            let .Some(bp) = br_pc else { assert false; return }
+            let .Some(lbl3) = code.targets.get_cloned(bp + 1 + 3) else { assert false; return }
+            let .Some(lbl4) = code.targets.get_cloned(bp + 1 + 4) else { assert false; return }
+            assert lbl3 != lbl4
+            code.targets.insert(bp + 1 + 3, lbl4)
+            code.targets.insert(bp + 1 + 4, lbl3)
+
+            let abad = arm_matrix(code)?
+            let awire = arm_certificate(abad)?
+            let afile = arm_image(abad, fmt)?
+            assert afile != aorig
+            assert mallow.verify.check_arm64_object_inproc(apol, awire, afile) is .Ok
+            assert mallow.verify.check_arm64_cfg_tv_inproc(acfg.wire(), apol, awire, afile) is .Rejected
+        }
+
+        // 3. Wasm32: swap br_table entries 3 and 4 in both wasm and cert (freshly safety-certified)
+        let cw = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert cw.diags.is_empty()
+        let .Ok(wa) = emit_wasm_artifact(cw.ir) else { assert false; return }
+        assert wa.cfg.checked_procs == 1 && wa.cfg.skipped_procs == 0
+        wasm_cfg_check("pick_good", wa)
+        let pat: Vec<u8> = [mallow.isa.WASM_BR_TABLE, 6, 0, 1, 2, 3, 4, 5, 6]
+        let wbytes = wa.wasm.clone()
+        let wcert = wa.cert.clone()
+        wasm_cfg_patch(mut wbytes, pat, 5, 4)
+        wasm_cfg_patch(mut wbytes, [mallow.isa.WASM_BR_TABLE, 6, 0, 1, 2, 4, 4, 5, 6], 6, 3)
+        wasm_cfg_patch(mut wcert, pat, 5, 4)
+        wasm_cfg_patch(mut wcert, [mallow.isa.WASM_BR_TABLE, 6, 0, 1, 2, 4, 4, 5, 6], 6, 3)
+        assert mallow.verify.check_wasm_object_inproc(wa.policy, wcert, wbytes) is .Ok
+        assert mallow.verify.check_wasm_cfg_tv_inproc(wa.cfg.wire(), wa.policy, wcert, wbytes) is .Rejected
+    }
+}
+
+test "constant-time verifier rejects jump table on secret scrutinee across x86-64, ARM64 ELF/Mach-O, and Wasm32" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64, arm64, wasm32;
+            export proc secret_match(secret op: u64) -> u64 {
+                lease r: u64 = 0;
+                match op {
+                    0 => { r = 10; }
+                    1 => { r = 20; }
+                    2 => { r = 30; }
+                    3 => { r = 40; }
+                    4 => { r = 50; }
+                    _ => { r = 99; }
+                }
+                return r;
+            }
+            """
+
+        // x86-64 ELF
+        let cx = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert cx.diags.is_empty()
+        let xpol = mallow.verify.public_policy_wire(cx.ir)
+        let xm = lower_to_x86(cx.ir, mallow.verify.analyze_callgraph(cx.ir, 0))?
+        let xelf = emit_x86_elf64(xm)?
+        let xwire = serialize_lean_cert(cx.ir, xm, .Inproc)?
+        let xres = mallow.verify.check_object_wire_inproc(xpol, xwire.cert_wire, xelf)
+        assert xres is .Rejected && mallow.verify.mach_check_error(xres).contains("constant-time")
+
+        // ARM64 ELF & Mach-O
+        let ca = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert ca.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (apol, acert, aobj, _) = arm64_cfg_artifact([ca.ir.clone()], fmt)?
+            let ares = mallow.verify.check_arm64_object_inproc(apol, acert, aobj)
+            assert ares is .Rejected && mallow.verify.mach_check_error(ares).contains("constant-time")
+        }
+
+        // Wasm32
+        let cw = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert cw.diags.is_empty()
+        let .Ok(wa) = emit_wasm_artifact(cw.ir) else { assert false; return }
+        let wres = mallow.verify.check_wasm_object_inproc(wa.policy, wa.cert, wa.wasm)
+        assert wres is .Rejected && mallow.verify.mach_check_error(wres).contains("constant-time")
+    }
+}
+
+test "max-span 4096 jump table certifies with CFG-TV across x86-64, ARM64 ELF/Mach-O, and Wasm32" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64, arm64, wasm32;
+            export proc span4096(op: u64) -> u64 {
+                lease r: u64 = 0;
+                match op {
+                    0 => { r = 10; }
+                    1 => { r = 20; }
+                    2 => { r = 30; }
+                    4095 => { r = 40; }
+                    _ => { r = 99; }
+                }
+                return r;
+            }
+            """
+        // x86-64 ELF
+        let cx = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert cx.diags.is_empty()
+        let xpol = mallow.verify.public_policy_wire(cx.ir)
+        let xm = lower_to_x86(cx.ir, mallow.verify.analyze_callgraph(cx.ir, 0))?
+        let xcert = certify_with_policy(cx.ir, xm, xpol)?
+        assert xcert.cfg.checked_procs == 1 && xcert.cfg.skipped_procs == 0
+
+        // ARM64 ELF & Mach-O (exercises Movz .X17, #4096; Cmp r_idx, .X17)
+        let ca = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert ca.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (apol, acert, aobj, acfg) = arm64_cfg_artifact([ca.ir.clone()], fmt)?
+            assert acfg.checked_procs == 1 && acfg.skipped_procs == 0
+            check_arm64_artifact(apol, acert, aobj, acfg)?
+        }
+
+        // Wasm32
+        let cw = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert cw.diags.is_empty()
+        let .Ok(wa) = emit_wasm_artifact(cw.ir) else { assert false; return }
+        assert wa.cfg.checked_procs == 1 && wa.cfg.skipped_procs == 0
+        wasm_cfg_check("span4096", wa)
+    }
+}

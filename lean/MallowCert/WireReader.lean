@@ -62,7 +62,7 @@ instance [f : WireField α] : WireField (Option α) :=
 instance [f : WireField α] : WireField (Array α) :=
   ⟨"Vec<" ++ f.name ++ ">", do
     let n := (← WireReader.u32).toNat
-    guard (n ≤ 256 && n ≤ (← get).remaining)
+    guard (n ≤ 4096 && n ≤ (← get).remaining)
     let mut xs := #[]
     for _ in [:n] do xs := xs.push (← f.read)
     return xs⟩

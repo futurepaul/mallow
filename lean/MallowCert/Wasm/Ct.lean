@@ -42,16 +42,21 @@ structure Node where
   deriving DecidableEq
 
 inductive Edges where
-  | reject | stop | one (n : Node) | two (a b : Node)
+  | reject | stop | one (n : Node) | two (a b : Node) | many (ns : List Node)
+
+def jumpNode (labels : List Label) (d : Nat) (e : Env) (a : List FlowLevel) : Option Node :=
+  match labels[d]? with
+  | none => none
+  | some label =>
+    some <| match label.restart with
+      | some body => ⟨body,labels.drop d,e,a⟩
+      | none => ⟨label.after,labels.drop (d+1),e,a⟩
 
 def jump (labels : List Label) (d : Nat) (e : Env) (a : List FlowLevel)
     (fall : Option Node := none) : Edges :=
-  match labels[d]? with
+  match jumpNode labels d e a with
   | none => .reject
-  | some label =>
-    let target : Node := match label.restart with
-      | some body => ⟨body,labels.drop d,e,a⟩
-      | none => ⟨label.after,labels.drop (d+1),e,a⟩
+  | some target =>
     match fall with
     | none => .one target
     | some other => .two target other
@@ -75,6 +80,12 @@ def inspect (tail : List WasmInsn) (ls : List Label) (e : Env) :
   | .br d, a => jump ls d e a
   | .otherwise, a => jump ls 0 e a
   | .brIf d, .pub :: a => jump ls d e a (some ⟨tail,ls,e,a⟩)
+  | .brTable ds d, .pub :: a =>
+    if ds.length ≤ 4096 then
+      match (d :: ds).mapM (jumpNode ls · e a) with
+      | some ns => .many ns.eraseDups
+      | none => .reject
+    else .reject
   | .iconst .., xs => .one ⟨tail,ls,e,.pub :: xs⟩
   | .get k, xs => .one ⟨tail,ls,e,e.level k :: xs⟩
   | .set k, x :: xs => .one ⟨tail,ls,put e k x,xs⟩
@@ -105,6 +116,7 @@ def Edges.allowed (g : List Node) : Edges → Bool
   | .stop => true
   | .one n => decide (n ∈ g)
   | .two a b => decide (a ∈ g ∧ b ∈ g)
+  | .many ns => ns.all fun n => decide (n ∈ g)
 
 /-- Inference is untrusted. Every successor of every visited node must
     be checked, including both arms of a test and every loop back edge. -/
@@ -121,6 +133,7 @@ def inferGraph (root : Node) : List Node := Id.run do
     | .stop => continue
     | .one a => pending := a :: pending
     | .two a b => pending := a :: b :: pending
+    | .many ns => pending := ns ++ pending
   return seen
 
 def check (code : List WasmInsn) (e : Env) : Bool :=
@@ -136,6 +149,7 @@ def Edges.safe : Edges → Prop
   | .stop => True
   | .one n => Good n.code n.labels n.env n.stack
   | .two n b => Good n.code n.labels n.env n.stack ∧ Good b.code b.labels b.env b.stack
+  | .many ns => ∀ n ∈ ns, Good n.code n.labels n.env n.stack
 
 theorem Good.safe {code ls e a} (ok : Good code ls e a) : (Node.mk code ls e a).edges.safe := by
   obtain ⟨g,mem,all⟩ := ok
@@ -144,6 +158,7 @@ theorem Good.safe {code ls e a} (ok : Good code ls e a) : (Node.mk code ls e a).
   cases edges <;> simp [Edges.safe,Edges.allowed] at h ⊢
   · exact ⟨g,h,all⟩
   · exact ⟨⟨g,h.1,all⟩,⟨g,h.2,all⟩⟩
+  · intro n hn; exact ⟨g,h n hn,all⟩
 
 theorem check_sound {code e} (ok : check code e) : Good code [] e [] := by
   simp only [check,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true] at ok
@@ -158,6 +173,7 @@ def observe (s : WasmMachine) : CtEvent :=
   if s.done then {pc} else
   match s.todo.head? with
   | some .ifThen | some (.brIf _) => {pc, branch := some (arg 0 != 0)}
+  | some (.brTable ..) => {pc, addresses := [arg 0]}
   | some (.mem op off _) => {pc, addresses := [arg (if op.write then 1 else 0) + off]}
   | some (.quot ..) => {pc, division := some (arg 1, arg 0)}
   | some (.divConst w _ k) => {pc, division := some (arg 0, (word w k).bits)}
@@ -247,12 +263,13 @@ theorem mem_step {op off cap addr x y a xs ys} (fuel : f.fuel? = none)
 theorem jump_sound {a xs ys d} (fuel : f.fuel? = none) (hl : Locals e l r)
     (hs : Stack a xs ys) (size : u.size = v.size) (ok : (jump ls d e a).safe) :
     Both (branch (state ls f tail l xs u) d) (branch (state ls f tail r ys v) d) := by
-  unfold jump at ok
-  split at ok <;> try contradiction
-  rename_i label found
-  cases restart : label.restart <;> simp [restart,Edges.safe] at ok <;>
-    simp [branch,state,found,fetch,bind,Except.bind,restart] <;>
-    exact .ok (.live fuel ok hl hs size)
+  unfold jump jumpNode at ok
+  cases found : ls[d]? with
+  | none => simp [found,Edges.safe] at ok
+  | some label =>
+    cases restart : label.restart <;> simp [found,restart,Edges.safe] at ok <;>
+      simp [branch,state,found,fetch,bind,Except.bind,restart] <;>
+      exact .ok (.live fuel ok hl hs size)
 
 theorem one (m : WasmModule) {i a xs ys} (fuel : f.fuel? = none)
     (hl : Locals e l r) (hs : Stack a xs ys) (size : u.size = v.size)
@@ -314,13 +331,46 @@ theorem one (m : WasmModule) {i a xs ys} (fuel : f.fuel? = none)
     refine ⟨rfl,?_⟩
     have pair : (jump ls d e as).safe ∧ Good tail ls e as := by
       cases found : ls[d]? with
-      | none => simp [jump,found] at hc
+      | none => simp [jump,jumpNode,found] at hc
       | some label =>
-        cases rst : label.restart <;> simp [jump,found,rst,Edges.safe] at hc ⊢ <;> exact hc
+        cases rst : label.restart <;> simp [jump,jumpNode,found,rst,Edges.safe] at hc ⊢ <;> exact hc
     simp [execute,state,fetch,bind,Except.bind]
     split
     · exact .ok (.live fuel pair.2 hl hs size)
     · exact jump_sound fuel hl hs size pair.1
+  case brTable.push ds d a x y as xs ys h hs =>
+    cases a <;> try contradiction
+    obtain rfl := h rfl
+    refine ⟨rfl,?_⟩
+    by_cases hlen : ds.length ≤ 4096
+    · simp only [hlen,↓reduceIte] at hc
+      cases hmap : (d :: ds).mapM (jumpNode ls · e as) with
+      | none => simp [hmap] at hc
+      | some ns =>
+        simp only [hmap] at hc
+        let target := ds[x.bits]?.getD d
+        have hmem : target ∈ d :: ds := by
+          cases hg : ds[x.bits]? with
+          | none => simp [target,hg]
+          | some k => simp [target,hg,List.mem_of_getElem? hg]
+        have hnode : ∃ n ∈ ns, jumpNode ls target e as = some n := by
+          clear hc
+          generalize hds : (d :: ds) = list at hmap hmem
+          clear hds
+          induction list generalizing ns with
+          | nil => simp at hmem
+          | cons hd tl ih =>
+            simp only [List.mapM_cons,Option.bind_eq_bind,Option.bind_eq_some_iff,pure,Option.some.injEq] at hmap
+            obtain ⟨n0,hn0,ns',hns',rfl⟩ := hmap
+            rcases List.mem_cons.mp hmem with rfl | htl
+            · exact ⟨n0,by simp,hn0⟩
+            · obtain ⟨n,hn,heq⟩ := ih ns' hns' htl
+              exact ⟨n,by simp [hn],heq⟩
+        obtain ⟨n,hn,heq⟩ := hnode
+        have hgood : Good n.code n.labels n.env n.stack := hc n (List.mem_eraseDups.mpr hn)
+        have hjs : (jump ls target e as).safe := by simp [jump,heq,Edges.safe,hgood]
+        simpa [execute,state,fetch,bind,Except.bind,target] using jump_sound fuel hl hs size hjs
+    · simp [hlen] at hc
   case drop.push => exact ⟨rfl,.ok (.live fuel hc hl (by assumption) size)⟩
   case set.push k a x y as xs ys h hs =>
     refine ⟨rfl,?_⟩

@@ -3,6 +3,24 @@ import MallowCert.X86.Simd
 /-! Instruction checker, invariant reconstruction and the common preservation rule. -/
 namespace MallowCert
 
+/-- Pure per-target renaming witness for multi-way jump tables.
+    Untrusted: `subsumes_sound` holds for any renaming list. -/
+private def tableRen (pinned : Nat) (src tgt : AbsState) : List (ValId × ValId) := Id.run do
+  let lenIds : RegCap → List ValId := fun | .sliceRegion _ n .. => [n] | _ => []
+  let flagIds : FlagFact → List ValId := fun
+    | .cmpVals _ x y => [x, y]
+    | .cmpImm _ x _ | .testSelf _ x => [x]
+    | .none => []
+  let mut ren := []
+  for r in Reg.all do
+    ren := (tgt.regVals r, src.regVals r) :: ren
+    ren := (lenIds (tgt.regCaps r)).zip (lenIds (src.regCaps r)) ++ ren
+  for t in tgt.slots do
+    if let some s := src.slots.find? (·.off == t.off) then
+      ren := (t.vid, s.vid) :: (lenIds t.cap).zip (lenIds s.cap) ++ ren
+  ren := ren ++ (flagIds tgt.flags).zip (flagIds src.flags)
+  return (ren.filter fun (x, y) => x != y && x ≥ pinned).eraseDups
+
 /-- Check a single instruction at `pc` against the certificate `cert`. -/
 def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) : Bool :=
   match cert.invs[pc]? with
@@ -178,6 +196,17 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
             let postTaken := refineCond abs cond true
             let postFall  := refineCond abs cond false
             checkNext target postTaken brRen && checkNext (pc + 1) postFall fallRen
+        | .jmpTable idx scratch base defaultPc targets =>
+            let post := abs.writeScalars scratch base
+            let pinned := (cert.invs[0]?.map (·.nextVal)).getD 0
+            let checkTgt (t : Nat) : Bool :=
+              match cert.invs[t]? with
+              | none => false
+              | some tgt => decide (t < prog.size) && subsumes post tgt (tableRen pinned post tgt)
+            idx != .rsp && scratch != .rsp && base != .rsp &&
+            idx != scratch && idx != base && scratch != base &&
+            decide (0 < targets.size ∧ targets.size ≤ 4096) &&
+            checkTgt defaultPc && targets.toList.all checkTgt
         | .stackStore r disp push =>
             let sp := if push then abs.spDelta - 8 else abs.spDelta
             let addr := sp + disp
@@ -469,7 +498,7 @@ private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) 
   | .ioReclaim r => do
       let rid ← owned r
       keep { abs with liveRegs := rid :: abs.liveRegs, pending := abs.pending.filter (· != rid) }
-  | .setcc .. | .jmp _ | .trap | .ret | .unsafeOp => none
+  | .setcc .. | .jmp _ | .jmpTable .. | .trap | .ret | .unsafeOp => none
 
 /-- Advance one instruction while retaining the register cache. -/
 def Expanded.fallStep (prev : Expanded) (globals : List GlobalSpec) (ins : Insn) : Option Expanded :=
@@ -540,7 +569,7 @@ def Insn.stepFamily : Insn → StepFamily
   | .aluReg .. | .aluImm .. | .imulReg .. | .imulImm .. | .incDec ..
   | .cmpMem .. | .setcc .. | .rotateCL .. | .mul .. | .xchg ..
   | .neg .. | .unary64 .. | .cmpReg .. | .cmpImm .. | .testReg ..
-  | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc ..
+  | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc .. | .jmpTable ..
   | .bswap .. | .count .. | .crc32 .. | .aluMem .. | .shrx ..
   | .shlx .. | .sarx .. => .scalar
   | .ucomis .. | .vecPure | .gprToVec .. | .vecLoad .. | .vecPtest ..
@@ -586,6 +615,7 @@ def fuelRegular : Insn → Bool
   | .count _ d _ | .crc32 d _ | .aluMem _ d _ | .vecToGpr d _ _ | .kmovToGpr _ d _
   | .bzhi _ d .. | .shrx _ d .. | .shlx _ d .. | .sarx _ d .. => decide (.rbp ≠ d)
   | .xchg _ l r => decide (.rbp ≠ l ∧ .rbp ≠ r)
+  | .jmpTable _ scratch base _ _ => decide (.rbp ≠ scratch ∧ .rbp ≠ base)
   | .nop | .storeReg .. | .storeImm .. | .mul .. | .cmpMem .. | .cmpReg .. | .cmpImm ..
   | .testReg .. | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackStore ..
   | .arrStore .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest ..
@@ -596,6 +626,7 @@ def fuelRegular : Insn → Bool
 def fuelSucc (pc : Nat) : Insn → List Nat
   | .jmp t => [t]
   | .jcc _ t => [t, pc+1]
+  | .jmpTable _ _ _ d ts => d :: ts.toList
   | .ret => []
   | _ => [pc+1]
 

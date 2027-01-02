@@ -564,6 +564,28 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
                 out.push(CFG_TV_EXIT_VALUE)
                 out.push_u32_le(v.idx * 2)
             } else { out.push(CFG_TV_EXIT_VOID) }
+        } else if exits[bi].any({ ei => pr.edges[ei].kind is .SwitchDefault(_, _) }) {
+            let def_ei: Option<u64> = .None
+            let idx_v: Option<u32> = .None
+            let cases: Vec<(u32, u64)> = []
+            for ei in exits[bi] {
+                match pr.edges[ei].kind {
+                    .SwitchDefault(v, _) => { idx_v = .Some(v.idx); def_ei = .Some(ei) }
+                    .SwitchCase(v, k) => { idx_v = .Some(v.idx); cases.push((k, ei)) }
+                    _ => {}
+                }
+            }
+            let .Some(dei) = def_ei else { fail ElfEmitError { message: "x86 CFG-TV missing switch default" } }
+            let .Some(iv) = idx_v else { fail ElfEmitError { message: "x86 CFG-TV missing switch index" } }
+            let ordered: Vec<u64> = Vec.filled(cases.len(), dei)
+            for pair in cases {
+                if pair.0.to_u64() < ordered.len() { ordered[pair.0.to_u64()] = pair.1 }
+            }
+            out.push(CFG_TV_EXIT_SWITCH)
+            out.push_u32_le(iv * 2)
+            x86_cfg_edge(mut out, b, pr.edges[dei], mut extra, false)?
+            out.push_u32_le(ordered.len().to_u32())
+            for cei in ordered { x86_cfg_edge(mut out, b, pr.edges[cei], mut extra, false)? }
         } else if exits[bi].len() == 1 {
             out.push(CFG_TV_EXIT_BR)
             x86_cfg_edge(mut out, b, pr.edges[exits[bi][0]], mut extra, false)?

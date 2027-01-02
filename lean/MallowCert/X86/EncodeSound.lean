@@ -36,10 +36,18 @@ structure Fixup where
   addend : Int
   deriving DecidableEq
 
+structure TableFixup where
+  jaeOffset : Nat
+  tblOffset : Nat
+  defaultPc : Nat
+  targets : Array Nat
+  deriving DecidableEq
+
 structure Encoding where
   bytes : ByteArray
   fixup : Option Fixup := none
   branch : Option Nat := none
+  table : Option TableFixup := none
   deriving DecidableEq
 
 /-- The erased part of a Mach instruction. Only caller slots need the
@@ -307,11 +315,21 @@ private def candidates (index : Index) (f : Fields) : Annotation → List Patter
   | .reclaim r => [fun _ => .ioReclaim r]
 
 def decode (emit : Emitter) (index : Index) (a : Annotation) (e : Encoding) : Option MachInsn :=
-  let f := fields e
-  let sp := match a with | .caller sp => sp | _ => 0
-  (candidates index f a).findSome? fun pattern =>
-    let i := pattern f
-    if i.wellFormed && decide (emit sp i = some e) then some i else none
+  match e.table with
+  | some tf =>
+    if a != .ordinary then none else
+    let b := e.bytes
+    let idx := gp ((byte b 0 % 2) * 8 + byte b 2 % 8)
+    let base := gp ((byte b 13 / 4 % 2) * 8 + byte b 15 / 8 % 8)
+    let scratch := gp ((byte b 20 / 4 % 2) * 8 + byte b 22 / 8 % 8)
+    let i := MachInsn.jmpTable idx scratch base tf.defaultPc.toUInt32 (tf.targets.map Nat.toUInt32)
+    if i.wellFormed && decide (emit 0 i = some e) then some i else none
+  | none =>
+    let f := fields e
+    let sp := match a with | .caller sp => sp | _ => 0
+    (candidates index f a).findSome? fun pattern =>
+      let i := pattern f
+      if i.wellFormed && decide (emit sp i = some e) then some i else none
 
 end Inverse
 
@@ -423,7 +441,8 @@ theorem checked_sound {emit index sp i e} (ok : checked emit index sp i = some e
 theorem checked_collision {emit index sp₁ sp₂ i₁ i₂ e₁ e₂}
     (h₁ : checked emit index sp₁ i₁ = some e₁) (h₂ : checked emit index sp₂ i₂ = some e₂)
     (bytes : e₁.bytes = e₂.bytes) (fixup : e₁.fixup = e₂.fixup)
-    (target : e₁.branch = e₂.branch) (annotations : annotation sp₁ i₁ = annotation sp₂ i₂) :
+    (target : e₁.branch = e₂.branch) (table : e₁.table = e₂.table)
+    (annotations : annotation sp₁ i₁ = annotation sp₂ i₂) :
     ∀ s n name, stepInsn i₁ s n name = stepInsn i₂ s n name := by
   have eq : e₁ = e₂ := by cases e₁; cases e₂; simp_all only
   subst e₂

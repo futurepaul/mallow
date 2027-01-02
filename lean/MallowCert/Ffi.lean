@@ -107,6 +107,7 @@ private def instructionReason (b : ProcBundle) (a : AbsState) (i : Insn) : Strin
     if !args.all (checkCallArg b.cert.maxRid a) then return s!"call '{name}' argument contract mismatch"
     return s!"call '{name}' postcondition does not imply the successor invariant"
   | .jmp target | .jcc _ target => return s!"branch to PC {target} has an invalid target or successor invariant"
+  | .jmpTable _ _ _ d _ => return s!"jump table (default PC {d}) has an invalid target or successor invariant"
   | .assertFact f => if !checkAssertFact a f then return "assertion not implied by register facts"
   | .stackLoad .. | .callerStackLoad .. => return "invalid or uninitialized stack slot or load postcondition"
   | .stackStore .. => return "invalid spill offset or spill postcondition"

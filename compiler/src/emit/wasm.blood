@@ -1188,15 +1188,93 @@ priv fn emit_wasm_block_edges(mut ctx: WasmProcCtx, bi: u64, repeat_pass: bool =
     let true_ei: Option<u64> = .None
     let false_ei: Option<u64> = .None
     let uncond_ei: Option<u64> = .None
+    let sw_def: Option<u64> = .None
+    let sw_idx: Option<u32> = .None
+    let sw_cases: Vec<(u32, u64)> = []
     for ei in 0..ctx.pr.edges.len() {
         let e = ctx.pr.edges[ei]
         if e.from.idx.to_u64() == bi {
             match e.kind {
                 .CondTrue(_) => true_ei = .Some(ei)
                 .CondFalse(_) => false_ei = .Some(ei)
+                .SwitchCase(v, k) => { sw_idx = .Some(v.idx); sw_cases.push((k, ei)) }
+                .SwitchDefault(v, _) => { sw_idx = .Some(v.idx); sw_def = .Some(ei) }
                 .Uncond | .Fallthrough => uncond_ei = .Some(ei)
             }
         }
+    }
+    if sw_def is .Some(dei) && sw_idx is .Some(iv) && !sw_cases.is_empty() {
+        let n = sw_cases.len()
+        let ordered: Vec<u64> = Vec.filled(n, dei)
+        for pair in sw_cases {
+            if pair.0.to_u64() < n { ordered[pair.0.to_u64()] = pair.1 }
+        }
+        let def_edge = ctx.pr.edges[dei]
+        let unique_arms: Vec<u64> = []
+        let slot_depths: Vec<u32> = []
+        for cei in ordered {
+            let e = ctx.pr.edges[cei]
+            if e.to == def_edge.to && e.args == def_edge.args {
+                slot_depths.push(std.u32.MAX)
+                continue
+            }
+            let found: Option<u32> = .None
+            for ui in 0..unique_arms.len() {
+                let ue = ctx.pr.edges[unique_arms[ui]]
+                if ue.to == e.to && ue.args == e.args {
+                    found = .Some(ui.to_u32())
+                    break
+                }
+            }
+            if found is .Some(d) {
+                slot_depths.push(d)
+            } else {
+                let d = unique_arms.len().to_u32()
+                unique_arms.push(cei)
+                slot_depths.push(d)
+            }
+        }
+        let k_arms = unique_arms.len().to_u32()
+        for i in 0..slot_depths.len() {
+            if slot_depths[i] == std.u32.MAX { slot_depths[i] = k_arms }
+        }
+        // Open K + 1 void blocks: outermost = default arm (depth K), innermost = unique_arms[0] (depth 0).
+        for _ in 0..(unique_arms.len() + 1) {
+            ctx.body.push(mallow.isa.WASM_BLOCK)
+            ctx.body.push(mallow.isa.WASM_EMPTY_BLOCK)
+        }
+        // Push clamped i32 matching Wasm/CfgTv.lean:switchPlan:
+        // select(i32.wrap_i64(idx), i32.const N, i64.lt_u(idx, i64.const N))
+        emit_wasm_get_as(mut ctx, iv, .I64, false)
+        ctx.body.push(mallow.isa.WASM_I32_WRAP_I64)
+        write_i32_const(mut ctx.body, n.to_i32())
+        emit_wasm_get_as(mut ctx, iv, .I64, false)
+        wasm_word_const(mut ctx, true, n)
+        ctx.body.push(mallow.isa.WASM_I64_LT_U)
+        ctx.body.push(mallow.isa.WASM_SELECT)
+        ctx.body.push(mallow.isa.WASM_BR_TABLE)
+        write_uleb128(mut ctx.body, n.to_u32())
+        for d in slot_depths { write_uleb128(mut ctx.body, d) }
+        write_uleb128(mut ctx.body, k_arms)
+
+        for ai in 0..unique_arms.len() {
+            ctx.body.push(mallow.isa.WASM_END)
+            let ae = ctx.pr.edges[unique_arms[ai]]
+            let rem = unique_arms.len() - ai
+            let restart = !ctx.forward || (repeat_pass && mallow.ir.wasm_iteration(ctx.pr.blocks[ae.to.idx.to_u64()].label))
+            if restart {
+                wasm_jump(mut ctx, ae, (rem + 1).to_u32(), repeat_pass)
+            } else {
+                emit_wasm_edge_moves(mut ctx, ae.to.idx, ae.args)
+                write_i32_const(mut ctx.body, ae.to.idx.to_i32())
+                wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, ctx.pc_local)
+                ctx.body.push(mallow.isa.WASM_BR)
+                write_uleb128(mut ctx.body, rem.to_u32())
+            }
+        }
+        ctx.body.push(mallow.isa.WASM_END)
+        wasm_jump(mut ctx, def_edge, 1, repeat_pass)
+        return
     }
     if true_ei is .Some(tei) {
         let te = ctx.pr.edges[tei]

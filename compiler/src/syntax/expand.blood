@@ -1149,8 +1149,18 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
             let subject = expand_expr(mut ex, subject, depth, mut out)
             let expanded: Vec<MatchArm> = []
             for a in arms {
+                let pats: Vec<str> = []
+                for pat in a.patterns {
+                    if !pat.contains(".") && !pat.starts_with("'") && !pat.starts_with("-")
+                        && !ex.shadowed.contains(pat) && ex.env.consts.get_cloned(pat) is .Some(cv)
+                        && !ex.module.consts.any({ c => c.name == pat }) {
+                        pats.push("$cv")
+                    } else {
+                        pats.push(pat.clone())
+                    }
+                }
                 let body = expand_stmts(mut ex, a.body, depth + 1)
-                expanded.push(MatchArm { patterns: a.patterns.clone(), body, span: a.span })
+                expanded.push(MatchArm { patterns: pats, body, span: a.span })
             }
             out.push(ex.module.add_stmt(Stmt { kind: .MatchEnum { subject, arms: expanded }, span: sp }))
         }
@@ -2170,9 +2180,24 @@ priv fn clone_stmts_hygienic(
                 let value = clone_expr_hygienic(mut m, subject, rename, expr_subst)
                 let new_arms: Vec<MatchArm> = []
                 for a in arms {
+                    let pats: Vec<str> = []
+                    for pat in a.patterns {
+                        if !pat.contains(".") && !pat.starts_with("'") && !pat.starts_with("-") {
+                            if expr_subst.get_cloned(pat) is .Some(eid)
+                                && m.exprs[eid.idx.to_u64()].kind is .IntLit { raw, .. } {
+                                pats.push(raw.clone())
+                            } else if rename.get_cloned(pat) is .Some(rn) {
+                                pats.push(rn)
+                            } else {
+                                pats.push(pat.clone())
+                            }
+                        } else {
+                            pats.push(pat.clone())
+                        }
+                    }
                     let local = rename.clone()
                     let body = clone_stmts_hygienic(mut m, a.body, prefix, mut local, expr_subst)
-                    new_arms.push(MatchArm { patterns: a.patterns.clone(), body, span: a.span })
+                    new_arms.push(MatchArm { patterns: pats, body, span: a.span })
                 }
                 .MatchEnum { subject: value, arms: new_arms }
             }

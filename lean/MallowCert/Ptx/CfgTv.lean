@@ -49,7 +49,7 @@ def eval : Algebra Fn
   | .bin op,x,y,_ => bits (op.eval x.toNat y.toNat)
   | .tri op,x,y,z => bits (op.eval x.toNat y.toNat z.toNat)
 
-def lang : Language Fn := ⟨eval,.app,.test,fun a i _ m k => (a,i,m,k)⟩
+def lang : Language Fn := ⟨eval,.app,.test,fun a i _ m k => (a,i,m,k),.switch⟩
 
 structure State where
   pc : Nat
@@ -473,7 +473,8 @@ theorem lift_ok {i req tr pc} (h : Agrees v r a s) (atpc : s.pc = pc)
       split at hx <;> simp_all [Agrees]
 
 theorem sound : Sound model where
-  branch := by intro v r x y n; rfl
+  branch := by intro v r x y n; simp [model, lang, Plan.follow]
+  switch := by intro v r x d cs _; simp [model, lang]
   seed := seed_ok
   read := by
     intro v r a s loc x h hx

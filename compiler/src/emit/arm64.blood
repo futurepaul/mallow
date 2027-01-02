@@ -380,7 +380,8 @@ priv fn arm64_lazy_values(pr: mallow.ir.IrProc) -> Set<u32> {
     }
     for e in pr.edges {
         for a in e.args { read.push(a.idx) }
-        if e.kind is .CondTrue(v) | .CondFalse(v) && home.get_cloned(v.idx) != .Some(e.from.idx.to_u64()) { read.push(v.idx) }
+        if e.kind is .CondTrue(v) | .CondFalse(v) | .SwitchCase(v, _) | .SwitchDefault(v, _)
+            && home.get_cloned(v.idx) != .Some(e.from.idx.to_u64()) { read.push(v.idx) }
     }
     // A connective that needs its value also needs those of its operands.
     while !read.is_empty() {
@@ -465,7 +466,7 @@ priv fn arm64_needed_values(b: Arm64Builder, elided: Set<u64>) -> Vec<bool> {
         if e.args.len() == params.len() {
             for k in 0..params.len() { sources[params[k].idx.to_u64()].push(e.args[k].idx) }
         }
-        if e.kind is .CondTrue(v) | .CondFalse(v) { work.push(v.idx) }
+        if e.kind is .CondTrue(v) | .CondFalse(v) | .SwitchCase(v, _) | .SwitchDefault(v, _) { work.push(v.idx) }
     }
     if b.pr.is_export {
         for pred in b.pr.requires_preds {
@@ -505,7 +506,7 @@ priv fn arm64_select_only(pr: mallow.ir.IrProc, params: Vec<mallow.ir.IrParam>) 
     }
     for e in pr.edges {
         for v in e.args { reads[v.idx.to_u64()] += 1 }
-        if e.kind is .CondTrue(v) | .CondFalse(v) { reads[v.idx.to_u64()] += 1 }
+        if e.kind is .CondTrue(v) | .CondFalse(v) | .SwitchCase(v, _) | .SwitchDefault(v, _) { reads[v.idx.to_u64()] += 1 }
     }
     let out: Set<u32> = Set.new()
     for p in params {
@@ -1562,12 +1563,53 @@ priv fn emit_arm64_exit(mut b: Arm64Builder, bi: u64) {
     let yes: Option<(u64, u32)> = .None
     let no: Option<u64> = .None
     let always: Option<u64> = .None
+    let sw_def: Option<u64> = .None
+    let sw_idx: Option<u32> = .None
+    let sw_cases: Vec<(u32, u64)> = []
     for ei in b.exits[bi].clone() {
         match b.pr.edges[ei].kind {
             .CondTrue(v) => yes = .Some((ei, v.idx))
             .CondFalse(_) => no = .Some(ei)
+            .SwitchCase(v, k) => { sw_idx = .Some(v.idx); sw_cases.push((k, ei)) }
+            .SwitchDefault(v, _) => { sw_idx = .Some(v.idx); sw_def = .Some(ei) }
             .Uncond | .Fallthrough => always = .Some(ei)
         }
+    }
+    if sw_def is .Some(dei) && sw_idx is .Some(iv) && !sw_cases.is_empty() {
+        let n = sw_cases.len()
+        let ordered: Vec<u64> = Vec.filled(n, dei)
+        for pair in sw_cases {
+            if pair.0.to_u64() < n { ordered[pair.0.to_u64()] = pair.1 }
+        }
+        if b.recording {
+            arm64_step(mut b)
+            let _ = arm64_read(mut b, iv, .X9)
+            let seen_to: Set<u64> = Set.new()
+            arm64_record_edge(mut b, dei)
+            let _ = seen_to.insert(b.pr.edges[dei].to.idx.to_u64())
+            for cei in ordered {
+                let to = b.pr.edges[cei].to.idx.to_u64()
+                if b.pr.edges[cei].args.is_empty() && !seen_to.insert(to) { continue }
+                arm64_record_edge(mut b, cei)
+            }
+            return
+        }
+        let r_idx = arm64_read(mut b, iv, .X9)
+        let n32 = n.to_u32()
+        if n32 < 4096 {
+            b.code.push(.CmpImm { w: .W64, n: r_idx, k: n32 })
+        } else {
+            b.code.push(.Movz { w: .W64, d: .X17, k: n32.to_u16(), hw: 0 })
+            b.code.push(.Cmp { w: .W64, n: r_idx, m: .X17 })
+        }
+        b.code.jump(.BCond { c: .Hs, delta: 0 }, arm64_block_label(b, dei))
+        b.code.push(.Adr { d: .X16, delta: 12 })
+        b.code.push(.AddShift { w: .W64, d: .X16, n: .X16, m: r_idx, shift: 2 })
+        b.code.push(.Br { n: .X16 })
+        for cei in ordered {
+            b.code.jump(.B { delta: 0 }, arm64_block_label(b, cei))
+        }
+        return
     }
     let .Some((tei, cv)) = yes else {
         if always is .Some(ei) { arm64_take_edge(mut b, ei) }

@@ -5,7 +5,31 @@
 
 target x86_64;
 
-// 1. IEC 61966-2-1 linear -> sRGB polynomial fit (exact match to Bloodshot encode_srgb_px).
+// Match the AVX Horner steps on SSE2. Widen the f32 operands before
+// multiplying, then round once per step, including the addition. These
+// coefficients and s in [0.23, 1] keep each exact sum within f64 precision.
+inline proc encode_srgb(x: f32) -> f32 {
+  lease c: f32 = min(max(x, 0.0), 1.0);
+  lease out: f32 = 0.0;
+  if c < 0.0031308 {
+    out = c * 12.92;
+  } else {
+    lease root: f32 = sqrt(sqrt(c));
+    lease s: f64 = f64(root);
+    lease p: f32 = -0.0719658426;
+    p = f32(f64(p) * s + f64(f32(0.376334839)));
+    p = f32(f64(p) * s - f64(f32(0.865389785)));
+    p = f32(f64(p) * s + f64(f32(1.17733616)));
+    p = f32(f64(p) * s - f64(f32(1.13820809)));
+    p = f32(f64(p) * s + f64(f32(1.45586885)));
+    p = f32(f64(p) * s + f64(f32(0.124537033)));
+    p = f32(f64(p) * s - f64(f32(0.0585134138)));
+    out = min(max(p, 0.0), 1.0);
+  }
+  return out;
+}
+
+// 1. IEC 61966-2-1 linear -> sRGB polynomial fit.
 export proc mw_cinema_encode_srgb_f32_base(
   dst: mut slice<f32>,
   src: slice<f32>,
@@ -17,35 +41,7 @@ export proc mw_cinema_encode_srgb_f32_base(
   lease i: u64 = 0;
   while i < n {
     lease x: f32 = src[i];
-    lease c: f32 = 0.0;
-    if x > 0.0 {
-      if x < 1.0 {
-        c = x;
-      } else {
-        c = 1.0;
-      }
-    }
-    lease out: f32 = 0.0;
-    if c < 0.0031308 {
-      out = c * 12.92;
-    } else {
-      lease s: f32 = sqrt(sqrt(c));
-      lease p: f32 = -0.0719658426 * s + 0.376334839;
-      p = p * s - 0.865389785;
-      p = p * s + 1.17733616;
-      p = p * s - 1.13820809;
-      p = p * s + 1.45586885;
-      p = p * s + 0.124537033;
-      p = p * s - 0.0585134138;
-      if p > 0.0 {
-        if p < 1.0 {
-          out = p;
-        } else {
-          out = 1.0;
-        }
-      }
-    }
-    dst[i] = out;
+    dst[i] = encode_srgb(x);
     i += 1;
   }
   return;
@@ -74,35 +70,7 @@ export proc mw_cinema_grade_vig_srgb_f32_base(
   lease i: u64 = 0;
   while i < n {
     lease x: f32 = (src[i] + glow[i]) * gain[i];
-    lease c: f32 = 0.0;
-    if x > 0.0 {
-      if x < 1.0 {
-        c = x;
-      } else {
-        c = 1.0;
-      }
-    }
-    lease out: f32 = 0.0;
-    if c < 0.0031308 {
-      out = c * 12.92;
-    } else {
-      lease s: f32 = sqrt(sqrt(c));
-      lease p: f32 = -0.0719658426 * s + 0.376334839;
-      p = p * s - 0.865389785;
-      p = p * s + 1.17733616;
-      p = p * s - 1.13820809;
-      p = p * s + 1.45586885;
-      p = p * s + 0.124537033;
-      p = p * s - 0.0585134138;
-      if p > 0.0 {
-        if p < 1.0 {
-          out = p;
-        } else {
-          out = 1.0;
-        }
-      }
-    }
-    dst[i] = out;
+    dst[i] = encode_srgb(x);
     i += 1;
   }
   return;
@@ -157,8 +125,11 @@ export proc mw_cinema_grain_dither_row_f32_base(
     lease nb1n: f32 = f32((t5 ^ (t5 >> 16)) >> 8) * 0.000000059604644775390625;
 
     lease fine: f32 = na0 + na1 - 1.0;
-    lease clump: f32 = (nb0p + nb0n) + (nb1p + nb1n);
-    dst_grain[i] = fine * 0.75 + (clump * 0.5 - 1.0) * 1.05;
+    // The vector tiers accumulate left to right and fuse the last multiply-add.
+    lease clump: f32 = nb0p + nb0n + nb1p + nb1n;
+    lease coarse: f32 = clump * 0.5 - 1.0;
+    lease detail: f32 = fine * 0.75;
+    dst_grain[i] = f32(f64(coarse) * f64(f32(1.05)) + f64(detail));
 
     lease d0: u32 = x + hy_d0;
     d0 = (d0 ^ (d0 >> 16)) * 2146121005;

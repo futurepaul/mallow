@@ -48,6 +48,49 @@ rodata cinema_avx2_iota align(32) {
   emit u32(7);
 }
 
+// Keep the tail on the same FMA path. vmovss loads and stores just lane 0.
+inline proc encode_srgb8(
+  pc: ptr<u8>,
+  mut vx: v256,
+  mut vp: v256,
+  v0: v256,
+  v1: v256,
+  v1292: v256,
+  vth: v256,
+  vc7: v256,
+  vc6: v256,
+) {
+  lease vs: v256;
+  lease vlin: v256;
+  vmaxps vx, vx, v0;
+  vminps vx, vx, v1;
+  vsqrtps vs, vx;
+  vsqrtps vs, vs;
+  vmovaps vp, vc6;
+  vfmadd231ps vp, vc7, vs;
+  vbroadcastss vlin, [pc + 24];
+  vfmadd231ps vlin, vp, vs;
+  vbroadcastss vp, [pc + 28];
+  vfmadd231ps vp, vlin, vs;
+  vbroadcastss vlin, [pc + 32];
+  vfmadd231ps vlin, vp, vs;
+  vbroadcastss vp, [pc + 36];
+  vfmadd231ps vp, vlin, vs;
+  vbroadcastss vlin, [pc + 40];
+  vfmadd231ps vlin, vp, vs;
+  vbroadcastss vp, [pc + 44];
+  vfmadd231ps vp, vlin, vs;
+  vmaxps vp, vp, v0;
+  vminps vp, vp, v1;
+
+  vmulps vlin, vx, v1292;
+  vpsubd vs, vx, vth;
+  vpsrad vs, vs, 31;
+  vpxor vlin, vlin, vp;
+  vpand vlin, vlin, vs;
+  vpxor vp, vp, vlin;
+}
+
 // 1. IEC 61966-2-1 linear -> sRGB polynomial (8-wide YMM + scalar tail).
 // Branchless exact threshold select: mask = (bits(c) - bits(0.0031308)) >>s 31.
 export proc mw_cinema_encode_srgb_f32_avx2(
@@ -70,9 +113,7 @@ export proc mw_cinema_encode_srgb_f32_avx2(
   lease vc7: v256;
   lease vc6: v256;
   lease vx: v256;
-  lease vs: v256;
   lease vp: v256;
-  lease vlin: v256;
 
   vbroadcastss v0, [pc];
   vbroadcastss v1, [pc + 4];
@@ -86,72 +127,19 @@ export proc mw_cinema_encode_srgb_f32_avx2(
     lease lim8: u64 = n - 8;
     while i <= lim8 {
       vmovups vx, [src.ptr + i * 4];
-      vmaxps vx, vx, v0;
-      vminps vx, vx, v1;
-      vsqrtps vs, vx;
-      vsqrtps vs, vs;
-      vmovaps vp, vc6;
-      vfmadd231ps vp, vc7, vs;
-      vbroadcastss vlin, [pc + 24];
-      vfmadd231ps vlin, vp, vs;
-      vbroadcastss vp, [pc + 28];
-      vfmadd231ps vp, vlin, vs;
-      vbroadcastss vlin, [pc + 32];
-      vfmadd231ps vlin, vp, vs;
-      vbroadcastss vp, [pc + 36];
-      vfmadd231ps vp, vlin, vs;
-      vbroadcastss vlin, [pc + 40];
-      vfmadd231ps vlin, vp, vs;
-      vbroadcastss vp, [pc + 44];
-      vfmadd231ps vp, vlin, vs;
-      vmaxps vp, vp, v0;
-      vminps vp, vp, v1;
-
-      vmulps vlin, vx, v1292;
-      vpsubd vs, vx, vth;
-      vpsrad vs, vs, 31;
-      vpxor vlin, vlin, vp;
-      vpand vlin, vlin, vs;
-      vpxor vp, vp, vlin;
+      encode_srgb8(pc, vx, vp, v0, v1, v1292, vth, vc7, vc6);
       vmovups [dst.ptr + i * 4], vp;
       i += 8;
     }
   }
 
-  vzeroupper;
   while i < n {
-    lease x: f32 = src[i];
-    lease c: f32 = 0.0;
-    if x > 0.0 {
-      if x < 1.0 {
-        c = x;
-      } else {
-        c = 1.0;
-      }
-    }
-    lease out: f32 = 0.0;
-    if c < 0.0031308 {
-      out = c * 12.92;
-    } else {
-      lease s: f32 = sqrt(sqrt(c));
-      lease p: f32 = -0.0719658426 * s + 0.376334839;
-      p = p * s - 0.865389785;
-      p = p * s + 1.17733616;
-      p = p * s - 1.13820809;
-      p = p * s + 1.45586885;
-      p = p * s + 0.124537033;
-      p = p * s - 0.0585134138;
-      if p > 0.0 {
-        if p < 1.0 {
-          out = p;
-        } else {
-          out = 1.0;
-        }
-      }
-    }
-    dst[i] = out;
+    vmovss xmm (vx), [src.ptr + i * 4];
+    encode_srgb8(pc, vx, vp, v0, v1, v1292, vth, vc7, vc6);
+    vmovss [dst.ptr + i * 4], xmm (vp);
     i += 1;
   }
+  vzeroupper;
   return;
 }
 
@@ -184,9 +172,7 @@ export proc mw_cinema_grade_vig_srgb_f32_avx2(
   lease vc7: v256;
   lease vc6: v256;
   lease vx: v256;
-  lease vs: v256;
   lease vp: v256;
-  lease vlin: v256;
 
   vbroadcastss v0, [pc];
   vbroadcastss v1, [pc + 4];
@@ -202,72 +188,23 @@ export proc mw_cinema_grade_vig_srgb_f32_avx2(
       vmovups vx, [src.ptr + i * 4];
       vaddps vx, vx, [glow.ptr + i * 4];
       vmulps vx, vx, [gain.ptr + i * 4];
-      vmaxps vx, vx, v0;
-      vminps vx, vx, v1;
-      vsqrtps vs, vx;
-      vsqrtps vs, vs;
-      vmovaps vp, vc6;
-      vfmadd231ps vp, vc7, vs;
-      vbroadcastss vlin, [pc + 24];
-      vfmadd231ps vlin, vp, vs;
-      vbroadcastss vp, [pc + 28];
-      vfmadd231ps vp, vlin, vs;
-      vbroadcastss vlin, [pc + 32];
-      vfmadd231ps vlin, vp, vs;
-      vbroadcastss vp, [pc + 36];
-      vfmadd231ps vp, vlin, vs;
-      vbroadcastss vlin, [pc + 40];
-      vfmadd231ps vlin, vp, vs;
-      vbroadcastss vp, [pc + 44];
-      vfmadd231ps vp, vlin, vs;
-      vmaxps vp, vp, v0;
-      vminps vp, vp, v1;
-
-      vmulps vlin, vx, v1292;
-      vpsubd vs, vx, vth;
-      vpsrad vs, vs, 31;
-      vpxor vlin, vlin, vp;
-      vpand vlin, vlin, vs;
-      vpxor vp, vp, vlin;
+      encode_srgb8(pc, vx, vp, v0, v1, v1292, vth, vc7, vc6);
       vmovups [dst.ptr + i * 4], vp;
       i += 8;
     }
   }
 
-  vzeroupper;
   while i < n {
-    lease x: f32 = (src[i] + glow[i]) * gain[i];
-    lease c: f32 = 0.0;
-    if x > 0.0 {
-      if x < 1.0 {
-        c = x;
-      } else {
-        c = 1.0;
-      }
-    }
-    lease out: f32 = 0.0;
-    if c < 0.0031308 {
-      out = c * 12.92;
-    } else {
-      lease s: f32 = sqrt(sqrt(c));
-      lease p: f32 = -0.0719658426 * s + 0.376334839;
-      p = p * s - 0.865389785;
-      p = p * s + 1.17733616;
-      p = p * s - 1.13820809;
-      p = p * s + 1.45586885;
-      p = p * s + 0.124537033;
-      p = p * s - 0.0585134138;
-      if p > 0.0 {
-        if p < 1.0 {
-          out = p;
-        } else {
-          out = 1.0;
-        }
-      }
-    }
-    dst[i] = out;
+    vmovss xmm (vx), [src.ptr + i * 4];
+    vmovss xmm (vp), [glow.ptr + i * 4];
+    vaddps vx, vx, vp;
+    vmovss xmm (vp), [gain.ptr + i * 4];
+    vmulps vx, vx, vp;
+    encode_srgb8(pc, vx, vp, v0, v1, v1292, vth, vc7, vc6);
+    vmovss [dst.ptr + i * 4], xmm (vp);
     i += 1;
   }
+  vzeroupper;
   return;
 }
 
@@ -494,8 +431,11 @@ export proc mw_cinema_grain_dither_row_f32_avx2(
     lease nb1n: f32 = f32((t5 ^ (t5 >> 16)) >> 8) * 0.000000059604644775390625;
 
     lease fine: f32 = na0 + na1 - 1.0;
-    lease clump: f32 = (nb0p + nb0n) + (nb1p + nb1n);
-    dst_grain[i] = fine * 0.75 + (clump * 0.5 - 1.0) * 1.05;
+    // The vector tiers accumulate left to right and fuse the last multiply-add.
+    lease clump: f32 = nb0p + nb0n + nb1p + nb1n;
+    lease coarse: f32 = clump * 0.5 - 1.0;
+    lease detail: f32 = fine * 0.75;
+    dst_grain[i] = f32(f64(coarse) * f64(f32(1.05)) + f64(detail));
 
     lease d0: u32 = x + hy_d0;
     d0 = (d0 ^ (d0 >> 16)) * 2146121005;

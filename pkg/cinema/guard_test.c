@@ -2,7 +2,7 @@
  * PROT_NONE guard-page & live GPU parity test for pkg/cinema.
  * Verifies:
  *   1. Zero over-read / over-write across every buffer boundary for scalar, base, avx2, avx512, auto.
- *   2. Exact numerical parity across all CPU tiers.
+ *   2. Bit-exact Mallow tiers, with a tolerance for the separate C fallback.
  *   3. If there is a GPU: mw_cinema_post_bgra_gpu within one code of the CPU kernels, the neutral
  *      axis of mw_cinema_develop_plate_gpu, and that glow only adds light.
  *   4. MALLOW_GPU=0 turns the GPU off, and short slices are refused.
@@ -45,8 +45,8 @@ static void guard_free(GuardBuf g) {
 static void check_close(const char *tag, const float *a, const float *b, size_t n, float tol) {
     for (size_t i = 0; i < n; ++i) {
         float d = fabsf(a[i] - b[i]);
-        if (!(d <= tol)) {
-            fprintf(stderr, "FAIL %s[%zu]: got=%g ref=%g diff=%g > %g\n", tag, i, a[i], b[i], d, tol);
+        if (tol == 0 ? memcmp(&a[i], &b[i], sizeof(float)) != 0 : !(d <= tol)) {
+            fprintf(stderr, "FAIL %s[%zu]: got=%a ref=%a diff=%g tolerance=%g\n", tag, i, a[i], b[i], d, tol);
             exit(1);
         }
     }
@@ -226,22 +226,23 @@ int main(void) {
         float *ref_di = (float *)calloc(n + 1, sizeof(float));
         float *ref_rgba = (float *)calloc(n * 4 + 4, sizeof(float));
 
-        mw_cinema_encode_srgb_f32_tier(ref_srgb, n, src, n, MW_CINEMA_TIER_SCALAR);
-        mw_cinema_grade_vig_srgb_f32_tier(ref_grade, n, src, n, glow, n, gain, n, MW_CINEMA_TIER_SCALAR);
-        mw_cinema_grain_dither_row_f32_tier(ref_gr, n, ref_di, n, 11u, 22u, 33u, 44u, 55u, 66u, MW_CINEMA_TIER_SCALAR);
-        mw_cinema_load_bgra_srgb_f32_tier(ref_rgba, n * 4, bgra, n, lut, 256, MW_CINEMA_TIER_SCALAR);
+        mw_cinema_encode_srgb_f32_tier(ref_srgb, n, src, n, MW_CINEMA_TIER_BASE);
+        mw_cinema_grade_vig_srgb_f32_tier(ref_grade, n, src, n, glow, n, gain, n, MW_CINEMA_TIER_BASE);
+        mw_cinema_grain_dither_row_f32_tier(ref_gr, n, ref_di, n, 11u, 22u, 33u, 44u, 55u, 66u, MW_CINEMA_TIER_BASE);
+        mw_cinema_load_bgra_srgb_f32_tier(ref_rgba, n * 4, bgra, n, lut, 256, MW_CINEMA_TIER_BASE);
 
         for (size_t ti = 0; ti < 4; ++ti) {
             uint32_t t = tiers[ti];
+            float tol = t == MW_CINEMA_TIER_SCALAR ? 1e-6f : 0.0f;
             mw_cinema_encode_srgb_f32_tier(dst, n, src, n, t);
-            check_close("encode_srgb", dst, ref_srgb, n, 1e-6f);
+            check_close("encode_srgb", dst, ref_srgb, n, tol);
 
             mw_cinema_grade_vig_srgb_f32_tier(dst, n, src, n, glow, n, gain, n, t);
-            check_close("grade_vig_srgb", dst, ref_grade, n, 1e-6f);
+            check_close("grade_vig_srgb", dst, ref_grade, n, tol);
 
             mw_cinema_grain_dither_row_f32_tier(gr, n, di, n, 11u, 22u, 33u, 44u, 55u, 66u, t);
-            check_close("grain", gr, ref_gr, n, 1e-6f);
-            check_close("dith", di, ref_di, n, 1e-6f);
+            check_close("grain", gr, ref_gr, n, tol);
+            check_close("dith", di, ref_di, n, 0.0f);
 
             mw_cinema_load_bgra_srgb_f32_tier(rgba, n * 4, bgra, n, lut, 256, t);
             check_close("load_bgra", rgba, ref_rgba, n * 4, 0.0f);

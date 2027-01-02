@@ -4,12 +4,25 @@ priv fn abs_f32(x: f32) -> f32 {
     if x < 0.0f32 { 0.0f32 - x } else { x }
 }
 
-priv fn assert_close_vec(a: [f32], b: [f32], tol: f32) {
+priv fn assert_exact_vec(a: [f32], b: [f32]) {
     assert a.len() == b.len()
     let i: u64 = 0
     while i < a.len() {
-        assert abs_f32(a[i] - b[i]) <= tol
+        assert std.f32.to_bits(a[i]) == std.f32.to_bits(b[i])
         i += 1
+    }
+}
+
+// MALLOW_CPU_TIER=scalar selects the separate C fallback in vendor/api.c.
+// Its multiply and add can round separately.
+priv fn assert_auto_vec(a: [f32], b: [f32], tier: u32) {
+    if tier == TIER_SCALAR {
+        assert a.len() == b.len()
+        for i in 0u64..a.len() {
+            assert abs_f32(a[i] - b[i]) <= 1e-6f32
+        }
+    } else {
+        assert_exact_vec(a, b)
     }
 }
 
@@ -41,9 +54,16 @@ priv fn run_load(mut dst: [f32], src: [u32], lut: [f32]) needs { Cinema } {
 }
 
 test "Cinema sRGB encode and fused grade_vig_srgb agree across Scalar, Base, AVX2, AVX-512, Auto" {
-    let sizes: Vec<u64> = [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129, 257]
+    let tier = provide { Cinema.Auto } { Cinema.active_tier() }
+    let sizes: Vec<u64> = [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129, 257, 1920]
     for n in sizes {
         let src = make_f32(n, 1.2f32, -0.1f32)
+        // A separately rounded product moves this channel from code 111 to 112.
+        // Put it in both a full vector and the tail.
+        if n > 0 {
+            src[0] = 168287.0f32 / 1048576.0f32
+            src[n - 1] = src[0]
+        }
         let glow = make_f32(n, 0.25f32, 0.0f32)
         let gain = make_f32(n, 0.5f32, 0.5f32)
         let zeros = Vec.with_capacity(n)
@@ -61,10 +81,11 @@ test "Cinema sRGB encode and fused grade_vig_srgb agree across Scalar, Base, AVX
         provide { Cinema.Avx512 } { run_srgb(mut s_a5, src) }
         provide { Cinema.Auto } { run_srgb(mut s_au, src) }
 
-        assert_close_vec(s_ba, s_sc, 1e-6f32)
-        assert_close_vec(s_a2, s_sc, 1e-6f32)
-        assert_close_vec(s_a5, s_sc, 1e-6f32)
-        assert_close_vec(s_au, s_sc, 1e-6f32)
+        if n > 0 { assert std.f32.to_bits(s_sc[0]) == 0x3edfdfdfu32 }
+        assert_exact_vec(s_ba, s_sc)
+        assert_exact_vec(s_a2, s_sc)
+        assert_exact_vec(s_a5, s_sc)
+        assert_auto_vec(s_au, s_sc, tier)
 
         let g_sc = zeros.clone()
         let g_ba = zeros.clone()
@@ -77,15 +98,16 @@ test "Cinema sRGB encode and fused grade_vig_srgb agree across Scalar, Base, AVX
         provide { Cinema.Avx512 } { run_grade(mut g_a5, src, glow, gain) }
         provide { Cinema.Auto } { run_grade(mut g_au, src, glow, gain) }
 
-        assert_close_vec(g_ba, g_sc, 1e-6f32)
-        assert_close_vec(g_a2, g_sc, 1e-6f32)
-        assert_close_vec(g_a5, g_sc, 1e-6f32)
-        assert_close_vec(g_au, g_sc, 1e-6f32)
+        assert_exact_vec(g_ba, g_sc)
+        assert_exact_vec(g_a2, g_sc)
+        assert_exact_vec(g_a5, g_sc)
+        assert_auto_vec(g_au, g_sc, tier)
     }
 }
 
 test "Cinema grain_dither_row and load_bgra_srgb agree across all tiers" {
-    let sizes: Vec<u64> = [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65]
+    let tier = provide { Cinema.Auto } { Cinema.active_tier() }
+    let sizes: Vec<u64> = [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 1920]
     let lut = make_f32(256, 1.0f32, 0.0f32)
     for n in sizes {
         let zeros = Vec.with_capacity(n)
@@ -109,14 +131,14 @@ test "Cinema grain_dither_row and load_bgra_srgb agree across all tiers" {
         provide { Cinema.Avx512 } { run_grain(mut g_a5, mut d_a5, 101u32, 202u32, 303u32, 404u32, 505u32, 606u32) }
         provide { Cinema.Auto } { run_grain(mut g_au, mut d_au, 101u32, 202u32, 303u32, 404u32, 505u32, 606u32) }
 
-        assert_close_vec(g_ba, g_sc, 1e-6f32)
-        assert_close_vec(g_a2, g_sc, 1e-6f32)
-        assert_close_vec(g_a5, g_sc, 1e-6f32)
-        assert_close_vec(g_au, g_sc, 1e-6f32)
-        assert_close_vec(d_ba, d_sc, 1e-6f32)
-        assert_close_vec(d_a2, d_sc, 1e-6f32)
-        assert_close_vec(d_a5, d_sc, 1e-6f32)
-        assert_close_vec(d_au, d_sc, 1e-6f32)
+        assert_exact_vec(g_ba, g_sc)
+        assert_exact_vec(g_a2, g_sc)
+        assert_exact_vec(g_a5, g_sc)
+        assert_auto_vec(g_au, g_sc, tier)
+        assert_exact_vec(d_ba, d_sc)
+        assert_exact_vec(d_a2, d_sc)
+        assert_exact_vec(d_a5, d_sc)
+        assert_exact_vec(d_au, d_sc)
 
         let bgra: Vec<u32> = Vec.with_capacity(n)
         let j: u64 = 0
@@ -138,10 +160,10 @@ test "Cinema grain_dither_row and load_bgra_srgb agree across all tiers" {
         provide { Cinema.Avx512 } { run_load(mut l_a5, bgra, lut) }
         provide { Cinema.Auto } { run_load(mut l_au, bgra, lut) }
 
-        assert_close_vec(l_ba, l_sc, 0.0f32)
-        assert_close_vec(l_a2, l_sc, 0.0f32)
-        assert_close_vec(l_a5, l_sc, 0.0f32)
-        assert_close_vec(l_au, l_sc, 0.0f32)
+        assert_exact_vec(l_ba, l_sc)
+        assert_exact_vec(l_a2, l_sc)
+        assert_exact_vec(l_a5, l_sc)
+        assert_exact_vec(l_au, l_sc)
     }
 }
 

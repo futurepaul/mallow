@@ -1,56 +1,36 @@
-# Mallow Wishlist
+# Mallow wishlist
 
-Ideas we want to prove or build once we know how to make them 100% honest, sound, and simple. Anything that only *looks* safe stays out of the compiler until we can do it for real.
+The next step for each proof is a program we can accept, a bad rewrite we can reject, or an assumption we can remove. The [verification ledger](docs/verification.md) records the guarantees you can use today.
 
-## Sandboxing & Untrusted Guest Execution
+## Shipped
 
-- **Verified fuel / deterministic preemption on back-edges (CPU DoS containment).** *(Shipped!)*
-  `bounded(fuel)` on x86-64 with Lean `bounded_fuel_terminates` / `bounded_export_terminates`. Future: extend to ARM64 and Wasm32.
-- **Hermetic guest policy (`no-globals`, `no-externs`, `no-io`).** *(Shipped!)*
-  `--hermetic` enforced in CLI and Lean (`hermetic_policy_sound`).
-- **Spectre-v1 mask/fence hardening mode (low priority, high demo value).**
-  A guest SFI policy where Lean requires every untrusted-offset load to be either power-of-two bit-masked (`idx & mask`, which speculative execution cannot bypass) or guarded by `lfence`.
-- **Standalone object-certificate caching (`--emit-cert` + `verify --cert`).** *(Shipped!)*
-- **Zero-`PROT_EXEC` pre-mapped slot mode in `pkg/jit` + intra-`.text` PC32 call resolution.** *(Shipped!)*
-  [`pkg/jit`](pkg/jit/README.md) now ships `build_zero_exec_filter` + pre-mapped read-only RX slots + `verify_elf_bytes` + live multi-proc zero-relocation guests (`call_private.mlw`). Future: in-process Blood-to-bytes compiler library API without spawning the CLI.
+- **Fuel across calls.** [`bounded(fuel)`](docs/verification.md#bounded-and-hermetic-guests) proves termination across non-recursive internal calls on x86-64, ARM64 and Wasm32. Each loop iteration spends one unit. Exhaustion returns zero.
+- **Guest isolation.** x86-64 has `--hermetic`, saved certificates (`--emit-cert` and `verify --cert`) and [a Linux JIT](pkg/jit/README.md) with pre-mapped executable slots, a seccomp filter that denies new executable mappings, and checked publication of multi-procedure guests.
+- **Invariant inference in Lean.** x86-64 joined ARM64, Wasm32 and PTX. [The x86 proposer](lean/MallowCert/X86/Infer.lean) replaced 2,117 lines of duplicate analysis in [`lean_cert.blood`](compiler/src/emit/lean_cert.blood). Blood still writes the wire format. The checker validates each proposed invariant.
+- **One translation validator.** [`Core/CfgTv.lean`](lean/MallowCert/Core/CfgTv.lean) replaced the straight-line `Tv.lean` path. It compares scalar control flow, addresses and values across loops, calls and spills on x86-64, ARM64 and Wasm32. Use `--require-tv-all` to reject skips. The [audit ratchet](lean/ratchet.txt) holds `bv_decide` use at zero.
+- **Functional proofs against a spec.** [`MallowCert.Spec`](lean/MallowCert/Spec.lean) and `mallow export-lean` connect eligible x86-64 ELF bytes to a Lean trace. [Three complete proofs](examples/lean_spec_demo/README.md#what-the-theorem-says) cover HTML classification, 256-bit addition and pixel blending. `diff-lean` helps find counterexamples before proving a rewrite.
+- **Constant-time checks.** [`Core/ConstTime.lean`](lean/MallowCert/Core/ConstTime.lean) proves that changing `secret` inputs preserves branch, address and division-operand traces for eligible x86-64 and ARM64 procedures. The model covers architectural execution.
+- **GPU race checking.** [All four formats](docs/verification.md#write-and-read-write-races) share checks for global write/write and read/write conflicts and for shared-memory hazards between barriers. PTX supports static grid proofs and checking a concrete launch.
 
-## Formal Verification & Equivalence
+## Proofs and sandboxing
 
-- **Lean spec → fearless assembly ("bumper cars") workflow.** *(In progress in Wave 7!)*
-  Connect external extensional Lean 4 specifications (e.g. `vjeux/lean-web`, TLS, crypto primitives, `zlib`) directly to hand-tuned Mallow assembly via `MallowCert.Spec` + `Tv.lean` + `mallow export-lean` without forcing sub-optimal micro-architecture (see [Principle 9](docs/principles.md)).
-- **Lean-verified constant-time cryptography (`Core/ConstTime.lean`) + hardware AES/CLMUL/SHA-256.** *(In progress in Wave 7!)*
-  Machine-code noninterference proving confidential parameters never reach branch conditions, memory addresses, or variable-time instructions (`div`/`idiv`), paired with safe hardware AES, carry-less multiply, and SHA-256 on x86-64 and ARM64.
-- **Real strangler-fig equivalence for looped / SIMD / buffer rewrites.**
-  Extend `Tv.lean` beyond scalar/struct/LUT procedures to loops (via invariant/lockstep bisimulation), SIMD vector semantics, and floating point, plus a structured property/differential harness.
-- **Lean-inferred certificates (`Certify.lean` replacing `lean_cert.blood`).**
-  Today `compiler/src/emit/lean_cert.blood` (~2,400 LOC) re-implements Lean's abstract interpreter by hand so Blood can emit certificate hints. Running fixpoint inference directly inside Lean on the decoded machine code would eliminate certificate-vs-checker drift forever (Audit PR 17). Needs a compile-time benchmark prototype first.
-- **Lean-specified policy extraction.**
-  Unify policy extraction into one `SourcePolicy` (done), then formalize the source-to-policy contract in Lean so even the policy boundary shrinks.
-- **Reproducible silicon differential harness.**
-  Restore an automated hardware-vs-`Machine.lean` differential fuzzer (`diff-exec`) across x86-64, ARM64, Wasm32, and PTX so machine-model assumptions are continuously cross-checked against real silicon.
+- **SIMD and floating-point results.** Give CFG-TV lane operations, shuffles, masks, rounding and fused operations precise semantics. Start with a packed byte add whose proof rejects subtraction even when every address is safe.
+- **More procedures and targets.** Cover local storage, views and runtime guards in CFG-TV. Prove disjoint sub-slice capabilities at calls. Extend the x86-64 trace export to ARM64 and Wasm32.
+- **A smaller trusted front end.** Prove that the shared source policy faithfully captures the source contracts. Compare the machine models with reproducible instruction traces from hardware.
+- **Spectre-v1 hardening.** Define a speculative execution model for software fault isolation, then check the masks or fences needed before loads through untrusted offsets.
+- **In-process guests.** Let a Blood host compile a guest to verified bytes without spawning the CLI.
 
-## GPU, VRAM & Cross-Target Compute
+## GPU and portable compute
 
-- **Async pipelined shared memory (`cp.async` + `commit_group`/`wait_group`).**
-  Prove race freedom for double-buffered transfers from VRAM to SRAM.
-- **Write-race checks for SPIR-V, Metal, and WGSL + scalar params on portable GPU kernels.**
-  Extend `Ptx/RaceFree.lean`'s static write-disjointness prover to SPIR-V/Metal/WGSL and support scalar kernel arguments beyond buffers.
-- **Indirect GPU dispatch & multi-dispatch command graphs.**
-  Launch preconditions that work when the workgroup count is read from a GPU buffer (e.g., tree-level layout or tile binning without a CPU round-trip per level), plus checked barriers across chained dispatches.
-- **Certified GPU library primitives.**
-  Verified prefix sum (scan), stream compaction, radix sort, and worklist binning kernels built on `buffer<Layout>` + `buffer<u32>` atomics.
+- **Asynchronous copies.** Model PTX `cp.async`, `commit_group` and `wait_group`. Prove that a double-buffered kernel waits for each tile before reading it and finishes all reads before reuse.
+- **Indirect dispatch.** Check launch dimensions read from GPU buffers and the barriers between dependent dispatches. Support scalar parameters alongside buffers on portable GPU targets.
+- **Library kernels.** Ship certified prefix sums, stream compaction, radix sort and worklist binning with explicit launch contracts.
+- **Wasm32 SIMD.** Add `v128` instructions, encodings and checks for browser workloads such as rasterization and tokenization.
 
-## Language & Ergonomics
+## Language and compiler
 
-- **Wasm32 SIMD (`v128`).**
-  Lean-certified 128-bit WebAssembly SIMD for browser-in-the-browser rasterization, tokenization, and style matching.
-- **Large-proc & AOT ergonomics (`v128` spilling, labelled `break`, dense `match` jump tables, bounded recursion).**
-  Support >16 live `v128` registers via spilling, multi-level loop exits without boolean flags, jump-table lowering for dense `u32` `match`, and `depth × frame` bounded recursion certificates (from `mallow-browser`'s Wasm AOT tier).
-- **`--emit asm` as an explicit uncertified listing.**
-  Once `mallow pack` ships Lean-checked `.o`/`.a` archives everywhere, remove `--emit gas` from production builds and keep `--emit asm` purely for human/agent inspection (clearly labelled uncertified).
-- **Source-mapped Lean rejection diagnostics.**
-  Carry source spans per `MachInsn` so if Lean ever rejects a compiler-emitted object, the diagnostic points directly to the `.mlw` line, buffer name, and missing bound—and explicitly flags frontend-accepts/Lean-rejects mismatches as compiler bugs.
-- **Direct OS / proactor ergonomics (`io_uring` / `kqueue`) without C shims.**
-  Prove that host-managed buffer hand-offs respect the lifetime of each outstanding I/O operation.
-- **Clean split of `emit/x86.blood` monolith.**
-  Split the 5,000-line x86 backend along its numbered passes (`x86_select`, `x86_live`, `x86_alloc`, `x86_frame`) with byte-identical output (Audit PR 16).
+- Split [`emit/x86.blood`](compiler/src/emit/x86.blood) by pass and compare the emitted bytes across the corpus.
+- Map Lean rejections to the source instruction, the buffer and the missing bound. Make front-end and checker disagreements easy to reproduce.
+- Add vector spilling, labelled loop exits, dense integer jump tables and a bound on total stack use for depth-limited recursion.
+- Retire production uses of `--emit gas` in favor of certified objects and archives. Keep `--emit asm` as an explicitly uncertified listing.
+- Check buffer lifetimes across outstanding `io_uring` and `kqueue` operations.

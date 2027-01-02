@@ -10,13 +10,14 @@ priv fn scalar_encode_srgb_one(x: f32) -> f32 {
         return c * 12.92f32
     }
     let s = std.f32.sqrt(std.f32.sqrt(c))
-    let p = -0.0719658426f32 * s + 0.376334839f32
-    p = p * s - 0.865389785f32
-    p = p * s + 1.17733616f32
-    p = p * s - 1.13820809f32
-    p = p * s + 1.45586885f32
-    p = p * s + 0.124537033f32
-    p = p * s - 0.0585134138f32
+    // One f32 rounding per Horner step, as in the SIMD kernels.
+    let p = std.f32.fma(-0.0719658426f32, s, 0.376334839f32)
+    p = std.f32.fma(p, s, -0.865389785f32)
+    p = std.f32.fma(p, s, 1.17733616f32)
+    p = std.f32.fma(p, s, -1.13820809f32)
+    p = std.f32.fma(p, s, 1.45586885f32)
+    p = std.f32.fma(p, s, 0.124537033f32)
+    p = std.f32.fma(p, s, -0.0585134138f32)
     if p > 0.0f32 {
         if p < 1.0f32 { p } else { 1.0f32 }
     } else {
@@ -60,9 +61,10 @@ pub layer Scalar: mallow_cinema.Cinema {
         while i < n {
             let x = i.to_u32()
             let fine = scalar_noise_row(x, hy_a0) + scalar_noise_row(x, hy_a1) - 1.0f32
-            let clump = (scalar_noise_row(x, hy_b0) + scalar_noise_row(x.wrapping_add(1u32), hy_b0))
-                + (scalar_noise_row(x, hy_b1) + scalar_noise_row(x.wrapping_add(1u32), hy_b1))
-            dst_grain[i] = fine * 0.75f32 + (clump * 0.5f32 - 1.0f32) * 1.05f32
+            let next = x.wrapping_add(1u32)
+            let clump = scalar_noise_row(x, hy_b0) + scalar_noise_row(next, hy_b0)
+                + scalar_noise_row(x, hy_b1) + scalar_noise_row(next, hy_b1)
+            dst_grain[i] = std.f32.fma(clump * 0.5f32 - 1.0f32, 1.05f32, fine * 0.75f32)
             dst_dith[i] = (scalar_noise_row(x, hy_d0) - scalar_noise_row(x, hy_d1)) * 0.00392156862745098f32
             i += 1
         }

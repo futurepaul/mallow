@@ -106,6 +106,7 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind
     pub text: str
+    pub raw_bytes: Vec<u8> = []
     pub span: mallow.diag.Span
 }
 
@@ -221,13 +222,18 @@ pub fn lex(src: str) -> LexResult {
                         buf.push_byte('\\')
                     } else if esc == '"' {
                         buf.push_byte('"')
-                    } else if esc == 'x' && pos + 1 < n {
-                        let hi = hex_val(bytes[pos])
-                        let lo = hex_val(bytes[pos + 1])
-                        if hi < 16 && lo < 16 {
-                            buf.push_byte(hi * 16 + lo)
-                            pos += 2
-                            col += 2
+                    } else if esc == 'x' {
+                        if pos + 1 < n {
+                            let hi = hex_val(bytes[pos])
+                            let lo = hex_val(bytes[pos + 1])
+                            if hi < 16 && lo < 16 {
+                                buf.push_byte(hi * 16 + lo)
+                                pos += 2
+                                col += 2
+                            } else {
+                                let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+                                diags.push(mallow.diag.Diag.at("E0101", sp, "invalid hex escape in string literal"))
+                            }
                         } else {
                             let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
                             diags.push(mallow.diag.Diag.at("E0101", sp, "invalid hex escape in string literal"))
@@ -246,7 +252,8 @@ pub fn lex(src: str) -> LexResult {
                 diags.push(mallow.diag.Diag.at("E0101", sp, "unterminated string literal"))
             }
             let s = std.text.from_utf8_lossy(buf.view_of())
-            tokens.push(Token { kind: .StrLit, text: s, span: sp })
+            let raw_bytes = std.bytes.Bytes.into_vec(move buf)
+            tokens.push(Token { kind: .StrLit, text: s, raw_bytes, span: sp })
             continue
         }
 

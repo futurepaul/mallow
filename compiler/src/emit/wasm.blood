@@ -166,44 +166,81 @@ priv fn wasm_link(modules: Vec<mallow.ir.IrModule>) -> Result<WasmLink, str> {
     .Ok(WasmLink { funcs, calls, data: [], data_ids: [] })
 }
 
-// Every module keeps its own globals, so equal ids or names never merge
-// writable state. Identical constant tables copied by `import` are shared.
+priv struct WasmPlannedData {
+    global: u64
+    size: u32
+    align: u32
+    writable: bool
+    bytes: Vec<u8>
+}
+
+// Every module keeps its own writable globals, so equal ids or names never merge
+// mutable state. Live immutable `rodata` tables with identical bytes merge with
+// `max(align)` across both single- and multi-module builds; dead private `rodata`
+// is eliminated.
 priv fn wasm_place_data(modules: Vec<mallow.ir.IrModule>, source: mallow.verify.SourcePolicy, mut link: WasmLink) -> Result<u32, str> {
     let used: Vec<Set<u32>> = Vec.filled(modules.len(), Set.new())
     for f in link.funcs {
         for gid in source.procs[source.modules[f.module].procs + f.index].globals { let _ = used[f.module].insert(gid) }
     }
-    let cursor: u32 = 1024
+    let planned: Vec<WasmPlannedData> = []
+    let by_hash: Map<u64, Vec<u64>> = Map.new()
     for mi in 0..modules.len() {
         let ids: Map<u32, u64> = Map.new()
         for gi in 0..modules[mi].index.globals.len() {
             let g = modules[mi].index.globals[gi]
-            if mi > 0 && !used[mi].contains(g.id) { continue }
+            if modules.len() > 1 && !used[mi].contains(g.id) && !(mi == 0 && (g.is_mut || g.is_export)) { continue }
             let al = if g.align < 16 { 16u32 } else { g.align }
-            if mi > 0 && !g.is_mut && !g.bytes.is_empty() {
+            if !g.is_mut {
+                let h = mallow.verify.rodata_content_hash(g.bytes)
+                let bucket = by_hash.get_cloned(h) ?? []
                 let shared: Option<u64> = .None
-                for k in 0..link.data.len() {
-                    let d = link.data[k]
-                    if !d.writable && d.size == g.total_bytes && d.addr % al == 0 && d.bytes == g.bytes {
+                for k in bucket {
+                    let d = planned[k]
+                    if d.size == g.total_bytes && d.bytes == g.bytes {
+                        if al > planned[k].align { planned[k].align = al }
                         shared = .Some(k)
                         break
                     }
                 }
                 if shared is .Some(k) { ids.insert(g.id, k); continue }
+                let slot = planned.len()
+                planned.push(WasmPlannedData {
+                    global: source.modules[mi].globals + gi
+                    size: g.total_bytes
+                    align: al
+                    writable: false
+                    bytes: g.bytes.clone()
+                })
+                bucket.push(slot)
+                by_hash.insert(h, move bucket)
+                ids.insert(g.id, slot)
+                continue
             }
-            // Leave a page for the shadow stack and keep its top representable in i32.
-            let addr = mallow.ir.align_up_u32(cursor, al)
-            if addr < cursor || addr.to_u64() + g.total_bytes.to_u64() > 0xFFFE0000u64
-                || g.bytes.len() > g.total_bytes.to_u64() {
-                return .Err("wasm32 static data exceeds the linear memory layout")
-            }
-            ids.insert(g.id, link.data.len())
-            link.data.push(WasmData {
-                global: source.modules[mi].globals + gi, addr, size: g.total_bytes, writable: g.is_mut, bytes: g.bytes.clone()
+            let slot = planned.len()
+            planned.push(WasmPlannedData {
+                global: source.modules[mi].globals + gi
+                size: g.total_bytes
+                align: al
+                writable: true
+                bytes: g.bytes.clone()
             })
-            cursor = addr + g.total_bytes
+            ids.insert(g.id, slot)
         }
         link.data_ids.push(move ids)
+    }
+    let cursor: u32 = 1024
+    for d in planned {
+        // Leave a page for the shadow stack and keep its top representable in i32.
+        let addr = mallow.ir.align_up_u32(cursor, d.align)
+        if addr < cursor || addr.to_u64() + d.size.to_u64() > 0xFFFE0000u64
+            || d.bytes.len() > d.size.to_u64() {
+            return .Err("wasm32 static data exceeds the linear memory layout")
+        }
+        link.data.push(WasmData {
+            global: d.global, addr, size: d.size, writable: d.writable, bytes: d.bytes.clone()
+        })
+        cursor = addr + d.size
     }
     .Ok(cursor)
 }

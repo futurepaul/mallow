@@ -4756,10 +4756,11 @@ test "arm64 mixed unsafe readers reuse checked tables and keep unsafe-only data"
     }
 }
 
-test "arm64 table sharing requires the same declaration, alignment and bytes" {
+test "arm64 incremental arm_place shares identical immutable bytes only when alignment suffices and never merges mutable data" {
     let ir = policy_ir(.Arm64, """
         export rodata tab: [u32; 2] = [11, 22];
-        export proc read_tab() -> u32 { return tab[0]; }
+        global mut_tab: [u32; 2];
+        export proc read_tab() -> u32 { return tab[0] + mut_tab[0]; }
         """)
     ir.index.globals[0].origin = "table.mlw"
     let modules: Vec<mallow.ir.IrModule> = Vec.filled(5, ir)
@@ -4771,7 +4772,206 @@ test "arm64 table sharing requires the same declaration, alignment and bytes" {
     let defs: Vec<ElfSymbol> = []
     for mi in 0..modules.len() {
         let dest = arm_place(mut obj, mut defs, modules, mi, 0)?
-        assert dest == arm_name(if mi == 4 { 0u64 } else { mi }, "tab")
+        // mi=1 (other.mlw, same align & bytes) and mi=4 share with mi=0;
+        // mi=2 needs higher alignment (64 > 16) so incremental arm_place allocates a fresh slot;
+        // mi=3 has different bytes.
+        let want = if mi == 1 || mi == 4 { "tab" } else { arm_name(mi, "tab") }
+        assert dest == want
+        // Mutable globals never share.
+        let mdest = arm_place(mut obj, mut defs, modules, mi, 1)?
+        assert mdest == arm_name(mi, "mut_tab")
     }
-    assert defs.len() == 4 && defs[0].exported
+    assert defs.filter({ d => d.section == 2 }).len() == 3 && defs[0].exported
+    assert defs.filter({ d => d.section == 3 }).len() == 5
+}
+
+test "arm64 ELF and Mach-O emit and execute exact 0x00..0xFF raw byte escapes in rodata" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_raw_bytes_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let hex = "0123456789abcdef"
+        let all_esc = ""
+        let want_all: Vec<u8> = []
+        for i in 0u64..256 {
+            all_esc.push("\\x")
+            let hi = i >> 4
+            let lo = i & 15
+            all_esc.push(hex[hi..(hi + 1)])
+            all_esc.push(hex[lo..(lo + 1)])
+            want_all.push(i.to_u8())
+        }
+        let src = """
+            target arm64;
+            rodata tbl: bytes = "$all_esc";
+            rodata five = "\\x00\\x7f\\x80\\xfe\\xff";
+            export proc read_tbl(i: u64) -> u8 { if i < 256 { return tbl[i]; } return 0; }
+            export proc read_five(i: u64) -> u8 { if i < 5 { return five[i]; } return 0; }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert c.diags.is_empty()
+        let want_five: Vec<u8> = [0x00, 0x7f, 0x80, 0xfe, 0xff]
+        assert c.ir.index.globals[0].bytes == want_all
+        assert c.ir.index.globals[1].bytes == want_five
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let part = arm_link([c.ir.clone()], fmt, [])?
+            assert part.obj.ro.view_of()[0..256] == want_all.view_of()
+            assert part.obj.ro.view_of()[256..261] == want_five.view_of()
+            arm_finish(mut part.obj, part.defs)?
+            let bytes = arm_image(part.obj, fmt)?
+            check_arm64_artifact(part.policy, arm_certificate(part.obj)?, bytes, part.obj.cfg)?
+            assert part.obj.cfg.checked_procs == 2 && part.obj.cfg.skipped_procs == 0
+            if fmt is .Elf64 { std.sys.Fs.write("$dir/raw.o", bytes)? }
+        }
+        std.sys.write_text("$dir/driver.c", """
+            #include <stdint.h>
+            extern uint8_t read_tbl(uint64_t i);
+            extern uint8_t read_five(uint64_t i);
+            void _start(void) {
+                uint64_t rc = 0;
+                for (uint64_t i = 0; i < 256; i++) {
+                    if (read_tbl(i) != (uint8_t)i) rc = 1;
+                }
+                const uint8_t five[5] = {0x00, 0x7f, 0x80, 0xfe, 0xff};
+                for (uint64_t i = 0; i < 5; i++) {
+                    if (read_five(i) != five[i]) rc = 2;
+                }
+                register uint64_t x0 __asm__("x0") = rc;
+                register uint64_t x8 __asm__("x8") = 93;
+                __asm__ volatile("svc #0" :: "r"(x0), "r"(x8) : "memory");
+                __builtin_unreachable();
+            }
+            """)?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c driver.c
+            set -- -m aarch64elf -static -o live driver.o raw.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static -cpu max live
+            """, "arm64-raw-bytes", dir.clone()]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
+    }
+}
+
+test "arm64 ELF and Mach-O diamond rodata dedup merges max align, prunes dead tables, keeps exports and mutable globals" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_rodata_dedup_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let big_elems = ""
+        for i in 0u64..4096 {
+            if i > 0 { big_elems.push(",") }
+            big_elems.push("${(i * 37 + 13) & 255}")
+        }
+        let d_src = """
+            target arm64;
+            rodata big: [u8; 4096] = [$big_elems];
+            rodata unused_big: [u8; 4096] = [$big_elems];
+            global counter: [u32; 1];
+            """
+        let b_src = """
+            target arm64;
+            import "d.mlw";
+            rodata twin_lo: [u8; 4096] align(16) = [$big_elems];
+            export proc from_b(i: u32) -> u32 {
+                counter[0] = counter[0] + 1;
+                if i < 4096 { return u32(big[i]) + u32(twin_lo[i]) + counter[0]; }
+                return counter[0];
+            }
+            """
+        let c_src = """
+            target arm64;
+            import "d.mlw";
+            rodata twin_hi: [u8; 4096] align(64) = [$big_elems];
+            export proc from_c(i: u32) -> u32 {
+                counter[0] = counter[0] + 10;
+                if i < 4096 { return u32(big[i]) + u32(twin_hi[i]) + counter[0]; }
+                return counter[0];
+            }
+            """
+        let a_src = """
+            target arm64;
+            import "b.mlw";
+            import "c.mlw";
+            export proc run(i: u32) -> u32 { return from_b(i) + from_c(i); }
+            """
+        let ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "a.mlw", src: a_src },
+            mallow.verify.WorkspaceSource { path: "b.mlw", src: b_src },
+            mallow.verify.WorkspaceSource { path: "c.mlw", src: c_src },
+            mallow.verify.WorkspaceSource { path: "d.mlw", src: d_src },
+        ], .Some(.Arm64))
+        assert ws.diags.is_empty()
+        let modules = mallow.verify.link_order(ws.modules, 0)
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let part = arm_link(modules, fmt, [])?
+            let ro_syms = part.defs.filter { s => s.section == 2 }
+            let bss_syms = part.defs.filter { s => s.section == 3 }
+            assert ro_syms.len() == 1 && part.obj.ro.len() == 4096
+            assert part.obj.ro_align == 64 && ro_syms[0].value % 64 == 0
+            // Distinct mutable counters (root + b + c) -> never merged!
+            assert bss_syms.len() == 3 && part.obj.bss == 12
+            arm_finish(mut part.obj, part.defs)?
+            assert part.obj.cfg.skipped_procs == 0
+            let bytes = arm_image(part.obj, fmt)?
+            check_arm64_artifact(part.policy, arm_certificate(part.obj)?, bytes, part.obj.cfg)?
+            if fmt is .Elf64 { std.sys.Fs.write("$dir/diamond.o", bytes)? }
+        }
+        std.sys.write_text("$dir/driver.c", """
+            #include <stdint.h>
+            extern uint32_t run(uint32_t i);
+            void _start(void) {
+                uint64_t rc = 0;
+                uint32_t e0 = ((0u * 37u + 13u) & 255u);
+                uint32_t e99 = ((99u * 37u + 13u) & 255u);
+                if (run(0) != 4u * e0 + 11u) rc = 1;
+                if (run(99) != 4u * e99 + 22u) rc = 2;
+                register uint64_t x0 __asm__("x0") = rc;
+                register uint64_t x8 __asm__("x8") = 93;
+                __asm__ volatile("svc #0" :: "r"(x0), "r"(x8) : "memory");
+                __builtin_unreachable();
+            }
+            """)?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c driver.c
+            set -- -m aarch64elf -static -o live driver.o diamond.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static -cpu max live
+            """, "arm64-rodata-dedup", dir.clone()]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
+
+        // Verify unreferenced imported rodata yields 0 bytes in .rodata, and private+export merges into export with max(align).
+        let dead_ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "a.mlw", src: "target arm64; import \"d.mlw\"; export proc only_k() -> u32 { return K; }" },
+            mallow.verify.WorkspaceSource { path: "d.mlw", src: "target arm64; const K = 7; rodata dead: [u8; 4096] = [$big_elems];" },
+        ], .Some(.Arm64))
+        assert dead_ws.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let part = arm_link(mallow.verify.link_order(dead_ws.modules, 0), fmt, [])?
+            assert part.obj.ro.len() == 0
+            arm_finish(mut part.obj, part.defs)?
+            check_arm64_artifact(part.policy, arm_certificate(part.obj)?, arm_image(part.obj, fmt)?, part.obj.cfg)?
+        }
+        let pub_ir = policy_ir(.Arm64, """
+            rodata priv_a: [u8; 16] align(64) = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+            export rodata pub_b: [u8; 16] align(16) = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+            rodata dead_c: [u8; 16] = [9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9];
+            export proc get(i: u32) -> u8 { if i < 16 { return priv_a[i] + pub_b[i]; } return 0; }
+            """)
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let part = arm_link([pub_ir.clone()], fmt, [])?
+            let ro_syms = part.defs.filter { s => s.section == 2 }
+            assert ro_syms.len() == 1 && ro_syms[0].name == "pub_b" && ro_syms[0].exported
+            assert part.obj.ro.len() == 16 && part.obj.ro_align == 64
+            arm_finish(mut part.obj, part.defs)?
+            check_arm64_artifact(part.policy, arm_certificate(part.obj)?, arm_image(part.obj, fmt)?, part.obj.cfg)?
+        }
+    }
 }

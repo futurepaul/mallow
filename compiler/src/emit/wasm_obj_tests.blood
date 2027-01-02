@@ -733,7 +733,9 @@ test "source policy bytes for linked Wasm and x86 modules equal the former extra
         assert source.modules.len() == 2 && source.modules[1].globals == 4 && source.globals.len() == 6
         if target is .Wasm32 {
             let .Ok(a) = emit_wasm_linked(modules) else { assert false; return }
-            assert wire_digest(a.policy, 0) == "113:9456365919957934646"
+            // Root's unused imported `dt` is pruned and `dep`'s `dt` shares `rt` (1 data segment, 19 B smaller than pre-dedup 113 B).
+            assert decode_wasm_summary(a.wasm).data_count == 1
+            assert wire_digest(a.policy, 0) == "94:12285844562328429529"
         } else {
             assert wire_digest(mallow.verify.encode_x86_policy(source), 12) == "290:17980064734790601573"
             assert wire_digest(mallow.verify.public_policy_wire(modules[1]), 12) == "130:18064352478584597850"
@@ -922,5 +924,140 @@ test "wasm32 requires rejects repinned inverted comparison and return in place o
             catch (e) { if (!(e instanceof WebAssembly.RuntimeError) || !/unreachable/.test(e.message)) throw e; }
             """, path]
         let _ = std.sys.Process.run(node)?
+    }
+}
+
+test "wasm32 emits, certifies, and executes exact 0x00..0xFF raw byte escapes in rodata" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let hex = "0123456789abcdef"
+        let all_esc = ""
+        let want_all: Vec<u8> = []
+        for i in 0u64..256 {
+            all_esc.push("\\x")
+            let hi = i >> 4
+            let lo = i & 15
+            all_esc.push(hex[hi..(hi + 1)])
+            all_esc.push(hex[lo..(lo + 1)])
+            want_all.push(i.to_u8())
+        }
+        let src = """
+            target wasm32;
+            rodata tbl: bytes = "$all_esc";
+            rodata five = "\\x00\\x7f\\x80\\xfe\\xff";
+            export proc read_tbl(i: u32) -> u32 { if i < 256 { return u32(tbl[i]); } return 999; }
+            export proc read_five(i: u32) -> u32 { if i < 5 { return u32(five[i]); } return 999; }
+            """
+        let ir = link_module(src)
+        let want_five: Vec<u8> = [0x00, 0x7f, 0x80, 0xfe, 0xff]
+        assert ir.index.globals[0].bytes == want_all
+        assert ir.index.globals[1].bytes == want_five
+        let .Ok(a) = emit_wasm_artifact(ir) else { assert false; return }
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+        wasm_cfg_check("raw_bytes", a)
+        assert a.cfg.checked_procs == 2 && a.cfg.skipped_procs == 0
+        let tmp = std.r#test.TempDir.with_prefix("mw_wasm_raw_bytes_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/raw.wasm"
+        std.sys.Fs.write(path, a.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+            const {read_tbl, read_five} = new WebAssembly.Instance(mod).exports;
+            for (let i = 0; i < 256; i++) {
+              if (read_tbl(i) !== i) throw new Error("tbl mismatch at " + i + ": " + read_tbl(i));
+            }
+            const five = [0x00, 0x7f, 0x80, 0xfe, 0xff];
+            for (let i = 0; i < 5; i++) {
+              if (read_five(i) !== five[i]) throw new Error("five mismatch at " + i + ": " + read_five(i));
+            }
+            """, path]
+        let _ = std.sys.Process.run(node)?
+    }
+}
+
+test "wasm32 diamond rodata dedup merges max align, prunes dead tables, and keeps mutable globals independent" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let big_elems = ""
+        for i in 0u64..4096 {
+            if i > 0 { big_elems.push(",") }
+            big_elems.push("${(i * 37 + 13) & 255}")
+        }
+        let d_src = """
+            target wasm32;
+            rodata big: [u8; 4096] = [$big_elems];
+            rodata unused_big: [u8; 4096] = [$big_elems];
+            global counter: [u32; 1];
+            """
+        let b_src = """
+            target wasm32;
+            import "d.mlw";
+            // Put a 16-byte spacer first so the next 16-aligned table would land at 1040 (not 64-aligned)
+            // unless max(16, 64) alignment is computed before placement!
+            rodata spacer: [u8; 16] = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+            rodata twin_lo: [u8; 4096] align(16) = [$big_elems];
+            export proc from_b(i: u32) -> u32 {
+                counter[0] = counter[0] + 1;
+                if i < 4096 { return u32(spacer[0]) + u32(big[i]) + u32(twin_lo[i]) + counter[0]; }
+                return counter[0];
+            }
+            """
+        let c_src = """
+            target wasm32;
+            import "d.mlw";
+            rodata twin_hi: [u8; 4096] align(64) = [$big_elems];
+            export proc from_c(i: u32) -> u32 {
+                counter[0] = counter[0] + 10;
+                if i < 4096 { return u32(big[i]) + u32(twin_hi[i]) + counter[0]; }
+                return counter[0];
+            }
+            """
+        let a_src = """
+            target wasm32;
+            import "b.mlw";
+            import "c.mlw";
+            export proc run(i: u32) -> u32 { return from_b(i) + from_c(i); }
+            """
+        let ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "a.mlw", src: a_src },
+            mallow.verify.WorkspaceSource { path: "b.mlw", src: b_src },
+            mallow.verify.WorkspaceSource { path: "c.mlw", src: c_src },
+            mallow.verify.WorkspaceSource { path: "d.mlw", src: d_src },
+        ], .Some(.Wasm32))
+        assert ws.diags.is_empty()
+        let .Ok(a) = emit_wasm_linked(mallow.verify.link_order(ws.modules, 0)) else { assert false; return }
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+        wasm_cfg_check("diamond_dedup", a)
+        assert a.cfg.skipped_procs == 0
+        // Exactly 2 data segments: spacer (16 B) + single merged 4096 B table!
+        let summary = decode_wasm_summary(a.wasm)
+        assert summary.data_count == 2
+        assert a.wasm.len() < 8192
+
+        // Execute in V8 and verify exact bytes + independent mutable counters!
+        let tmp = std.r#test.TempDir.with_prefix("mw_wasm_dedup_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/diamond.wasm"
+        std.sys.Fs.write(path, a.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+            const {run} = new WebAssembly.Instance(mod).exports;
+            const e0 = (0 * 37 + 13) & 255;
+            const e99 = (99 * 37 + 13) & 255;
+            if (run(0) !== 1 + 4 * e0 + 11) throw new Error("call 1 mismatch: " + run(0));
+            if (run(99) !== 1 + 4 * e99 + 22) throw new Error("call 2 mismatch: " + run(99));
+            """, path]
+        let _ = std.sys.Process.run(node)?
+
+        // Unreferenced imported rodata produces 0 data segments!
+        let dead_ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "a.mlw", src: "target wasm32; import \"d.mlw\"; export proc only_k() -> u32 { return K; }" },
+            mallow.verify.WorkspaceSource { path: "d.mlw", src: "target wasm32; const K = 7; rodata dead: [u8; 4096] = [$big_elems];" },
+        ], .Some(.Wasm32))
+        assert dead_ws.diags.is_empty()
+        let .Ok(dead_a) = emit_wasm_linked(mallow.verify.link_order(dead_ws.modules, 0)) else { assert false; return }
+        assert mallow.verify.check_wasm_object_inproc(dead_a.policy, dead_a.cert, dead_a.wasm) is .Ok
+        wasm_cfg_check("dead_rodata", dead_a)
+        assert decode_wasm_summary(dead_a.wasm).data_count == 0
     }
 }

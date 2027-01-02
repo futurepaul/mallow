@@ -105,8 +105,39 @@ pub fn extract_source_policy(root: mallow.ir.IrModule) -> SourcePolicy {
     policy
 }
 
+/// Deterministic O(1) 64-bit FNV-1a fingerprint for bucketing immutable `rodata`
+/// tables before exact byte-for-byte comparison (`other.bytes == g.bytes`).
+/// Samples up to 64 bytes (head, middle, tail) plus length so megabyte LUTs
+/// bucket in constant time with zero soundness risk.
+@overflow(wrap)
+pub fn rodata_content_hash(bytes: Vec<u8>) -> u64 {
+    let n = bytes.len()
+    let h = 14695981039346656037u64 ^ n
+    if n <= 64 {
+        for b in bytes {
+            h = (h ^ b.to_u64()) * 1099511628211u64
+        }
+        return h
+    }
+    for i in 0u64..24 {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    let mid = n / 2 - 8
+    for i in mid..(mid + 16) {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    for i in (n - 24)..n {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
 /// Add a dependency whose bodies are linked into the root's artifact.
 pub fn SourcePolicy.link(mut policy: SourcePolicy, ir: mallow.ir.IrModule) {
+    policy.link_filtered(ir, .None)
+}
+
+priv fn SourcePolicy.link_filtered(mut policy: SourcePolicy, ir: mallow.ir.IrModule, kept: Option<Set<str>>) {
     let module = policy.modules.len()
     policy.modules.push(SourceModule { procs: policy.procs.len(), globals: policy.globals.len() })
     // Replay I/O transfers independently of the machine certificate.
@@ -115,8 +146,11 @@ pub fn SourcePolicy.link(mut policy: SourcePolicy, ir: mallow.ir.IrModule) {
         let report = verify_bodies(ir, VerifyConfig.default(), Map.new())
         for rep in report.procs { retained.insert(rep.name.clone(), rep.io_submitted_globals.clone()) }
     }
+    let called: Set<str> = Set.new()
     for pr in ir.procs {
+        if kept is .Some(allow) && !allow.contains(pr.name) { continue }
         let p = source_proc(ir.index, pr, module)
+        for callee in p.calls { let _ = called.insert(callee.clone()) }
         if retained.get_view(pr.name) is .Some(ids) {
             for g in ir.index.globals {
                 if ids.contains(g.id) { p.retained.push(g.id) }
@@ -125,7 +159,7 @@ pub fn SourcePolicy.link(mut policy: SourcePolicy, ir: mallow.ir.IrModule) {
         policy.procs.push(move p)
     }
     for sig in ir.index.procs {
-        if sig.is_extern && !(sig.kind is .Unsafe | .Gpu) {
+        if sig.is_extern && !(sig.kind is .Unsafe | .Gpu) && (kept.is_none() || module == 0 || called.contains(sig.name)) {
             policy.imports.push(SourceImport { name: sig.name.clone(), io: sig.kind is .Io })
         }
     }
@@ -343,14 +377,16 @@ priv fn x86_policy_wire(p: SourcePolicy, layout: Option<X86GlobalLayout>) -> Vec
     for g in p.globals {
         let rid = base + p.modules[g.module].globals.to_u32() + g.id
         if layout is .Some(l) && !l.emit.contains(rid) { continue }
+        let align = if layout is .Some(l) { l.aligns.get_cloned(rid) ?? g.align } else { g.align }
+        let exported = (!linked || g.module == 0) && g.exported
         out.push_u32_le(rid)
         out.push_u32_le(g.size)
         wire_flag(mut out, g.writable)
-        out.push_u32_le(g.align)
+        out.push_u32_le(align)
         out.push_u32_le(MWP1_NO_FIELDS)
-        wire_flag(mut out, g.exported)
+        wire_flag(mut out, exported)
         // Private names of different modules may be equal.
-        wire_name32(mut out, if g.exported || !linked { g.name.clone() } else { "m${g.module}.${g.name}" })
+        wire_name32(mut out, if exported || !linked { g.name.clone() } else { "m${g.module}.${g.name}" })
         for byte in g.bytes { out.push(byte) }
     }
     out
@@ -359,8 +395,9 @@ priv fn x86_policy_wire(p: SourcePolicy, layout: Option<X86GlobalLayout>) -> Vec
 // MWP1 extension v1. Preserve the legacy encoding byte-for-byte unless a
 // sandbox guarantee is requested. Names follow workspace_cert_code, including
 // private definitions. Only source IR and SysV placement determine the budget.
-priv fn x86_budgets(mut rows: Vec<(str, u8)>, ir: mallow.ir.IrModule, part: u64, linked: bool) {
+priv fn x86_budgets(mut rows: Vec<(str, u8)>, ir: mallow.ir.IrModule, part: u64, linked: bool, kept: Option<Set<str>> = .None) {
     for pr in ir.procs {
+        if kept is .Some(allow) && !allow.contains(pr.name) { continue }
         let .Some(index) = pr.fuel_reg() else { continue }
         let .Some(reg) = mallow.isa.sysv_arg_reg(index) else { continue }
         let name = if linked && !pr.is_export { "m$part.${pr.name}" } else { pr.name.clone() }
@@ -943,46 +980,116 @@ pub fn serialize_ptx_policy(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
     encode_ptx_policy(extract_source_policy(ir))
 }
 
-// Select all available transitive definitions from source calls before
-// looking at the machine program. Only absent bodies require EXTERN.
-priv fn policy_modules(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u64> {
-    let pending: Vec<u64> = [root]
+priv struct X86Reach {
+    parts: Vec<u64>
+    kept: Vec<Set<str>>
+}
+
+// Reachable x86-64 procedures from `modules[root]` across workspace exports.
+// Only reached dependency procedures and their live data enter the proof and object.
+priv fn x86_reach(modules: Vec<WorkspaceModuleResult>, root: u64) -> X86Reach {
+    let exports: Map<str, u64> = Map.new()
+    for i in 0..modules.len() {
+        let dep = modules[i]
+        if !(dep.ir.target is .X86_64) || dep.has_gpu_target { continue }
+        for pr in dep.ir.procs {
+            if pr.is_export && !(pr.kind is .Gpu) && !exports.contains(pr.name) {
+                exports.insert(pr.name.clone(), i)
+            }
+        }
+    }
+    let parts: Vec<u64> = [root]
+    let part_of: Map<u64, u64> = Map.new()
+    part_of.insert(root, 0)
+    let kept: Vec<Set<str>> = [Set.new()]
+    let proc_maps: Vec<Map<str, u64>> = []
+    let root_map: Map<str, u64> = Map.new()
+    let work: Vec<(u64, str)> = []
+    for idx in 0..modules[root].ir.procs.len() {
+        let pr = modules[root].ir.procs[idx]
+        root_map.insert(pr.name.clone(), idx)
+        if !(pr.kind is .Gpu) { work.push((0u64, pr.name.clone())) }
+    }
+    proc_maps.push(move root_map)
     let cursor: u64 = 0
-    while cursor < pending.len() {
-        let ir = modules[pending[cursor]].ir
+    while cursor < work.len() {
+        let (pi, pname) = work[cursor]
         cursor += 1
-        for pr in ir.procs {
-            if pr.kind is .Unsafe | .Gpu || pr.has_unsafe_block { continue }
-            for op in pr.ops {
-                let .Call { callee, .. } = op else { continue }
+        if !kept[pi].insert(pname.clone()) { continue }
+        let ir = modules[parts[pi]].ir
+        let .Some(proc_i) = proc_maps[pi].get_cloned(pname) else { continue }
+        let pr = ir.procs[proc_i]
+        let is_raw = pr.kind is .Unsafe || pr.has_unsafe_block
+        for op in pr.ops {
+            if op is .Call { callee, .. } {
                 let .Some(si) = ir.index.proc_by_name.get_cloned(callee) else { continue }
                 let sig = ir.index.procs[si]
                 if !sig.is_extern {
-                    continue
+                    work.push((pi, callee.clone()))
+                } else if exports.get_cloned(callee) is .Some(dep_mod) {
+                    let dep_part = if part_of.get_cloned(dep_mod) is .Some(existing) {
+                        existing
+                    } else {
+                        let next = parts.len()
+                        parts.push(dep_mod)
+                        part_of.insert(dep_mod, next)
+                        kept.push(Set.new())
+                        let pmap: Map<str, u64> = Map.new()
+                        for j in 0..modules[dep_mod].ir.procs.len() {
+                            let dpr = modules[dep_mod].ir.procs[j]
+                            pmap.insert(dpr.name.clone(), j)
+                            if modules[dep_mod].has_unsafe && (dpr.kind is .Unsafe || dpr.has_unsafe_block) {
+                                work.push((next, dpr.name.clone()))
+                            }
+                        }
+                        proc_maps.push(move pmap)
+                        next
+                    }
+                    work.push((dep_part, callee.clone()))
                 }
-                for i in 0..modules.len() {
-                    let dep = modules[i]
-                    if pending.contains(i) || !(dep.ir.target is .X86_64) || dep.has_gpu_target { continue }
-                    if dep.ir.index.proc_by_name.get_cloned(callee) is .Some(di) {
-                        let target = dep.ir.index.procs[di]
-                        if target.is_export && !target.is_extern { pending.push(i) }
+            } else if is_raw && op is .InlineAsm { operands, .. } {
+                for operand in operands {
+                    if ir.index.proc_by_name.get_cloned(operand) is .Some(si) && !ir.index.procs[si].is_extern {
+                        work.push((pi, operand.clone()))
+                    } else if exports.get_cloned(operand) is .Some(dep_mod) {
+                        let dep_part = if part_of.get_cloned(dep_mod) is .Some(existing) {
+                            existing
+                        } else {
+                            let next = parts.len()
+                            parts.push(dep_mod)
+                            part_of.insert(dep_mod, next)
+                            kept.push(Set.new())
+                            let pmap: Map<str, u64> = Map.new()
+                            for j in 0..modules[dep_mod].ir.procs.len() {
+                                let dpr = modules[dep_mod].ir.procs[j]
+                                pmap.insert(dpr.name.clone(), j)
+                                if modules[dep_mod].has_unsafe && (dpr.kind is .Unsafe || dpr.has_unsafe_block) {
+                                    work.push((next, dpr.name.clone()))
+                                }
+                            }
+                            proc_maps.push(move pmap)
+                            next
+                        }
+                        work.push((dep_part, operand.clone()))
                     }
                 }
             }
         }
     }
-    pending
+    X86Reach { parts, kept }
 }
 
 // Keep original ID slots (including holes) so local argument regions never
-// move. Only the first live copy of each immutable declaration owns a slot.
+// move. Deduplicate live immutable `rodata` by exact bytes, taking `max(align)`
+// and preserving root `export rodata` symbols. Mutable globals never merge.
 priv struct X86GlobalLayout {
     base: u32
     rids: Vec<Vec<u32>> = []
     emit: Set<u32> = Set.new()
+    aligns: Map<u32, u32> = Map.new()
 }
 
-priv fn x86_global_layout(p: SourcePolicy, modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>) -> X86GlobalLayout {
+priv fn x86_global_layout(p: SourcePolicy, modules: Vec<WorkspaceModuleResult>, reach: X86Reach) -> X86GlobalLayout {
     let layout = X86GlobalLayout { base: p.x86_base() }
     let live: Set<u32> = Set.new()
     for pr in p.procs {
@@ -990,40 +1097,76 @@ priv fn x86_global_layout(p: SourcePolicy, modules: Vec<WorkspaceModuleResult>, 
         for id in pr.globals { let _ = live.insert(start + id) }
         for id in pr.retained { let _ = live.insert(start + id) }
     }
-    let copies: Map<str, Vec<u64>> = Map.new()
-    for mi in 0..parts.len() {
-        let m = modules[parts[mi]]
+    let by_hash: Map<u64, Vec<u64>> = Map.new()
+    // Pre-register root exported immutable tables so matching private tables
+    // alias the exported symbol regardless of declaration order.
+    let root_m = modules[reach.parts[0]]
+    for g in root_m.ir.index.globals {
+        if !g.is_mut && g.is_export {
+            let index = p.modules[0].globals + g.id.to_u64()
+            let rid = layout.base + index.to_u32()
+            let _ = layout.emit.insert(rid)
+            layout.aligns.insert(rid, g.align)
+            let h = rodata_content_hash(g.bytes)
+            let bucket = by_hash.get_cloned(h) ?? []
+            bucket.push(index)
+            by_hash.insert(h, move bucket)
+        }
+    }
+    for mi in 0..reach.parts.len() {
+        let m = modules[reach.parts[mi]]
         let ids: Vec<u32> = []
         for g in m.ir.index.globals {
             let index = p.modules[mi].globals + g.id.to_u64()
             let rid = layout.base + index.to_u32()
-            ids.push(rid)
-            if modules.len() > 1 && !g.is_mut {
-                // Raw assembly can name a table without an IR global operand.
-                if !m.has_unsafe && !g.is_export && !live.contains(rid) { continue }
-                let key = "${g.origin}:${mallow.syntax.declared_name(g.name)}"
-                let candidates = copies.get_cloned(key) ?? []
-                for prev in candidates {
-                    let other = p.globals[prev]
-                    if other.size == g.total_bytes && other.align == g.align && other.bytes == g.bytes {
-                        ids[g.id.to_u64()] = layout.base + prev.to_u32()
-                        break
-                    }
-                }
-                if ids[g.id.to_u64()] != rid { continue }
-                candidates.push(index)
-                copies.insert(move key, move candidates)
+            if g.is_mut {
+                ids.push(rid)
+                let _ = layout.emit.insert(rid)
+                layout.aligns.insert(rid, g.align)
+                continue
             }
+            if mi == 0 && g.is_export {
+                ids.push(rid)
+                continue
+            }
+            // Raw assembly can name a table without an IR global operand.
+            if !m.has_unsafe && !live.contains(rid) {
+                ids.push(rid)
+                continue
+            }
+            let h = rodata_content_hash(g.bytes)
+            let bucket = by_hash.get_cloned(h) ?? []
+            let matched: Option<u32> = .None
+            for prev in bucket {
+                let other = p.globals[prev]
+                if other.size == g.total_bytes && other.bytes == g.bytes {
+                    let target_rid = layout.base + prev.to_u32()
+                    let cur_align = layout.aligns.get_cloned(target_rid) ?? other.align
+                    if g.align > cur_align { layout.aligns.insert(target_rid, g.align) }
+                    matched = .Some(target_rid)
+                    break
+                }
+            }
+            if matched is .Some(target_rid) {
+                ids.push(target_rid)
+                continue
+            }
+            bucket.push(index)
+            by_hash.insert(h, move bucket)
+            ids.push(rid)
             let _ = layout.emit.insert(rid)
+            layout.aligns.insert(rid, g.align)
         }
         layout.rids.push(move ids)
     }
     move layout
 }
 
-priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>, hermetic: bool = false) -> (Vec<u8>, X86GlobalLayout) {
-    let policy = extract_source_policy(modules[parts[0]].ir)
-    for j in 1..parts.len() { policy.link(modules[parts[j]].ir) }
+priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, reach: X86Reach, hermetic: bool = false) -> (Vec<u8>, X86GlobalLayout) {
+    let policy = SourcePolicy { target: modules[reach.parts[0]].ir.target }
+    for j in 0..reach.parts.len() {
+        policy.link_filtered(modules[reach.parts[j]].ir, .Some(reach.kept[j].clone()))
+    }
     if hermetic {
         // Workspace imports add synthetic extern signatures even when unused.
         // Explicit externs have already failed check_hermetic. Drop only
@@ -1038,9 +1181,20 @@ priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>, h
         policy.imports = policy.imports.filter { imp => !internal.contains(imp.name) }
     }
     let rows: Vec<(str, u8)> = []
-    for j in 0..parts.len() { x86_budgets(mut rows, modules[parts[j]].ir, j, parts.len() > 1) }
-    let layout = x86_global_layout(policy, modules, parts)
+    for j in 0..reach.parts.len() {
+        x86_budgets(mut rows, modules[reach.parts[j]].ir, j, reach.parts.len() > 1, .Some(reach.kept[j].clone()))
+    }
+    let layout = x86_global_layout(policy, modules, reach)
+    if modules.len() == 1 && layout.emit.len() == policy.globals.len() {
+        let unchanged = for g in policy.globals {
+            let rid = layout.base + g.id
+            if layout.rids[0][g.id.to_u64()] != rid || (layout.aligns.get_cloned(rid) ?? g.align) != g.align {
+                break false
+            }
+        } else { true }
+        if unchanged { return (public_policy_wire(modules[reach.parts[0]].ir, hermetic), move layout) }
+    }
     let base = x86_policy_wire(policy, .Some(layout.clone()))
-    let wire = x86_declared_policy(policy, modules[parts[0]].ir.index, rows, hermetic, move base)
+    let wire = x86_declared_policy(policy, modules[reach.parts[0]].ir.index, rows, hermetic, move base)
     (move wire, move layout)
 }

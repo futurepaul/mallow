@@ -1343,24 +1343,28 @@ priv fn lower_part(m: WorkspaceModuleResult) -> mallow.emit.X86Module fails { ma
 priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Build needs { MwCert } fails { mallow.emit.CertError } {
     let ir = modules[root].ir
     let xm = lower_part(modules[root])?
-    let alone = modules.len() == 1
-    let (linked, policy) = if alone { (move xm, public_policy_wire(ir)) } else {
-        workspace_cert_code(modules, root, .Some(move xm)) catch {
-            mallow.emit.X86LowerError { message } => fail cert_error(message)
-        }
+    let (linked, policy) = workspace_cert_code(modules, root, .Some(move xm)) catch {
+        mallow.emit.X86LowerError { message } => fail cert_error(message)
     }
     // Which module each linked procedure came from. The linker renames private
     // symbols and moves global IDs, but leaves unsafe bodies alone.
-    let parts: Vec<u64> = [root]
-    if !alone { parts = policy_modules(modules, root) }
-    let layout = workspace_policy(modules, parts).1
+    let reach = x86_reach(modules, root)
+    let layout = workspace_policy(modules, reach).1
     let scopes: Vec<mallow.emit.RawScope> = []
     let assumed: Vec<str> = []
     let certified: Vec<str> = []
-    for i in 0..parts.len() {
-        let m = modules[parts[i]]
-        let part = lower_part(m)?
-        let prefix = if parts.len() == 1 { "" } else { "m$i." }
+    for i in 0..reach.parts.len() {
+        let m = modules[reach.parts[i]]
+        let part = if i > 0 {
+            let filt = m.ir.clone()
+            filt.procs = filt.procs.filter { pr => reach.kept[i].contains(pr.name) }
+            mallow.emit.lower_to_x86(filt, analyze_callgraph(filt, m.module_id)) catch {
+                mallow.emit.X86LowerError { message } => fail cert_error(message)
+            }
+        } else {
+            lower_part(m)?
+        }
+        let prefix = if reach.parts.len() == 1 { "" } else { "m$i." }
         let globals: Map<str, u32> = Map.new()
         if m.has_unsafe {
             for g in part.globals { globals.insert("$prefix${g.name}", layout.rids[i][g.rid.to_u64()]) }
@@ -1377,7 +1381,6 @@ priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Bui
                     // The wording `check --assumptions` uses.
                     assumed.push(if declared { "${m.path}: unsafe proc '${pr.name}' (unverified trust boundary)" }
                         else { "${m.path}: proc '${pr.name}' contains an `unsafe` block" })
-                    if alone { continue }
                     let moved: Vec<mallow.emit.X86UnsafeInsn> = []
                     for item in insns {
                         if item is .Mach(.Lea { w, dst, mem }) && mem.addr.global_rid is .Some(id) {

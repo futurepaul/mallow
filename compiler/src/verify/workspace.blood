@@ -394,12 +394,8 @@ priv fn certify_x86_root(
         }
         return .Ok(CheckedX86Build { safe_count, verified_elf: .None })
     }
-    // A lone module links nothing, so its source policy is already complete.
-    let alone = modules.len() == 1
-    let (linked, policy) = if alone { (xm.clone(), public_policy_wire(ir)) } else {
-        workspace_cert_code(modules, root, .Some(xm.clone())) catch {
-            mallow.emit.X86LowerError { message } => return .Err(mallow.emit.CertError { message })
-        }
+    let (linked, policy) = workspace_cert_code(modules, root, .Some(xm.clone())) catch {
+        mallow.emit.X86LowerError { message } => return .Err(mallow.emit.CertError { message })
     }
     let partial = linked.procs.any({ pr => pr.body is .Unsafe { declared: false, .. } })
     if partial { linked.procs = linked.procs.filter { pr => pr.body is .Safe(_) } }
@@ -419,19 +415,25 @@ priv fn certify_x86_root(
 priv fn workspace_cert_code(
     modules: Vec<WorkspaceModuleResult>, root: u64, root_code: Option<mallow.emit.X86Module>
 ) -> (mallow.emit.X86Module, Vec<u8>) fails { mallow.emit.X86LowerError } {
-    let pending = policy_modules(modules, root)
-    let (policy, layout) = workspace_policy(modules, pending)
+    let reach = x86_reach(modules, root)
+    let (policy, layout) = workspace_policy(modules, reach)
     let base = layout.base
     let parts: Vec<mallow.emit.X86Module> = []
-    for index in pending {
+    for pi in 0..reach.parts.len() {
+        let index = reach.parts[pi]
         let m = modules[index]
-        let part = if index == root && root_code is .Some(code) {
+        let part = if pi == 0 && root_code is .Some(code) {
             code.clone()
         } else {
-            mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id))?
+            let ir = m.ir.clone()
+            if pi > 0 { ir.procs = ir.procs.filter { pr => reach.kept[pi].contains(pr.name) } }
+            mallow.emit.lower_to_x86(ir, analyze_callgraph(ir, m.module_id))?
         }
-        if pending.len() == 1 {
+        if reach.parts.len() == 1 {
             part.globals = part.globals.filter { g => layout.emit.contains(g.rid) }
+            for g in mut part.globals {
+                if layout.aligns.get_cloned(g.rid) is .Some(a) { g.align = a }
+            }
             for pr in mut part.procs { pr.link_globals(layout.rids[0]) }
             return (move part, move policy)
         }
@@ -448,11 +450,14 @@ priv fn workspace_cert_code(
             if !pr.is_export { let _ = private_names.insert(pr.name.clone()) }
         }
         for g in part.globals {
-            if !layout.emit.contains(base + g.rid) { continue }
+            let rid = base + g.rid
+            if !layout.emit.contains(rid) { continue }
             let spec = g.clone()
+            if i != 0 { spec.is_export = false }
             // A linked proof may include private data with identical names.
-            if !g.is_export { spec.name = "m$i.${g.name}" }
-            spec.rid += base
+            if !spec.is_export { spec.name = "m$i.${g.name}" }
+            spec.rid = rid
+            if layout.aligns.get_cloned(rid) is .Some(a) { spec.align = a }
             linked.globals.push(move spec)
         }
         for orig in part.procs {
@@ -1516,7 +1521,7 @@ priv fn merge_imported_ast(
                     align_expr: shift_opt_eid(r.align_expr, e_off)
                     ty: shift_opt_tid(r.ty, t_off)
                     values: shift_eids(r.values, e_off)
-                    bytes_str: r.bytes_str.clone()
+                    bytes_lit: r.bytes_lit.clone()
                     gen_body: shift_sids(r.gen_body, s_off)
                     emitted_bytes: r.emitted_bytes.clone()
                     emitted_elem_size: r.emitted_elem_size

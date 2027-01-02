@@ -545,3 +545,64 @@ test "secret and volatile are rejected where no export row can hold them" {
         assert !parsed.diags.is_empty() && parsed.diags[0].code == "E0102" && parsed.diags[0].message.contains(text)
     }
 }
+
+test "raw byte escapes 0x00..0xFF survive lex, expand, comptime, and fmt without UTF-8 corruption" {
+    let hex = "0123456789abcdef"
+    let all_esc = ""
+    let want_all: Vec<u8> = []
+    for i in 0u64..256 {
+        all_esc.push("\\x")
+        let hi = i >> 4
+        let lo = i & 15
+        all_esc.push(hex[hi..(hi + 1)])
+        all_esc.push(hex[lo..(lo + 1)])
+        want_all.push(i.to_u8())
+    }
+    let src = """
+        target x86_64;
+        rodata short: bytes = "\\x00\\x7f\\x80\\xfe\\xff";
+        rodata plain = "\\x80\\xfe\\xff";
+        rodata all_bytes: bytes align(64) = "$all_esc";
+        rodata utf8_ok: bytes = "café";
+        rodata gen_raw {
+          emit u8("\\x00\\x7f\\x80\\xfe\\xff");
+        }
+        law raw_len_and_eq {
+          len("\\x00\\x7f\\x80\\xfe\\xff") == 5 && "\\x80" != "\\x81" && "\\xfe" == "\\xfe"
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    assert parsed.module.rodatas.len() == 5
+    let want_short: Vec<u8> = [0x00, 0x7f, 0x80, 0xfe, 0xff]
+    let want_plain: Vec<u8> = [0x80, 0xfe, 0xff]
+    let want_utf8: Vec<u8> = [0x63, 0x61, 0x66, 0xc3, 0xa9]
+    assert parsed.module.rodatas[0].bytes_lit == .Some(want_short.clone())
+    assert parsed.module.rodatas[1].bytes_lit == .Some(want_plain.clone())
+    assert parsed.module.rodatas[2].bytes_lit == .Some(want_all.clone())
+    assert parsed.module.rodatas[3].bytes_lit == .Some(want_utf8.clone())
+
+    // Formatter round-trips both raw byte escapes and valid UTF-8 cleanly and idempotently.
+    let .Ok(fmt1) = format_source(src) else { assert false; return }
+    assert !fmt1.contains("\u{FFFD}")
+    assert fmt1.contains("\"café\"")
+    assert fmt1.contains("align(64)")
+    let .Ok(fmt2) = format_source(fmt1) else { assert false; return }
+    assert fmt1 == fmt2
+    let reparsed = parse_source(fmt1)
+    assert reparsed.diags.is_empty()
+    assert reparsed.module.rodatas[0].bytes_lit == .Some(want_short.clone())
+    assert reparsed.module.rodatas[1].bytes_lit == .Some(want_plain.clone())
+    assert reparsed.module.rodatas[2].bytes_lit == .Some(want_all.clone())
+    assert reparsed.module.rodatas[3].bytes_lit == .Some(want_utf8.clone())
+
+    // Expansion evaluates comptime laws and `emit u8(...)` losslessly.
+    let exp = expand_module(move reparsed.module, .X86_64)
+    assert exp.diags.is_empty()
+    assert exp.env.laws_checked == 1
+    assert exp.module.rodatas[4].emitted_bytes == want_short
+
+    // Truncated hex escape reports E0101.
+    let bad = lex("\"\\x")
+    assert mallow.diag.has_code(bad.diags, "E0101")
+}

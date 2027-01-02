@@ -77,13 +77,10 @@ priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, herm
     let xm = mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id)) catch {
         mallow.emit.X86LowerError { message } => return .Err(message)
     }
-    let alone = modules.len() == 1
-    let (linked, policy) = if alone { (move xm, public_policy_wire(m.ir, hermetic)) } else {
-        workspace_cert_code(modules, root, .Some(move xm)) catch {
-            mallow.emit.X86LowerError { message } => return .Err(message)
-        }
+    let (linked, policy) = workspace_cert_code(modules, root, .Some(move xm)) catch {
+        mallow.emit.X86LowerError { message } => return .Err(message)
     }
-    if hermetic && !alone { policy = workspace_policy(modules, policy_modules(modules, root), true).0 }
+    if hermetic { policy = workspace_policy(modules, x86_reach(modules, root), true).0 }
     for pr in m.ir.procs {
         if !(pr.kind is .Gpu) && !linked.procs.any({ p => (p.name == pr.name || p.name == "m0.${pr.name}") && p.body is .Safe(_) }) {
             return .Err("missing safe x86 body for '${pr.name}'")
@@ -178,7 +175,7 @@ priv fn source_x86_cfg(modules: Vec<WorkspaceModuleResult>, root: u64, hermetic:
     let (linked, policy) = workspace_cert_code(modules, root, .None) catch {
         mallow.emit.X86LowerError { message } => return .Err(message)
     }
-    if hermetic { policy = workspace_policy(modules, policy_modules(modules, root), true).0 }
+    if hermetic { policy = workspace_policy(modules, x86_reach(modules, root), true).0 }
     let cfg = mallow.emit.x86_cfg_report(linked) catch { e => return .Err(e.message) }
     .Ok((move policy, move cfg))
 }

@@ -18,8 +18,8 @@ priv struct ArmObject {
     symbols: Vec<ElfSymbol>
     indices: Map<str, u32>
     fixes: Vec<ArmFix>
-    // Declaration coordinates survive the safe-to-mixed handoff without copying table bytes.
-    tables: Map<str, Vec<(u64, u64)>> = Map.new()
+    // Declaration coordinates and placed alignment survive the safe-to-mixed handoff without copying table bytes.
+    tables: Map<u64, Vec<(u64, u64, u32)>> = Map.new()
     data_names: Map<str, str> = Map.new()
     cfg: Arm64CfgReport = Arm64CfgReport {}
 }
@@ -103,9 +103,9 @@ priv fn arm_scopes(source: mallow.verify.SourcePolicy, reached: Vec<Set<str>>) -
     scopes
 }
 
-priv fn arm_global(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.IrModule, gi: u64, mi: u64) fails { ElfEmitError } {
+priv fn arm_global_aligned(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.IrModule, gi: u64, mi: u64, align: u32) fails { ElfEmitError } {
     let g = ir.index.globals[gi]
-    let a = g.align.to_u64()
+    let a = align.to_u64()
     let size = g.total_bytes.to_u64()
     require_encoding(a > 0 && a <= 65536 && (a & (a - 1)) == 0, "invalid A64 global alignment")?
     let value = align_offset(if g.is_mut { obj.bss } else { obj.ro.len() }, a)
@@ -124,30 +124,53 @@ priv fn arm_global(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.I
     defs.push(ElfSymbol { name: arm_name(mi, g.name), exported: mi == 0 && g.is_export, section: if g.is_mut { 3 } else { 2 }, value, size })
 }
 
-// Expansion can put the same declaration in several module indexes. Keep
-// the first live definition and use its name in A6P1, A6T1 and relocations.
+priv fn arm_global(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.IrModule, gi: u64, mi: u64) fails { ElfEmitError } {
+    arm_global_aligned(mut obj, mut defs, ir, gi, mi, ir.index.globals[gi].align)?
+}
+
+// Place one global incrementally (used for unsafe-only globals appended after
+// checked data). Reuses an already-placed immutable table with identical bytes
+// and sufficient alignment without modifying checked `.rodata`.
 priv fn arm_place(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, modules: Vec<mallow.ir.IrModule>,
     mi: u64, gi: u64) -> str fails { ElfEmitError } {
     let g = modules[mi].index.globals[gi]
     let name = arm_name(mi, g.name)
     if obj.data_names.get_cloned(name) is .Some(dest) { return dest }
-    if !g.is_mut && !g.origin.is_empty() {
-        let key = "${g.origin}:${mallow.syntax.declared_name(g.name)}"
-        let copies = obj.tables.get_cloned(key) ?? []
-        for (dm, dg) in copies {
+    if !g.is_mut && !(mi == 0 && g.is_export) {
+        let h = mallow.verify.rodata_content_hash(g.bytes)
+        let copies = obj.tables.get_cloned(h) ?? []
+        for (dm, dg, placed_align) in copies {
             let other = modules[dm].index.globals[dg]
-            if dm != mi && other.total_bytes == g.total_bytes && other.align == g.align && other.bytes == g.bytes {
+            if other.total_bytes == g.total_bytes && placed_align >= g.align && other.bytes == g.bytes {
                 let dest = arm_name(dm, other.name)
                 obj.data_names.insert(name, dest.clone())
                 return dest
             }
         }
-        copies.push((mi, gi))
-        obj.tables.insert(key, move copies)
+        arm_global_aligned(mut obj, mut defs, modules[mi], gi, mi, g.align)?
+        copies.push((mi, gi, g.align))
+        obj.tables.insert(h, move copies)
+        obj.data_names.insert(name.clone(), name.clone())
+        return name
     }
-    arm_global(mut obj, mut defs, modules[mi], gi, mi)?
+    arm_global_aligned(mut obj, mut defs, modules[mi], gi, mi, g.align)?
+    if !g.is_mut {
+        let h = mallow.verify.rodata_content_hash(g.bytes)
+        let copies = obj.tables.get_cloned(h) ?? []
+        copies.push((mi, gi, g.align))
+        obj.tables.insert(h, move copies)
+    }
     obj.data_names.insert(name.clone(), name.clone())
     name
+}
+
+@derive(Copy)
+priv struct ArmPlannedGlobal {
+    mi: u64
+    gi: u64
+    align: u32
+    is_mut: bool
+    is_export: bool
 }
 
 priv fn arm_data_name(scope: Option<ArmScope>, mi: u64, name: str) -> str {
@@ -457,7 +480,7 @@ priv fn arm_fuel_policy(move wire: Vec<u8>, move regs: Vec<u8>) -> Vec<u8> {
 
 /// The independent module policy. Lowering contributes only the frame offsets
 /// of its slots, never a permission, an extent or a stack allowance.
-pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
+priv fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
     require_encoding(ir.target is .Arm64 && !(format is .Gas), "A6P1 requires target arm64")?
     let frames = ir.procs.map { pr => arm64_frame_plan(ir.index, pr, format is .MachO64).1 }
     let regs: Vec<u8> = []
@@ -498,15 +521,114 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
     let obj = ArmObject.new()
     let defs: Vec<ElfSymbol> = []
     let (volatile, secret) = (if shared.is_empty() { modules[0].index.volatile_masks() } else { shared.clone() }, modules[0].index.secret_masks())
-    if modules.len() == 1 {
-        let policy = arm_secret_policy(emit_arm64_volatile_policy_from_ir(modules[0], format, volatile)?, mallow.verify.extract_source_policy(modules[0]), secret)?
-        arm_parts(mut obj, mut defs, modules[0], format, 0, .None)?
-        return ArmLinked { policy, obj, defs }
-    }
     let source = mallow.verify.extract_source_policy(modules[0])
     for mi in 1..modules.len() { source.link(modules[mi]) }
     let scopes = arm_scopes(source, reached)?
+    // Pass 1: plan all live globals across all modules, merging identical
+    // private immutable `rodata` with `max(align)` while preserving root exports
+    // and never merging mutable globals.
+    let planned: Vec<ArmPlannedGlobal> = []
+    let by_hash: Map<u64, Vec<u64>> = Map.new()
+    let export_canon: Map<u64, Vec<u64>> = Map.new()
+    let export_slot: Map<u64, u64> = Map.new()
+    for gi in 0..modules[0].index.globals.len() {
+        let decl = modules[0].index.globals[gi]
+        if !decl.is_mut && decl.is_export {
+            let h = mallow.verify.rodata_content_hash(decl.bytes)
+            let bucket = export_canon.get_cloned(h) ?? []
+            bucket.push(gi)
+            export_canon.insert(h, move bucket)
+        }
+    }
+    let assigned: Vec<Vec<Option<u64>>> = []
+    for mi in 0..modules.len() {
+        let ir = modules[mi]
+        let sc = scopes[mi]
+        let map_row: Vec<Option<u64>> = Vec.filled(ir.index.globals.len(), .None)
+        if mi != 0 && sc.bodies.is_empty() {
+            assigned.push(move map_row)
+            continue
+        }
+        for gi in 0..ir.index.globals.len() {
+            let decl = ir.index.globals[gi]
+            if !sc.globals.contains(decl.id) && !(mi == 0 && (decl.is_mut || decl.is_export)) { continue }
+            if decl.is_mut {
+                let slot = planned.len()
+                planned.push(ArmPlannedGlobal { mi, gi, align: decl.align, is_mut: true, is_export: mi == 0 && decl.is_export })
+                map_row[gi] = .Some(slot)
+                continue
+            }
+            if mi == 0 && decl.is_export {
+                if export_slot.get_cloned(gi) is .Some(slot) {
+                    map_row[gi] = .Some(slot)
+                    continue
+                }
+                let slot = planned.len()
+                planned.push(ArmPlannedGlobal { mi: 0, gi, align: decl.align, is_mut: false, is_export: true })
+                export_slot.insert(gi, slot)
+                let h = mallow.verify.rodata_content_hash(decl.bytes)
+                let bucket = by_hash.get_cloned(h) ?? []
+                bucket.push(slot)
+                by_hash.insert(h, move bucket)
+                map_row[gi] = .Some(slot)
+                continue
+            }
+            let h = mallow.verify.rodata_content_hash(decl.bytes)
+            let bucket = by_hash.get_cloned(h) ?? []
+            let matched: Option<u64> = .None
+            for slot in bucket {
+                let p = planned[slot]
+                let other = modules[p.mi].index.globals[p.gi]
+                if other.total_bytes == decl.total_bytes && other.bytes == decl.bytes {
+                    if decl.align > planned[slot].align { planned[slot].align = decl.align }
+                    matched = .Some(slot)
+                    break
+                }
+            }
+            if matched is .Some(slot) {
+                map_row[gi] = .Some(slot)
+                continue
+            }
+            // Prefer a later root `export rodata` with identical bytes as canonical.
+            if export_canon.get_cloned(h) is .Some(ebucket) {
+                for egi in ebucket {
+                    let other = modules[0].index.globals[egi]
+                    if other.total_bytes == decl.total_bytes && other.bytes == decl.bytes {
+                        let slot = if export_slot.get_cloned(egi) is .Some(existing) {
+                            if decl.align > planned[existing].align { planned[existing].align = decl.align }
+                            existing
+                        } else {
+                            let s = planned.len()
+                            let al = std.num.max(other.align, decl.align)
+                            planned.push(ArmPlannedGlobal { mi: 0, gi: egi, align: al, is_mut: false, is_export: true })
+                            export_slot.insert(egi, s)
+                            let updated = by_hash.get_cloned(h) ?? []
+                            updated.push(s)
+                            by_hash.insert(h, move updated)
+                            s
+                        }
+                        matched = .Some(slot)
+                        break
+                    }
+                }
+                if matched is .Some(slot) {
+                    map_row[gi] = .Some(slot)
+                    continue
+                }
+            }
+            let slot = planned.len()
+            planned.push(ArmPlannedGlobal { mi, gi, align: decl.align, is_mut: false, is_export: false })
+            bucket.push(slot)
+            by_hash.insert(h, move bucket)
+            map_row[gi] = .Some(slot)
+        }
+        assigned.push(move map_row)
+    }
+
+    // Pass 2: emit each canonical global once with its final `max(align)` and
+    // record all symbol aliases for A6P1, A6T1, relocations and mixed handoff.
     let policy = mallow.verify.SourcePolicy { target: .Arm64 }
+    let emitted_slot: Vec<bool> = Vec.filled(planned.len(), false)
     let frames: Vec<Vec<u32>> = []
     let regs: Vec<u8> = []
     for mi in 0..modules.len() {
@@ -530,15 +652,27 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
             frames.push(arm64_frame_plan(ir.index, pr, format is .MachO64).1.clone())
         }
         for gi in 0..ir.index.globals.len() {
+            let .Some(slot) = assigned[mi][gi] else { continue }
+            let canon = planned[slot]
+            let dest = arm_name(canon.mi, modules[canon.mi].index.globals[canon.gi].name)
             let decl = ir.index.globals[gi]
-            if !sc.globals.contains(decl.id) && !(mi == 0 && (decl.is_mut || decl.is_export)) { continue }
-            let dest = arm_place(mut obj, mut defs, modules, mi, gi)?
             sc.data.insert(decl.name.clone(), dest.clone())
-            if dest != arm_name(mi, decl.name) { continue }
-            let g = source.globals[base.globals + gi].clone()
-            g.name = dest
-            g.exported = mi == 0 && g.exported
-            policy.globals.push(move g)
+            obj.data_names.insert(arm_name(mi, decl.name), dest.clone())
+            if !emitted_slot[slot] {
+                emitted_slot[slot] = true
+                arm_global_aligned(mut obj, mut defs, modules[canon.mi], canon.gi, canon.mi, canon.align)?
+                if !canon.is_mut {
+                    let h = mallow.verify.rodata_content_hash(modules[canon.mi].index.globals[canon.gi].bytes)
+                    let bucket = obj.tables.get_cloned(h) ?? []
+                    bucket.push((canon.mi, canon.gi, canon.align))
+                    obj.tables.insert(h, move bucket)
+                }
+                let g = source.globals[source.modules[canon.mi].globals + canon.gi].clone()
+                g.name = dest
+                g.align = canon.align
+                g.exported = canon.is_export
+                policy.globals.push(move g)
+            }
         }
         arm_parts(mut obj, mut defs, ir, format, mi, .Some(move sc))?
     }
@@ -719,10 +853,8 @@ priv fn mixed_arm64(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, mut c
                     let .Some(gi) = modules[mi].index.global_by_name.get_cloned(name) else {
                         fail ElfEmitError { message: "unsafe procedure '${pr.name}': unknown global '$name'" }
                     }
-                    if modules.len() > 1 {
-                        let dest = arm_place(mut obj, mut defs, modules, mi, gi)?
-                        obj.fixes[i].name = dest
-                    }
+                    let dest = arm_place(mut obj, mut defs, modules, mi, gi)?
+                    obj.fixes[i].name = dest
                 }
                 defs.push(ElfSymbol { name: arm_name(mi, pr.name), exported: mi == 0 && pr.is_export, section: 1, value, size: obj.text.len() - value })
             }

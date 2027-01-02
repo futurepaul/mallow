@@ -4629,3 +4629,156 @@ test "x86 requires rejects repinned inverted branch and replaced ud2 even in a m
         }
     }
 }
+
+test "x86 ELF64 emits and executes exact 0x00..0xFF raw byte escapes in rodata" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let hex = "0123456789abcdef"
+        let all_esc = ""
+        let want_all: Vec<u8> = []
+        for i in 0u64..256 {
+            all_esc.push("\\x")
+            let hi = i >> 4
+            let lo = i & 15
+            all_esc.push(hex[hi..(hi + 1)])
+            all_esc.push(hex[lo..(lo + 1)])
+            want_all.push(i.to_u8())
+        }
+        let src = """
+            target x86_64;
+            rodata tbl: bytes = "$all_esc";
+            rodata five = "\\x00\\x7f\\x80\\xfe\\xff";
+            rodata utf8_msg: bytes = "café";
+            export proc read_tbl(i: u64) -> u8 { if i < 256 { return tbl[i]; } return 0; }
+            export proc read_five(i: u64) -> u8 { if i < 5 { return five[i]; } return 0; }
+            export proc read_utf8(i: u64) -> u8 { if i < 5 { return utf8_msg[i]; } return 0; }
+            """
+        let ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "raw.mlw", src }
+        ], .Some(.X86_64))
+        assert ws.diags.is_empty()
+        assert ws.modules[0].ir.index.globals[0].bytes == want_all
+        let want_five: Vec<u8> = [0x00, 0x7f, 0x80, 0xfe, 0xff]
+        let want_utf8: Vec<u8> = [0x63, 0x61, 0x66, 0xc3, 0xa9]
+        assert ws.modules[0].ir.index.globals[1].bytes == want_five
+        assert ws.modules[0].ir.index.globals[2].bytes == want_utf8
+        let a = match mallow.verify.artifact_inputs(ws.modules, 0, false) {
+            .Ok(inputs) => inputs
+            .Err(e) => { std.sys.Stdio.eprintln(e); assert false; return }
+        }
+        assert mallow.verify.check_object_wire_inproc(a.policy, a.cert, a.object) is .Ok
+        assert mallow.verify.check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, a.object) is .Ok
+        let .Some(ro) = elf_section(a.object, 64, 2) else { assert false; return }
+        assert a.object.slice(ro.0, ro.0 + 256) == want_all
+        assert a.object.slice(ro.0 + 256, ro.0 + 261) == want_five
+        assert a.object.slice(ro.0 + 272, ro.0 + 277) == want_utf8
+        run_object(a.object, """
+            #include <stdint.h>
+            extern uint8_t read_tbl(uint64_t i);
+            extern uint8_t read_five(uint64_t i);
+            extern uint8_t read_utf8(uint64_t i);
+            int main(void) {
+                for (uint64_t i = 0; i < 256; i++) {
+                    if (read_tbl(i) != (uint8_t)i) return 1;
+                }
+                const uint8_t five[5] = {0x00, 0x7f, 0x80, 0xfe, 0xff};
+                const uint8_t utf8[5] = {0x63, 0x61, 0x66, 0xc3, 0xa9};
+                for (uint64_t i = 0; i < 5; i++) {
+                    if (read_five(i) != five[i]) return 2;
+                    if (read_utf8(i) != utf8[i]) return 3;
+                }
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "x86 ELF64 diamond rodata dedup merges max align, prunes dead tables and unreachable procs, keeps exports and mutable globals" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let big_elems = ""
+        for i in 0u64..4096 {
+            if i > 0 { big_elems.push(",") }
+            big_elems.push("${(i * 37 + 13) & 255}")
+        }
+        // 1. Diamond A -> B, C -> D with 4096-byte big table, unused 4096-byte dead table,
+        //    unreachable proc in D with its own 1024-byte dead table, and identical mutable globals.
+        let d_src = """
+            target x86_64;
+            rodata big: [u8; 4096] = [$big_elems];
+            rodata unused_big: [u8; 4096] = [$big_elems];
+            rodata dead_only: [u8; 1024] = [0${",0".repeat(1023)}];
+            global counter: [u32; 1];
+            export proc d_dead(i: u32) -> u8 { if i < 1024 { return dead_only[i]; } return 0; }
+            """
+        let b_src = """
+            target x86_64;
+            import "d.mlw";
+            rodata twin_lo: [u8; 4096] align(16) = [$big_elems];
+            export proc from_b(i: u32) -> u32 {
+                counter[0] = counter[0] + 1;
+                if i < 4096 { return u32(big[i]) + u32(twin_lo[i]) + counter[0]; }
+                return counter[0];
+            }
+            """
+        let c_src = """
+            target x86_64;
+            import "d.mlw";
+            rodata twin_hi: [u8; 4096] align(64) = [$big_elems];
+            export proc from_c(i: u32) -> u32 {
+                counter[0] = counter[0] + 10;
+                if i < 4096 { return u32(big[i]) + u32(twin_hi[i]) + counter[0]; }
+                return counter[0];
+            }
+            """
+        let a_src = """
+            target x86_64;
+            import "b.mlw";
+            import "c.mlw";
+            export proc run(i: u32) -> u32 { return from_b(i) + from_c(i); }
+            """
+        let elf = checked_table_object([
+            mallow.verify.WorkspaceSource { path: "a.mlw", src: a_src },
+            mallow.verify.WorkspaceSource { path: "b.mlw", src: b_src },
+            mallow.verify.WorkspaceSource { path: "c.mlw", src: c_src },
+            mallow.verify.WorkspaceSource { path: "d.mlw", src: d_src },
+        ], 4096)
+        // Verify .rodata section alignment was upgraded to max(16, 64) == 64!
+        assert read_le(elf, 64 + 64 * 2 + 48, 8) == 64
+        // Verify runtime returns exact bytes and keeps b's and c's mutable counters independent.
+        run_object(elf, """
+            #include <stdint.h>
+            extern uint32_t run(uint32_t i);
+            int main(void) {
+                uint32_t e0 = ((0u * 37u + 13u) & 255u);
+                uint32_t e99 = ((99u * 37u + 13u) & 255u);
+                // First call: b counter=1, c counter=10 -> 4*e0 + 11
+                if (run(0) != 4u * e0 + 11u) return 1;
+                // Second call: b counter=2, c counter=20 -> 4*e99 + 22
+                if (run(99) != 4u * e99 + 22u) return 2;
+                return 0;
+            }
+            """)?
+
+        // 2. Private table preceding root `export rodata` with identical bytes merges into the export with max(align).
+        let pub_elf = checked_table_object([
+            mallow.verify.WorkspaceSource { path: "pub.mlw", src: """
+                target x86_64;
+                rodata priv_a: [u8; 16] align(64) = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+                export rodata pub_b: [u8; 16] align(16) = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+                rodata dead_c: [u8; 16] = [9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9];
+                export proc get(i: u32) -> u8 { if i < 16 { return priv_a[i] + pub_b[i]; } return 0; }
+                """ },
+        ], 16)
+        assert read_le(pub_elf, 64 + 64 * 2 + 48, 8) == 64
+        run_object(pub_elf, """
+            #include <stdint.h>
+            extern const uint8_t pub_b[16];
+            extern uint8_t get(uint32_t i);
+            int main(void) {
+                for (uint32_t i = 0; i < 16; i++) {
+                    if (pub_b[i] != (uint8_t)(i + 1) || get(i) != (uint8_t)(2 * (i + 1))) return 1;
+                }
+                return 0;
+            }
+            """)?
+    }
+}

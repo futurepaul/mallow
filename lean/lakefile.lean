@@ -14,7 +14,7 @@ lean_lib MallowCert where
     .one `MallowCert.Metal.Object, .one `MallowCert.Metal.Ffi,
     .one `MallowCert.Wgsl.Mach, .one `MallowCert.Wgsl.Machine, .one `MallowCert.Wgsl.Certify,
     .one `MallowCert.Wgsl.Object, .one `MallowCert.Wgsl.Ffi,
-    .one `MallowCert.Ptx.CfgTvFfi, .one `MallowCert.Core.Guard, .one `MallowCert.X86.Guard]
+    .one `MallowCert.Ptx.CfgTvFfi, .one `MallowCert.Core.Ieee754, .one `MallowCert.Core.Guard, .one `MallowCert.X86.Guard]
 
 @[default_target]
 lean_lib Audit where
@@ -80,3 +80,11 @@ lean_exe «mw-gen-blood» where
 lean_lib LeanSpecDemo where
   srcDir := "../examples/lean_spec_demo"
   roots := #[`Impl, `BumperCars]
+
+@[default_target]
+lean_lib Ieee754Audit where
+  roots := #[`MallowCert.Core.Ieee754Audit]
+
+lean_exe «mw-ieee754-eval» where
+  srcDir := "../tests/ieee754_golden"
+  root := `Eval

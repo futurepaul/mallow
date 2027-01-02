@@ -125,6 +125,8 @@ def sx (op : MemOp) := op == .load8S || op == .load16S
 def splitTest (x : E) (yes no : Nat) (a : Sym) : Out :=
   match x with
   | .lit k => .next (if k != 0 then yes else no) a
+  -- A failed check enters the if body. Match the source's nonzero test.
+  | .app (.un (.eqz .w32)) arg _ _ => .test arg no yes a
   | _ => .test x yes no a
 
 -- The integral rounding intrinsics lack an IEEE model. Keep these as
@@ -229,6 +231,7 @@ def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
     if ls.isEmpty then return .ret
     guard (c.levels (pc+1) = ls.tail)
     return .next (pc+1) a
+  | .unreachable => return .trap
   | .ret => return .ret
   | .returnCallIndirect typeIdx =>
     let idxTerm :: rest := a.stack | failure
@@ -243,7 +246,7 @@ def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
     ordinary m a (pc+1) i req.1
 
 def silent : WasmInsn → Prop
-  | .mem .. | .call .. | .returnCallIndirect .. | .ret => False
+  | .mem .. | .call .. | .returnCallIndirect .. | .unreachable | .ret => False
   | .unary o => fpUnary o = false
   | _ => True
 
@@ -302,6 +305,8 @@ def model (m : WasmModule) (c : Context) : MachineModel Op Nat WasmMachine Sym W
   holds := Agrees
   silent := silent
   returning := fun i => i = .ret ∨ i = .end
+  trapping := fun i => i = .unreachable
+  decTrapping := fun _ => inferInstance
   observe := observe m
   response := response
 
@@ -569,7 +574,16 @@ theorem Agrees.same (h : Agrees v r a s) (hl : t.locals = s.locals) (st : t.stac
 theorem split_ok {x j b k} (h : Agrees v r a t)
     (addr : At c t (if x.eval eval v r != 0 then j else b)) :
     Accurate (model m c) v r s .ifThen t k (splitTest x j b a) := by
-  cases x <;> exact ⟨trivial,addr,h⟩
+  unfold splitTest
+  split
+  · exact ⟨trivial,addr,h⟩
+  · rename_i arg _ _
+    refine ⟨trivial,?_,h⟩
+    have zero : (arg.eval eval v r).toNat = 0 ↔ arg.eval eval v r = 0#64 :=
+      ⟨fun eq => BitVec.eq_of_toNat_eq eq,fun eq => by rw [eq]; rfl⟩
+    by_cases test : arg.eval eval v r = 0#64 <;>
+      simpa (config := {ground := true}) [Term.eval,model,lang,eval,unary,truth,bits,zero,test] using addr
+  · exact ⟨trivial,addr,h⟩
 
 theorem switch_ok : lang.SwitchCorrect := by
   intro v r x d cs hlen
@@ -740,6 +754,7 @@ theorem lift_ok {i req tr} (h : Agrees v r a s) (addr : At c s pc)
       simp [execute,addr.2,notEmpty,pure,Except.pure] at run
       subst t
       exact ⟨trivial,⟨ht,by simp [levels]⟩,h.same rfl rfl⟩
+  · cases ok; rfl
   · cases ok; exact Or.inl rfl
   · rename_i typeIdx
     split at ok

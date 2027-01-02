@@ -30,7 +30,7 @@ priv fn wasm_cfg_type(ty: mallow.ir.IrType) -> u8 {
     cfg_type(ty)
 }
 
-priv fn wasm_cfg_reason(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>) -> (u8, str) {
+priv fn wasm_cfg_reason(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> (u8, str) {
     if pr.kind is .Unsafe || pr.has_unsafe_block { return (CFG_TV_SKIP_UNSAFE, "unsafe") }
     if pr.fuel_reg().is_some() { return (CFG_TV_SKIP_FUEL, "bounded fuel") }
     if pr.is_export && !pr.requires_preds.is_empty() { return (CFG_TV_SKIP_GUARD, "runtime guard") }
@@ -54,11 +54,8 @@ priv fn wasm_cfg_reason(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided
             }
         }
     }
-    for oi in 0..pr.ops.len() {
-        match pr.ops[oi] {
-            .CheckAssert { is_static, .. } => if !is_static && !elided.contains(oi) {
-                return (CFG_TV_SKIP_GUARD, "runtime guard")
-            }
+    for op in pr.ops {
+        match op {
             .Call { callee, .. } => {
                 if is_inline_math(idx, callee) && !mallow.ir.float_builtin(callee)
                     && !(callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64") {
@@ -69,7 +66,7 @@ priv fn wasm_cfg_reason(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided
                 return (CFG_TV_WASM_SKIP_POOL_INDEX, "indexed pool field")
             }
             .Const { .. } | .UnOp { .. } | .BinOp { .. } | .ScalarBitOp { .. } | .Select { .. }
-            | .Cast { .. } | .Copy { .. } | .ArithFlags { .. } | .PoolTagCast { .. } | .Return { .. } | .TailCallTable { .. }
+            | .CheckAssert { .. } | .Cast { .. } | .Copy { .. } | .ArithFlags { .. } | .PoolTagCast { .. } | .Return { .. } | .TailCallTable { .. }
             | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. }
             | .LoadLayoutField { .. } | .StoreLayoutField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
             | .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
@@ -114,9 +111,13 @@ priv fn wasm_cfg_edge(mut out: Vec<u8>, pr: mallow.ir.IrProc, edge: mallow.ir.Ir
     }
 }
 
-priv fn wasm_cfg_op(mut out: Vec<u8>, ctx: WasmProcCtx, op: mallow.ir.IrOp) fails { ElfEmitError } {
+priv fn wasm_cfg_op(mut out: Vec<u8>, ctx: WasmProcCtx, op: mallow.ir.IrOp, elided: bool) fails { ElfEmitError } {
     match op {
-        .CheckAssert { .. } => out.push(CFG_TV_OP_NOP)
+        .CheckAssert { cond, is_static } => {
+            if elided || is_static { out.push(CFG_TV_OP_NOP); return }
+            out.push(CFG_TV_OP_GUARD)
+            out.push_u32_le(cond.idx * 2)
+        }
         .Const { dst, value, float_text, .. } if ctx.pr.vals[dst.idx.to_u64()].ty.is_float() => {
             let ty = ctx.pr.vals[dst.idx.to_u64()].ty
             let bits = if ty is .Prim(.F32) && float_text.is_empty() {
@@ -221,7 +222,7 @@ priv fn wasm_cfg_op(mut out: Vec<u8>, ctx: WasmProcCtx, op: mallow.ir.IrOp) fail
 priv fn wasm_cfg_proc(mut report: WasmCfgReport, ctx: WasmProcCtx, mi: u64, elided: Set<u64>) fails { ElfEmitError } {
     let pr = ctx.pr
     let name = if mi == 0 || pr.is_export { pr.name.clone() } else { "m$mi.${pr.name}" }
-    let (reason, why) = wasm_cfg_reason(ctx.index, pr, elided)
+    let (reason, why) = wasm_cfg_reason(ctx.index, pr)
     cfg_name(mut report.records, name)
     report.records.push(reason)
     if reason != CFG_TV_CHECKED_ROW {
@@ -271,7 +272,7 @@ priv fn wasm_cfg_proc(mut report: WasmCfgReport, ctx: WasmProcCtx, mi: u64, elid
         for oi in b.op_start.to_u64()..(b.op_start + b.op_len).to_u64() {
             out.push_u32_le(ctx.op_ends[oi])
             let op = pr.ops[oi]
-            wasm_cfg_op(mut out, ctx, op)?
+            wasm_cfg_op(mut out, ctx, op, elided.contains(oi))?
             if op is .Return { value } { returned = .Some(value) }
             if op is .TailCallTable { index, default_proc, targets, args, .. } {
                 tail_table = .Some((index.idx, default_proc.clone(), targets.clone(), args.clone()))

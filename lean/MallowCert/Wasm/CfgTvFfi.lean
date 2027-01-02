@@ -266,6 +266,9 @@ private def readOp (ts : Array UInt8) (statics : Statics) : WireDecode (List U) 
   let tag ← WireReader.byte
   match tag with
   | opNop => return []
+  | opGuard =>
+    let a ← val
+    return [truthOp ts (n+2) a,.guard (n+2)]
   | opConst =>
     let d ← val
     return [.const d (bits (word (width ts[d]!) (← u64).toNat))]

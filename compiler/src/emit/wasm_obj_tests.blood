@@ -762,6 +762,45 @@ priv fn wasm_cfg_patch(mut bytes: Vec<u8>, pattern: Vec<u8>, index: u64, replace
     assert false
 }
 
+test "wasm32 CFG-TV compares dense and sparse foreign enum guards" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for tags in ["A, B, C", "A = 3, B = 5, C = 9"] {
+            let ir = link_module("""
+                target wasm32;
+                enum Kind: u8 { $tags }
+                export proc choose(k: Kind) -> u32 {
+                    match k { Kind.A => return 10; Kind.B => return 11; Kind.C => return 12; }
+                }
+                """)
+            let .Ok(a) = emit_wasm_artifact(ir) else { assert false; return }
+            assert a.cfg.checked_procs == 1 && a.cfg.skipped_procs == 0
+            wasm_cfg_check("enum $tags", a)
+        }
+    }
+}
+
+test "wasm32 CFG-TV rejects an inverted guard or a return in place of its trap with fresh safety" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let ir = link_module("target wasm32; export proc positive(x: u64) { check (x > 0); }")
+        let .Ok(a) = emit_wasm_artifact(ir) else { assert false; return }
+        assert a.cfg.checked_procs == 1 && a.cfg.skipped_procs == 0
+        wasm_cfg_check("positive", a)
+
+        let guard: Vec<u8> = [mallow.isa.WASM_I32_NE, mallow.isa.WASM_I32_EQZ, mallow.isa.WASM_IF,
+            mallow.isa.WASM_EMPTY_BLOCK, mallow.isa.WASM_UNREACHABLE, mallow.isa.WASM_END]
+        for (at, replacement) in [(0u64, mallow.isa.WASM_I32_EQ), (4u64, mallow.isa.WASM_RETURN)] {
+            let bytes = a.wasm.clone()
+            let cert = a.cert.clone()
+            wasm_cfg_patch(mut bytes, guard, at, replacement)
+            wasm_cfg_patch(mut cert, guard, at, replacement)
+            assert mallow.verify.check_wasm_object_inproc(a.policy, cert, bytes) is .Ok
+            let verdict = mallow.verify.check_wasm_cfg_tv_inproc(a.cfg.wire(), a.policy, cert, bytes)
+            assert verdict is .Rejected
+            assert mallow.verify.mach_check_error(verdict).contains("wasm32 CFG-TV 'positive' block")
+        }
+    }
+}
+
 test "wasm32 CFG-TV rejects safety-certified changes to scalar values, branches, stores and calls" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let add = "export proc probe(a:u32,b:u32)->u32 { return a + b; }"

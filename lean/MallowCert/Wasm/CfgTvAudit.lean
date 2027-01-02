@@ -9,6 +9,12 @@ def scalar (op : Bin) (localId : Nat) :=
   let ir : Proc := ⟨[0,1],#[⟨[],[.binop 2 (.bin .w32 .add) 0 1],.ret (some 2)⟩]⟩
   checkWasmCfgTv ⟨1,[f],[],[],[]⟩ f ir ⟨0,5,#[⟨0,abi ir.params⟩],#[]⟩
 
+def guarded (cmp : Cmp) (failure : List WasmInsn) :=
+  let f : Func := ⟨⟨[.i32],none⟩,[],
+    [.get 0,.iconst .w32 0,.cmp .w32 cmp,.unary (.eqz .w32),.ifThen] ++ failure ++ [.end,.ret,.end]⟩
+  let ir : Proc := ⟨[0],#[⟨[],[.const 1 0,.binop 2 (.cmp .w32 .ne) 0 1,.guard 2],.ret none⟩]⟩
+  checkWasmCfgTv ⟨1,[f],[],[],[]⟩ f ir ⟨0,f.code.length,#[⟨0,abi ir.params⟩],#[]⟩
+
 def memory (store : Nat) :=
   let f : Func := ⟨⟨[.i32,.i32],none⟩,[],
     [.get 0,.get store,.mem .store32 0 none,.ret,.end]⟩
@@ -90,6 +96,11 @@ set_option maxRecDepth 8192
 theorem accepts_add : scalar .add 1 = true := by decide +kernel
 theorem rejects_sub : scalar .sub 1 = false := by decide +kernel
 theorem rejects_local : scalar .add 0 = false := by decide +kernel
+theorem accepts_guard : guarded .ne [.unreachable] = true := by decide +kernel
+theorem rejects_missing_guard_trap : guarded .ne [] = false := by decide +kernel
+theorem rejects_guard_ret : guarded .ne [.ret] = false := by decide +kernel
+theorem rejects_inverted_guard : guarded .eq [.unreachable] = false := by decide +kernel
+
 theorem accepts_store : memory 1 = true := by decide +kernel
 theorem rejects_store : memory 0 = false := by decide +kernel
 

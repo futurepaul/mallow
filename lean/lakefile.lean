@@ -17,7 +17,8 @@ lean_lib MallowCert where
     .one `MallowCert.Ptx.CfgTvFfi, .one `MallowCert.Core.Ieee754, .one `MallowCert.Core.Guard, .one `MallowCert.X86.Guard,
     .one `MallowCert.Core.IoRingGuard, .one `MallowCert.X86.IoRingGuard,
     .one `MallowCert.Core.ArithFlags, .one `MallowCert.Core.BailPurity,
-    .one `MallowCert.Core.WriteWindow, .one `MallowCert.Core.DstTrace]
+    .one `MallowCert.Core.WriteWindow, .one `MallowCert.Core.DstTrace,
+    .one `MallowCert.X86.CpuFeatures]
 
 @[default_target]
 lean_lib Audit where
@@ -139,3 +140,7 @@ lean_lib WriteWindowAudit where
 @[default_target]
 lean_lib DstTraceAudit where
   roots := #[`MallowCert.Core.DstTraceAudit]
+
+@[default_target]
+lean_lib CpuFeaturesAudit where
+  roots := #[`MallowCert.X86.CpuFeaturesAudit]

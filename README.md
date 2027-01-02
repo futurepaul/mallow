@@ -125,6 +125,12 @@ The next round writes to the other tile. By the time anyone can reuse the first,
 
 Clone the MIT-licensed source and run `./build.sh`. The 155 certificates cover memory safety of the engine's machine code. Browser correctness and the security of the Blood host remain separate questions. `brian` was tested against lean-web, Blood Browser, Ladybird's tests, WPT and test262.
 
+### Run a 26B LLM without a CUDA toolkit
+
+It needs only the NVIDIA driver. [**llama.mallow**](https://github.com/futurepaul/llama.mallow) runs LLM inference on **120 Mallow kernel files** (33 CPU and 87 GPU) certified memory safe with Mallow v0.2.0 given a correct launch (78 require 16-byte aligned buffers). **46 of 87** GPU kernels are proved race-free for every launch size, 1 more up to three thread groups, and 40 are not proved race-free. Machine code is compared with the source for all 33 CPU files and 77 of 87 GPU files (some GPU operations, such as tensor cores, are taken as given). A fresh clone builds in about **10 seconds** on a Ryzen 9 9950X3D (`make -j4`), and that includes checking the memory-safety proofs.
+
+In single-user trial runs on **Inkling 2 Mini** against `llama.cpp d2b107c`, `llama.mallow` ran faster on both a quiet **NVIDIA L4** (**2,169 vs 1,586 tok/s**, **1.37×** reading 512 tokens; **2,043 vs 1,745**, **1.17×** reading 4,096 tokens with `-ub 1024`; **73.7 vs 59.9**, **1.23×** writing) and an **RTX 5070 Ti** in light desktop use (**5,632 vs 4,032**, **1.40×** at 512 tokens; **5,255 vs 4,740**, **1.11×** at 4,096 with `-ub 1024`; **195 vs 149**, **1.31×** writing). That does not hold in general: on Qwen2.5 Coder 0.5B it reads a 28,000-token prompt about 7× slower than `llama.cpp`. The proofs cover kernel memory safety, not numerical correctness; the C host, NVIDIA driver and PTX compiler remain trusted.
+
 ### Keep the Blood (or Rust)
 
 The same RFC 4180 CSV structural scanner ships for both **[Blood](examples/benchmax_blood/README.md)** (a 1-line `provide { CsvScanner.Scalar }` → `provide { CsvScanner.Native }` swap) and **[Rust](examples/benchmax_rust/README.md)** (one `unsafe extern "C"` declaration, one call site). Set `MALLOW_BENCHMAX=0` for the pure host fallback. Take the mask off the AVX-512 tail load and the overread test gets `E0341`. No object.

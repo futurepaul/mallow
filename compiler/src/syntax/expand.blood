@@ -121,6 +121,7 @@ pub fn expand_module(move m: Module, target: TargetArch) -> ExpandResult {
 
     // 3. Verify acyclic `inline proc` call graph before any expansion (E0356)
     check_inline_cycles(mut ex)
+    check_private_procs(mut ex)
 
     // 4. Expand bodies of all non-inline procedures (if no inline cycles were found)
     if !mallow.diag.has_code(ex.diags, "E0356") {
@@ -852,9 +853,7 @@ priv fn check_inline_cycles(mut ex: Expander) {
     for pi in inline_procs {
         let edges: Vec<u64> = []
         let pr = ex.module.procs[pi]
-        for call in proc_calls(ex.module, pr.body, true) {
-            // This name runs the block, not a procedure of the same name.
-            if takes_block(ex.module, pr).is_some() && call.0 == pr.params[pr.params.len() - 1].name { continue }
+        for call in source_calls(ex.module, pr) {
             if inline_idx.get_cloned(call.0) is .Some(dst) { edges.push(dst) }
         }
         adj.push(move edges)
@@ -867,6 +866,46 @@ priv fn check_inline_cycles(mut ex: Expander) {
             "recursive or cyclic inline proc '${pr.name}' is forbidden",
             "Mallow forbids recursion; rewrite the loop iteratively with `loop`/`while`/`for`"
         ))
+    }
+}
+
+// A call to the trailing block parameter runs the caller's block.
+priv fn source_calls(m: Module, pr: ProcDecl) -> Vec<(str, mallow.diag.Span)> {
+    let calls = proc_calls(m, pr.body, true)
+    if takes_block(m, pr).is_none() { return calls }
+    let block = pr.params[pr.params.len() - 1].name
+    calls.filter { call => call.0 != block }
+}
+
+// Check each file in its own right. Imported bodies have nonzero source IDs.
+// Walk before expansion so a helper used only on another target still counts.
+priv fn check_private_procs(mut ex: Expander) {
+    let unreached: Map<str, u64> = Map.new()
+    let pending: Vec<u64> = []
+    for i in 0..ex.module.procs.len() {
+        let pr = ex.module.procs[i]
+        if pr.span.source_id != 0 { continue }
+        if pr.is_export || pr.kind is .Gpu | .Inline {
+            pending.push(i)
+        } else {
+            unreached.insert(pr.name.clone(), i)
+        }
+    }
+    // Removing a callee when queued handles cycles, including table dispatch.
+    while !unreached.is_empty() {
+        let i = pending.pop() ?? break
+        for call in source_calls(ex.module, ex.module.procs[i]) {
+            if unreached.remove(call.0) is .Some(dst) { pending.push(dst) }
+        }
+    }
+    for i in 0..ex.module.procs.len() {
+        let pr = ex.module.procs[i]
+        if unreached.get_cloned(pr.name) == .Some(i) {
+            ex.diags.push(mallow.diag.Diag.with_help(
+                "E0208", pr.span, "unused private procedure '${pr.name}'",
+                "remove it or mark it 'export' if it is an entry point"
+            ))
+        }
     }
 }
 
@@ -893,7 +932,7 @@ priv fn dfs_call_cycle(u: u64, adj: Vec<Vec<u64>>, mut color: Vec<u8>) -> Option
     .None
 }
 
-/// Before expansion include named calls and compile-time branches.
+/// Before expansion include named calls, compile-time branches and table dispatch.
 /// After expansion only ordinary calls in runtime expressions form graph edges.
 pub fn proc_calls(m: Module, body: Vec<StmtId>, before_expansion: bool) -> Vec<(str, mallow.diag.Span)> {
     let calls: Vec<(str, mallow.diag.Span)> = []
@@ -907,7 +946,16 @@ priv fn collect_calls(m: Module, stmts: Vec<StmtId>, early: bool, mut calls: Vec
             .Lease { init, .. } | .Slot { init, .. } | .Return { value: init } => {
                 if init is .Some(eid) { expr_calls(m, eid, early, mut calls) }
             }
-            .TailCallTable { index, args, .. } => {
+            .TailCallTable { table, index, default_proc, args } => {
+                if early {
+                    let sp = m.stmts[sid.idx.to_u64()].span
+                    calls.push((default_proc.clone(), sp))
+                    for t in m.tables {
+                        if t.name == table {
+                            for name in t.entries { calls.push((name.clone(), sp)) }
+                        }
+                    }
+                }
                 expr_calls(m, index, early, mut calls)
                 for a in args { expr_calls(m, a, early, mut calls) }
             }
@@ -946,8 +994,14 @@ priv fn collect_calls(m: Module, stmts: Vec<StmtId>, early: bool, mut calls: Vec
             }
             .Check { cond, .. } | .GlobalStore { value: cond, .. } => expr_calls(m, cond, early, mut calls)
             .ComptimeFor { body, .. } => if early { collect_calls(m, body, early, mut calls) }
+            .Asm { mnemonic, operands } => {
+                // Direct calls in unsafe assembly also name local procedures.
+                if early && (mnemonic == "call" || mnemonic == "bl") && operands.len() == 1 {
+                    calls.push((operands[0].clone(), m.stmts[sid.idx.to_u64()].span))
+                }
+            }
             .Shared { .. } | .Break | .Continue | .ComptimeLet { .. }
-            | .Emit { .. } | .Label(_) | .CompileError(_) | .Asm { .. } => {}
+            | .Emit { .. } | .Label(_) | .CompileError(_) => {}
         }
     }
 }

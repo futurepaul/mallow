@@ -116,7 +116,7 @@ test "effects are plain statements that format canonically and expand" {
           barrier();
         }
 
-        io proc host(b: mut slice<u8>, v: mut vram<f32>) {
+        export io proc host(b: mut slice<u8>, v: mut vram<f32>) {
           unsafe {
             nop;
           }
@@ -171,7 +171,7 @@ test "expander evaluates comptime sizeof offsetof alignof is_pow2 and laws" {
         law ok_law {
           ENTRY_SZ == 16 && alignof(Entry) == 8 && VAL_OFF == 8 && is_pow2(ENTRY_SZ)
         }
-        proc dummy() {
+        export proc dummy() {
           comptime if ENTRY_SZ == 16 {
             lease x: u64 = VAL_OFF;
           } else {
@@ -209,7 +209,7 @@ test "expander resolves match target around inline procs hygienically" {
           lease tmp: u64 = amt;
           return tmp + tmp;
         }
-        proc bump(x: u64) -> u64 {
+        export proc bump(x: u64) -> u64 {
           lease tmp: u64 = x;
           match target {
             x86_64 => { tmp += twice(3); }
@@ -328,7 +328,7 @@ test "expander rejects self and mutual inline proc cycles with E0356" {
         inline proc self_loop(n: u64) -> u64 {
           return self_loop(n);
         }
-        proc entry(n: u64) -> u64 {
+        export proc entry(n: u64) -> u64 {
           return self_loop(n);
         }
         """
@@ -345,7 +345,7 @@ test "expander rejects self and mutual inline proc cycles with E0356" {
         inline proc pong(n: u64) -> u64 {
           return ping(n);
         }
-        proc entry(n: u64) -> u64 {
+        export proc entry(n: u64) -> u64 {
           return ping(n);
         }
         """
@@ -439,7 +439,7 @@ test "Round 12 constant laws use unsigned wrapping words and signed negative lit
 }
 
 test "Round 12 a declared procedure cannot be folded as a builtin inside a law" {
-    let parsed = parse_source("law shadowed { is_pow2(8) } proc is_pow2(x:u64)->u64 { return 0; }")
+    let parsed = parse_source("law shadowed { is_pow2(8) } export proc is_pow2(x:u64)->u64 { return 0; }")
     assert parsed.diags.is_empty()
     let ex = expand_module(move parsed.module, .X86_64)
     assert mallow.diag.has_code(ex.diags, "E0205")
@@ -783,4 +783,91 @@ test "bail purity rejects unsupported proc kinds and malformed or redundant clau
     ] {
         assert mallow.diag.has_code(parse_source(decl).diags, "E0810")
     }
+}
+
+test "E0208 rejects every kind of unused private procedure in source order" {
+    let parsed = parse_source("""
+        extern proc host();
+        proc plain() {}
+        cold proc slow() {}
+        unsafe proc raw() { ret; }
+        readonly proc read() {}
+        io proc submit() {}
+        proc attempt() -> u64 on_bail(0) unchanged { return 0; }
+        bounded(fuel) proc metered(fuel: u64) {}
+        """)
+    assert parsed.diags.is_empty()
+    let ex = expand_module(move parsed.module, .X86_64)
+    let names = ["plain", "slow", "raw", "read", "submit", "attempt", "metered"]
+    assert ex.diags.len() == names.len()
+    for i in 0..names.len() {
+        let d = ex.diags[i]
+        assert d.code == "E0208" && d.line == i.to_u32() + 2
+        assert d.message == "unused private procedure '${names[i]}'"
+        assert d.help == "remove it or mark it 'export' if it is an entry point"
+    }
+}
+
+test "E0208 follows transitive source calls through inactive arms, blocks and inline roots" {
+    let parsed = parse_source("""
+        target x86_64, arm64;
+        export proc entry() {
+          match target { arm64 => { arm(); } _ => {} }
+          comptime if false { dormant(); }
+          run() { nested(); }
+        }
+        inline proc run(body: block()) { body(); }
+        inline proc api() { middle(); }
+        proc middle() { leaf(); }
+        proc leaf() {}
+        proc arm() { arm_leaf(); }
+        proc arm_leaf() {}
+        proc dormant() {}
+        proc nested() {}
+        """)
+    assert parsed.diags.is_empty()
+    assert expand_module(move parsed.module, .X86_64).diags.is_empty()
+}
+
+test "E0208 follows only dispatched tables, including every target and default" {
+    let parsed = parse_source("""
+        table ops = [a, b];
+        export proc dispatch(i: u64) { return tailcall ops[i else fallback](i); }
+        proc a(i: u64) { return tailcall ops[i else fallback](i); }
+        proc b(i: u64) { helper(); }
+        proc fallback(i: u64) {}
+        proc helper() {}
+        """)
+    assert parsed.diags.is_empty()
+    assert expand_module(move parsed.module, .X86_64).diags.is_empty()
+}
+
+test "E0208 ignores shadowed procedure names and unreachable call cycles" {
+    let parsed = parse_source("""
+        inline proc run(body: block()) { body(); }
+        proc body() {}
+        table unused = [orphan];
+        proc orphan() {}
+        proc a() { b(); }
+        proc b() { a(); }
+        """)
+    assert parsed.diags.is_empty()
+    let ex = expand_module(move parsed.module, .X86_64)
+    assert ex.diags.len() == 4
+    for d in ex.diags { assert d.code == "E0208" }
+}
+
+test "E0208 follows GPU helper calls and direct native assembly calls" {
+    let parsed = parse_source("""
+        target x86_64, arm64, ptx;
+        gpu proc k(dst: mut buffer<u32>) workgroup(32) { dst[0] = value(); }
+        proc value() -> u32 { return 1; }
+        export unsafe proc entry() {
+          match target { x86_64 => { call first; } arm64 => { bl second; } }
+        }
+        unsafe proc first() { ret; }
+        unsafe proc second() { ret; }
+        """)
+    assert parsed.diags.is_empty()
+    assert expand_module(move parsed.module, .X86_64).diags.is_empty()
 }

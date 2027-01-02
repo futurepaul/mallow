@@ -51,15 +51,15 @@ test "lint W0601 rejects vacuity and impossible inputs without treating signed b
     let r = lint_source("""
         target x86_64;
         export proc identity(x: u64) -> u64 ensures result >= 0 { return x; }
-        proc byte(x: u8) -> u8 ensures ret <= 255 { return x; }
-        proc word(x: u16) -> u16 ensures 65535 >= ret { return x; }
-        proc same() -> u32 ensures result == result { return 1; }
-        proc truth() -> u8 ensures true { return 0; }
-        proc impossible(x: u64) requires x < 4 && x > 7 { return; }
-        proc never() requires false { return; }
-        proc signed(x: i64) -> i64 ensures ret >= 0 { return 0; }
-        proc narrow(x: u16) -> u16 ensures ret <= 255 { return 1; }
-        proc feasible(x: u64) requires x <= 4 && x >= 4 { return; }
+        export proc byte(x: u8) -> u8 ensures ret <= 255 { return x; }
+        export proc word(x: u16) -> u16 ensures 65535 >= ret { return x; }
+        export proc same() -> u32 ensures result == result { return 1; }
+        export proc truth() -> u8 ensures true { return 0; }
+        export proc impossible(x: u64) requires x < 4 && x > 7 { return; }
+        export proc never() requires false { return; }
+        export proc signed(x: i64) -> i64 ensures ret >= 0 { return 0; }
+        export proc narrow(x: u16) -> u16 ensures ret <= 255 { return 1; }
+        export proc feasible(x: u64) requires x <= 4 && x >= 4 { return; }
         """)
     assert r.errors == 7 && r.warnings == 0 && r.failed(false)
     for name in ["identity", "byte", "word", "same", "truth"] {
@@ -74,7 +74,7 @@ test "lint W0601 checks each output span and ignores ordinary mut pointers" {
     let r = lint_source("""
         target x86_64;
         layout Hit { key_off: u32, key_len: u32, other_off: u32 }
-        export proc bad(src: slice<u8>, hit: mut ptr<Hit>) ensures hit.key_off <= src.len { return; }
+        export proc bad(src: slice<u8>, hit: mut ptr<Hit>) ensures hit.key_off <= src.len { internal(hit); return; }
         export proc good(src: slice<u8>, hit: mut ptr<Hit>)
           ensures hit.key_off <= src.len && hit.key_len <= src.len - hit.key_off { return; }
         proc internal(hit: mut ptr<Hit>) { return; }
@@ -86,7 +86,7 @@ test "lint W0601 checks each output span and ignores ordinary mut pointers" {
 test "lint W0603 adjacent runs stop at type boundaries and private interfaces" {
     let r = lint_case("""
         target x86_64;
-        export proc put(k_off: u32, k_len: u32, v_off: u32, v_len: u32) { return; }
+        export proc put(k_off: u32, k_len: u32, v_off: u32, v_len: u32) { internal(0, 0, 0); return; }
         export proc mixed(a: u32, b: u32, c: i32, d: u32, e: u32) { return; }
         proc internal(a: u64, b: u64, c: u64) { return; }
         """)
@@ -102,16 +102,16 @@ test "lint W0603 counts distinct named tags per field and variable" {
         const ROUTE_GET = 2;
         const ROUTE_PUT = 3;
         layout Request { route: u32 }
-        proc dispatch(req: ptr<Request>) {
+        export proc dispatch(req: ptr<Request>) {
           if req.route == ROUTE_HTML { return; }
           if ROUTE_WASM == req.route { return; }
           if req.route == ROUTE_GET { return; }
           if req.route == ROUTE_PUT { return; }
         }
-        proc tags(x: u32) {
+        export proc tags(x: u32) {
           if x == ROUTE_HTML || x == ROUTE_WASM || x == ROUTE_GET { return; }
         }
-        proc separate(a: ptr<Request>, b: ptr<Request>) {
+        export proc separate(a: ptr<Request>, b: ptr<Request>) {
           if a.route == ROUTE_HTML || b.route == ROUTE_WASM || b.route == ROUTE_GET { return; }
           if b.route == ROUTE_GET || b.route == 7 { return; }
         }
@@ -125,7 +125,7 @@ test "lint W0604 lists only missing variants, including a catch-all" {
     let src = """
         target x86_64;
         enum Route: u8 { Html, Wasm, Get, Put }
-        proc dispatch(route: Route) {
+        export proc dispatch(route: Route) {
           if route == Route.Html { return; }
           else if route == Route.Wasm { return; }
           else { return; }
@@ -144,7 +144,7 @@ test "lint W0606 counts fat handles and excludes separate floating point registe
     let r = lint_case("""
         target arm64;
         export proc split(a: slice<u8>, b: slice<u8>, n: u64, key: slice<u8>) {}
-        export proc six(a: slice<u8>, b: slice<u8>, c: slice<u8>, f: f32) {}
+        export proc six(a: slice<u8>, b: slice<u8>, c: slice<u8>, f: f32) { internal(a, b, c, a); }
         proc internal(a: slice<u8>, b: slice<u8>, c: slice<u8>, d: slice<u8>) {}
         """)
     assert r.warnings == 1
@@ -156,7 +156,7 @@ test "lint W0606 counts fat handles and excludes separate floating point registe
 test "lint W0607 offset proof needs both prechecks and an exclusive loop bound" {
     let src = """
         target x86_64;
-        proc compare(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
+        export proc compare(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 ensures ret <= 1 {
           if off > arena.len { return 0; }
           lease rem: u64 = arena.len - off;
           if key.len > rem { return 0; }
@@ -181,7 +181,7 @@ test "lint W0607 offset proof needs both prechecks and an exclusive loop bound" 
 test "lint W0607 uses block entry facts, excludes exits, and preserves dynamic checks" {
     let r = lint_case("""
         target x86_64;
-        proc walk(xs: slice<u8>, n: u64) {
+        export proc walk(xs: slice<u8>, n: u64) {
           if n >= 0 {}
           for i in 0..xs.len {
             if i < xs.len {}
@@ -191,7 +191,7 @@ test "lint W0607 uses block entry facts, excludes exits, and preserves dynamic c
           }
           if n >= 0 {}
         }
-        proc no_cycle(xs: slice<u8>) {
+        export proc no_cycle(xs: slice<u8>) {
           for i in 0..xs.len {
             if i < xs.len {}
             return;
@@ -205,7 +205,7 @@ test "lint W0607 uses block entry facts, excludes exits, and preserves dynamic c
 
 test "lint W0607 diagnoses redundant KV read and write guards" {
     let r = lint_case("""
-        proc kv_key_eq(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
+        export proc kv_key_eq(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
           if off > arena.len { return 0; }
           lease rem: u64 = arena.len - off;
           if key.len > rem { return 0; }
@@ -216,7 +216,7 @@ test "lint W0607 diagnoses redundant KV read and write guards" {
           }
           return 1;
         }
-        proc kv_copy_to_arena(arena: mut slice<u8>, dst_off: u64, src: slice<u8>) -> u64 {
+        export proc kv_copy_to_arena(arena: mut slice<u8>, dst_off: u64, src: slice<u8>) -> u64 ensures ret <= 1 {
           if dst_off > arena.len { return 0; }
           lease rem: u64 = arena.len - dst_off;
           if src.len > rem { return 0; }
@@ -258,7 +258,7 @@ test "lint W0604 distinct dispatches cannot cover one another" {
     let r = lint_case("""
         target x86_64;
         enum Mode: u8 { A, B, C, D }
-        proc classify(m: Mode, flag: u8) {
+        export proc classify(m: Mode, flag: u8) {
           if flag == 0 {
             if m == Mode.A || m == Mode.B { return; }
           } else {
@@ -274,7 +274,7 @@ test "lint W0604 distinct dispatches cannot cover one another" {
 test "lint W0607 handles compound loop conditions" {
     let r = lint_case("""
         target x86_64;
-        proc scan(xs: slice<u8>, stop: u64) {
+        export proc scan(xs: slice<u8>, stop: u64) {
           for i in 0..xs.len {
             if i >= xs.len && i == stop { break; }
             if i == stop { break; }
@@ -312,7 +312,7 @@ test "lint W0608 reports actual imported global copies and resolves imported lay
         let entry = """
             target x86_64;
             import "types.mlw";
-            proc read_state(p:ptr<L>, e:E)->u64 { return p.value + state[0]; }
+            export proc read_state(p:ptr<L>, e:E)->u64 { return p.value + state[0]; }
             """
         std.sys.write_text("$dir/types.mlw", lib)?
         std.sys.write_text("$dir/main.mlw", entry)?
@@ -348,15 +348,15 @@ test "lint W0609 reports a local that takes the name of a parameter" {
     let clean = lint_source("""
         target x86_64;
         inline proc add(n: u32) -> u32 { lease m: u32 = n + 1; return m; }
-        proc f(m: u32) -> u32 { lease n: u32 = add(m); for i in 0..4 { n += i; } return n; }
-        proc g(n: u32) -> u32 { return add(n); }
+        export proc f(m: u32) -> u32 { lease n: u32 = add(m); for i in 0..4 { n += i; } return n; }
+        export proc g(n: u32) -> u32 { return add(n); }
         """)
     assert !clean.findings.any({ f => f.code == "W0609" })
 }
 
 test "lint W0610 flags unparenthesized addition and subtraction on either side of a shift" {
     for expr in ["a + b << 2", "a - b >> 2", "a << b + 2", "a >> b - 2", "a + (((b << 2) + a) & 255) << 2", "(a + b << 2)"] {
-        let r = lint_source("proc f(a: u32, b: u32) -> u32 { return $expr; }", true)
+        let r = lint_source("export proc f(a: u32, b: u32) -> u32 { return $expr; }", true)
         assert r.errors == 0 && r.warnings == 1
         assert has_lint(r, "W0610", "f", "binds more tightly", "Parenthesize")
     }
@@ -364,7 +364,7 @@ test "lint W0610 flags unparenthesized addition and subtraction on either side o
 
 test "lint W0610 respects explicit grouping and other operators" {
     for expr in ["(a + b) << 2", "(a - b) >> 2", "a << (b + 2)", "a >> (b - 2)", "a + (b << 2)", "a * b << 2"] {
-        let r = lint_source("proc f(a: u32, b: u32) -> u32 { return $expr; }", true)
+        let r = lint_source("export proc f(a: u32, b: u32) -> u32 { return $expr; }", true)
         assert r.findings.is_empty()
     }
 }

@@ -65,14 +65,14 @@ test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objc
             }
             if row.0.ends_with("switchblade_fast_search.mlw") { assert count == 6 }
             if row.0.ends_with("mw_trusted_accel.mlw") { assert count == 3 }
-            if row.0.ends_with("assemblium") { assert modules == 15 && count == 210 }
+            if row.0.ends_with("assemblium") { assert modules == 15 && count == 208 }
             if row.0.ends_with("web_kv_server") { assert count == 29 }
             if row.0.ends_with("raytracer.mlw") { assert count == 24 }
             procs += count
         }
         assert ghosts == 2
-        assert procs == 307
-        assert insns == 38280
+        assert procs == 304
+        assert insns == 38184
     }
 }
 
@@ -709,7 +709,7 @@ test "Lean rejects byte mutations across ELF headers, text, RELA, symbols, data 
             global slots: [u64; 4];
             extern proc observe();
             proc helper() {}
-            export proc f() {}
+            export proc f() { helper(); }
             """
         let comp = mallow.ir.compile_to_ir(source, .None)
         assert comp.diags.is_empty()
@@ -2691,7 +2691,7 @@ test "allow-unsafe rejects any change to the object Lean checked" {
         target x86_64;
         rodata lut: [u8; 4] = [3, 1, 4, 1];
         export global hits: u64;
-        unsafe proc raw() { lock inc qword ptr [rip + hits]; call outside; ret; }
+        export unsafe proc raw() { lock inc qword ptr [rip + hits]; call outside; ret; }
         proc pick(i: u64) -> u64 { if i < 4 { return lut[i]; } return 0; }
         export proc entry(x: u64) -> u64 { return pick(x) + 1; }
         """
@@ -2843,7 +2843,7 @@ test "allow-unsafe links safe and unsafe modules into one native object" {
             ("layout Cell { n: u64 } export io proc wrong(p: mut ptr<Cell>) { io_reclaim(comp: p); }", "Lean"),
         ] {
             let bad = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource {
-                path: "bad.mlw", src: "target x86_64; unsafe proc raw() { syscall; } $body" }], .None)
+                path: "bad.mlw", src: "target x86_64; export unsafe proc raw() { syscall; } $body" }], .None)
             assert bad.diags.is_empty()
             assert mallow.verify.build_mixed_x86(bad.modules, 0) is .Err(e) && e.message.contains(reason)
         }
@@ -3891,7 +3891,7 @@ test "certified x86 keeps a bound across a weaker test, in registers, calls and 
         ] {
             let _ = verified_probe("""
                 target x86_64(+avx2);
-                proc g(mem: mut slice<u8>, x: u64) -> u64 { if mem.len > 0 { mem[0] = u8(x); } return x + 1; }
+                export proc g(mem: mut slice<u8>, x: u64) -> u64 { if mem.len > 0 { mem[0] = u8(x); } return x + 1; }
                 export proc f(mem: mut slice<u8>, i: u64) -> u64 { $body }
                 """)?
         }
@@ -4156,7 +4156,7 @@ test "x86 loop latch keeps the positive counter refinement used by stack array i
                 """,
             """
                 target x86_64;
-                proc bidi_explicit(a:u64, b:u64, para:u32, levels:mut slice<u8>, types:mut slice<u16>, link:mut slice<u32>) {
+                export proc bidi_explicit(a:u64, b:u64, para:u32, levels:mut slice<u8>, types:mut slice<u16>, link:mut slice<u32>) {
                     slot is: [u8; 128];
                     lease sp: u64 = 0;
                     lease over_emb: u32 = 0;

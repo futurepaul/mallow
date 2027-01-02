@@ -397,6 +397,8 @@ An `unsafe` export has no such guard. The bindings can catch the mistake earlier
 | Raw assembly, [x86-64](../compiler/src/emit/elf_x86_tests.blood) and [ARM64](../compiler/src/emit/arm64_obj_tests.blood) | `--allow-unsafe` bytes compared with GNU `as` and Clang, plus a native `getpid` |
 | [FFmpeg `checkasm`](../benchmarks/ffmpeg_checkasm/README.md) | 22/22 checks on each of three seeds, for eight kernels |
 
+**Private procedures.** Before expansion, the Blood front end rejects private procedures unreachable from a local export, GPU kernel or inline procedure (`E0208`). It follows calls through all target and compile-time branches and includes every target and default of a reachable table dispatch. Each file is checked separately. This is a source diagnostic, independent of the Lean artifact checks.
+
 **Compile-time assertions.** The Blood front end evaluates `law name { expr }` during expansion. False or nonconstant laws fail with `E0205`. Within a procedure, the verifier uses known facts to prove `check static expr;` and reports `E0341` if it cannot. Neither check guarantees that a procedure computes the intended result.
 
 ## Shipped packages

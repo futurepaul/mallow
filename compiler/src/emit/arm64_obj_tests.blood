@@ -1906,7 +1906,7 @@ test "source policy A6P1 bytes equal the former ARM64 extractor and lowering can
     assert mallow.verify.encode_arm64_policy(policy, false, frames) is .Err("invalid A6P1 module")
     // Refusals keep their messages.
     for (src, message) in [
-        ("proc f() {}", "invalid A6P1 module"),
+        ("inline proc root() { f(); } proc f() {}", "invalid A6P1 module"),
         ("extern proc g(x: u64) -> u64; export proc f(x: u64) -> u64 { return g(x); }", "unbounded ARM64 call graph"),
         ("layout E { } export proc f(p: ptr<E>) {}", "A6P1 cannot describe 'f' argument 'p'"),
         ("export proc f(a: ptr<E>, b: slice<u8>) {} layout E { }", "A6P1 cannot describe 'f' argument 'a'"),
@@ -1930,7 +1930,7 @@ test "source policy MWP1 bytes equal the former x86 extractor for arguments, io 
         rodata k: [u32; 2] = [1, 2];
         extern io proc later(x: u64);
         extern proc pure(x: u64) -> u64;
-        unsafe proc raw(p: ptr) { ret; }
+        export unsafe proc raw(p: ptr) { ret; }
         io proc inner() { io_submit(comp: &h); }
         export io proc keep() { io_submit(comp: &g); inner(); }
         export io proc idle(x: u64) -> u64 { return pure(x); }
@@ -1945,7 +1945,7 @@ test "source policy MWP1 bytes equal the former x86 extractor for arguments, io 
     let empty = """
         layout E { }
         proc hidden(x: u64) -> u64 { return x; }
-        export proc f(p: ptr<E>, q: pool<E>, s: slice<E>) {}
+        export proc f(p: ptr<E>, q: pool<E>, s: slice<E>) { hidden(0); }
         """
     for (src, digest) in [
         (policy_fixture(), "560:10588120445019933610"),
@@ -1997,13 +1997,13 @@ test "source policy PTP1 bytes equal the live PTX emitter and its refusals" {
             ("gpu proc k(s: f32, xs: buffer<f32>) workgroup(8) { barrier(); }", "PTP1 kernel 'k' requires sized element buffers before scalar arguments"),
             ("gpu proc k(xs: buffer<f32>, b: u8) workgroup(8) { barrier(); }", "PTP1 kernel 'k' requires buffer, f32, u32, i32 or u64 arguments"),
             ("$one ${one.replace(" k(", " j(")}", "PTP1 supports one GPU entry per artifact"),
-            ("proc f() {}", "PTP1 requires a GPU entry"),
+            ("export proc f() {}", "PTP1 requires a GPU entry"),
         ] {
             let ir = policy_ir(.Ptx, src)
             assert mallow.verify.serialize_ptx_policy(ir) is .Err(e) && e == message
             assert emit_ptx_artifact(ir) is .Err(e) && e == message
         }
-        assert mallow.verify.serialize_ptx_policy(policy_ir(.Arm64, "proc f() {}")) is .Err("PTP1 requires target ptx")
+        assert mallow.verify.serialize_ptx_policy(policy_ir(.Arm64, "export proc f() {}")) is .Err("PTP1 requires target ptx")
         // The shipped kernels, through both paths.
         provide { std.sys.Host } {
             for name in ["gpu_swiglu_f32x4", "gpu_rmsnorm_f32x4"] {
@@ -2144,7 +2144,9 @@ test "arm64 wide module wire retains high symbol indices and rejects truncation"
     provide { mallow.verify.MwCert } {
         let src = "target arm64;\n"
         for i in 0..260 { src.push("proc local$i() -> u64 { return $i; }\n") }
-        src.push("export proc entry() -> u64 { return local259(); }")
+        src.push("export proc entry() -> u64 {")
+        for i in 0..259 { src.push("local$i();") }
+        src.push("return local259(); }")
         let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
         assert c.diags.is_empty()
         for fmt in [Arm64Format.Elf64, .MachO64] {
@@ -2334,13 +2336,13 @@ test "arm64 allow-unsafe links certified and unsafe procedures into one ELF64 or
 
 test "arm64 allow-unsafe refuses what Lean or the raw assembler cannot place" {
     provide { std.sys.Host, mallow.verify.MwCert } {
-        let raw = "target arm64; unsafe proc raw() abi aapcs64 { nop; }"
+        let raw = "target arm64; export unsafe proc raw() abi aapcs64 { nop; }"
         for (src, reason) in [
             // A safe caller has no contract for unsafe code, and a rejected safe
             // procedure stops the build whatever stands next to it.
             ("$raw export proc c(x: u64) -> u64 { raw(); return x; }", "calls unsafe procedure 'raw'"),
             ("$raw export proc wrong(x: u64, y: u64) -> u64 { return x / ((y | 1) << 1); }", "Rejected by Lean: arm64 proc 'wrong'"),
-            ("$raw proc alone(x: u64) -> u64 { return x; }", "only together with an exported one"),
+            ("$raw inline proc root(x: u64) -> u64 { return alone(x); } proc alone(x: u64) -> u64 { return x; }", "only together with an exported one"),
             ("target arm64; export unsafe proc f() abi aapcs64 { bl nobody; }", "calls 'nobody', which no module declares"),
             ("target arm64; export unsafe proc f() abi aapcs64 { b .gone; }", "no label '.gone'"),
             ("target arm64; export unsafe proc f() abi aapcs64 { wat x0; }", "wat"),
@@ -3089,7 +3091,7 @@ test "arm64 bounded fuel refuses unsafe calls recursion contracts and trapping c
         "export bounded(f) proc bad(f:u64) requires f > 0 {}",
         "export bounded(f) proc bad(f:u64) -> u64 ensures ret == 1 { return 1; }",
         "export bounded(f) proc bad(f:u64) { check f > 0; }",
-        "bounded(f) proc bad(f:u64) requires f > 0 {} export proc main() {}"
+        "bounded(f) proc bad(f:u64) requires f > 0 {} export proc main() { bad(1); }"
     ] {
         let c = mallow.ir.compile_to_ir("target arm64; $decl", .None)
         if !c.diags.is_empty() {

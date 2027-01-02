@@ -106,16 +106,16 @@ test "trusted kernel rejects forged unsound post-dominator witnessing divergent 
 // =========================================================================
 
 test "rejects OOB slice, pool, slot-array, and embedded layout-array accesses (E0341)" {
-    let oob_slice = compile_and_verify("target x86_64;\nproc f(xs: slice<u64>, i: u64) -> u64 {\n  return xs[i];\n}\n", .Some(.X86_64))
+    let oob_slice = compile_and_verify("target x86_64;\nexport proc f(xs: slice<u64>, i: u64) -> u64 {\n  return xs[i];\n}\n", .Some(.X86_64))
     assert has_diag_code(oob_slice.diags, "E0341")
 
-    let oob_pool = compile_and_verify("target x86_64;\nlayout N { v: u32 }\nproc f(p: pool<N>, i: u64) -> u32 {\n  lease ni: index<u64 in N> = index<N>(i);\n  return p[ni].v;\n}\n", .Some(.X86_64))
+    let oob_pool = compile_and_verify("target x86_64;\nlayout N { v: u32 }\nexport proc f(p: pool<N>, i: u64) -> u32 {\n  lease ni: index<u64 in N> = index<N>(i);\n  return p[ni].v;\n}\n", .Some(.X86_64))
     assert has_diag_code(oob_pool.diags, "E0341")
 
-    let oob_slot_arr = compile_and_verify("target x86_64;\nproc f(i: u64) -> u32 {\n  slot buf: [u32; 8];\n  if i <= 8 {\n    return buf[i];\n  }\n  return 0;\n}\n", .Some(.X86_64))
+    let oob_slot_arr = compile_and_verify("target x86_64;\nexport proc f(i: u64) -> u32 {\n  slot buf: [u32; 8];\n  if i <= 8 {\n    return buf[i];\n  }\n  return 0;\n}\n", .Some(.X86_64))
     assert has_diag_code(oob_slot_arr.diags, "E0341")
 
-    let oob_layout_arr = compile_and_verify("target x86_64;\nlayout St { dqt: [u16; 64] }\nproc f(st: ptr<St>, i: u64) -> u16 {\n  if i <= 64 {\n    return st.dqt[i];\n  }\n  return 0;\n}\n", .Some(.X86_64))
+    let oob_layout_arr = compile_and_verify("target x86_64;\nlayout St { dqt: [u16; 64] }\nexport proc f(st: ptr<St>, i: u64) -> u16 {\n  if i <= 64 {\n    return st.dqt[i];\n  }\n  return 0;\n}\n", .Some(.X86_64))
     assert has_diag_code(oob_layout_arr.diags, "E0341")
 }
 
@@ -125,12 +125,12 @@ test "Round 9 P0-1: empty if-body guard does not leak refinement into merge bloc
 }
 
 test "Round 6 & Round 8 P0-1: unguarded loop increment fails bounds check (E0341)" {
-    let rep = compile_and_verify("target x86_64;\nproc r8_stale_phi(xs: slice<u64>) -> u64 {\n  lease j: u64 = 0;\n  lease s: u64 = 0;\n  if xs.len > 0 {\n    while j < 100 {\n      s += xs[j];\n      j += 1;\n    }\n  }\n  return s;\n}\n", .Some(.X86_64))
+    let rep = compile_and_verify("target x86_64;\nexport proc r8_stale_phi(xs: slice<u64>) -> u64 {\n  lease j: u64 = 0;\n  lease s: u64 = 0;\n  if xs.len > 0 {\n    while j < 100 {\n      s += xs[j];\n      j += 1;\n    }\n  }\n  return s;\n}\n", .Some(.X86_64))
     assert has_diag_code(rep.diags, "E0341")
 }
 
 test "Round 8 P0-2: inferencer step cap fails closed with E0341" {
-    let compiled = mallow.ir.compile_to_ir("target x86_64;\nproc f(xs: slice<u64>) -> u64 {\n  lease s: u64 = 0;\n  for i in 0..xs.len {\n    s += xs[i];\n  }\n  return s;\n}\n", .Some(.X86_64))
+    let compiled = mallow.ir.compile_to_ir("target x86_64;\nexport proc f(xs: slice<u64>) -> u64 {\n  lease s: u64 = 0;\n  for i in 0..xs.len {\n    s += xs[i];\n  }\n  return s;\n}\n", .Some(.X86_64))
     assert compiled.diags.is_empty()
     let rep = verify_module(compiled.ir, VerifyConfig { max_steps: 2 })
     assert rep.diags.len() == 1 && rep.diags[0].code == "E0341"
@@ -178,38 +178,38 @@ test "post-dominators converge across long chains of nested inline float selects
 
 test "pool-tag laundering blocked across copies, arithmetic, joins, slots, and returns (E0359)" {
     // Laundering Pool(A) via arithmetic (`a + 0`) or joining Pool(A) with Pool(B)
-    let join_src = "target x86_64;\nlayout A { x: u32 }\nlayout B { y: u32 }\nproc bad_join(pa: pool<A>, a: index<u32 in A>, b: index<u32 in B>, flag: u64) -> u32 {\n  lease idx: u32 = u32(a);\n  if flag == 1 {\n    idx = u32(b);\n  }\n  if u64(idx) < pa.len {\n    return pa[idx].x;\n  }\n  return 0;\n}\n"
+    let join_src = "target x86_64;\nlayout A { x: u32 }\nlayout B { y: u32 }\nexport proc bad_join(pa: pool<A>, a: index<u32 in A>, b: index<u32 in B>, flag: u64) -> u32 {\n  lease idx: u32 = u32(a);\n  if flag == 1 {\n    idx = u32(b);\n  }\n  if u64(idx) < pa.len {\n    return pa[idx].x;\n  }\n  return 0;\n}\n"
     let c1 = mallow.ir.compile_to_ir(join_src, .Some(.X86_64))
     let r1 = verify_module(c1.ir, VerifyConfig.default())
     assert has_diag_code(c1.diags, "E0359") || has_diag_code(r1.diags, "E0359")
 
     // Laundering Pool(A) across a helper proc return into Pool(B)
-    let ret_src = "target x86_64;\nlayout A { x: u32 }\nlayout B { y: u32 }\nproc leak_a(a: index<u32 in A>) -> u32 {\n  return u32(a);\n}\nproc bad_ret(pb: pool<B>, a: index<u32 in A>) -> u32 {\n  lease leaked: u32 = leak_a(a);\n  if u64(leaked) < pb.len {\n    return pb[leaked].y;\n  }\n  return 0;\n}\n"
+    let ret_src = "target x86_64;\nlayout A { x: u32 }\nlayout B { y: u32 }\nproc leak_a(a: index<u32 in A>) -> u32 {\n  return u32(a);\n}\nexport proc bad_ret(pb: pool<B>, a: index<u32 in A>) -> u32 {\n  lease leaked: u32 = leak_a(a);\n  if u64(leaked) < pb.len {\n    return pb[leaked].y;\n  }\n  return 0;\n}\n"
     let c2 = mallow.ir.compile_to_ir(ret_src, .Some(.X86_64))
     let r2 = verify_module(c2.ir, VerifyConfig.default())
     assert has_diag_code(c2.diags, "E0359") || has_diag_code(r2.diags, "E0359")
 
     // Laundering via slot spill/reload
-    let slot_src = "target x86_64;\nlayout A { x: u32 }\nlayout B { y: u32 }\nproc bad_slot(pb: pool<B>, a: index<u32 in A>) -> u32 {\n  slot tmp: u32 = u32(a);\n  lease x: u32 = tmp;\n  if u64(x) < pb.len {\n    return pb[x].y;\n  }\n  return 0;\n}\n"
+    let slot_src = "target x86_64;\nlayout A { x: u32 }\nlayout B { y: u32 }\nexport proc bad_slot(pb: pool<B>, a: index<u32 in A>) -> u32 {\n  slot tmp: u32 = u32(a);\n  lease x: u32 = tmp;\n  if u64(x) < pb.len {\n    return pb[x].y;\n  }\n  return 0;\n}\n"
     let c3 = mallow.ir.compile_to_ir(slot_src, .Some(.X86_64))
     let r3 = verify_module(c3.ir, VerifyConfig.default())
     assert has_diag_code(c3.diags, "E0359") || has_diag_code(r3.diags, "E0359")
 }
 
 test "Round 7 P0-3: rejects pointer-to-memory store and GPR-to-vector pointer move (E0358)" {
-    let mem_rep = compile_and_verify("target x86_64;\nproc bad_store(dst: mut slice<u64>, p: slice<u64>) {\n  if dst.len > 0 {\n    dst[0] = p;\n  }\n}\n", .Some(.X86_64))
+    let mem_rep = compile_and_verify("target x86_64;\nexport proc bad_store(dst: mut slice<u64>, p: slice<u64>) {\n  if dst.len > 0 {\n    dst[0] = p;\n  }\n}\n", .Some(.X86_64))
     assert has_diag_code(mem_rep.diags, "E0358")
 
-    let vec_rep = compile_and_verify("target x86_64(+avx2);\nproc bad_vec(xs: slice<u64>) {\n  vmovq xmm0, rdi;\n}\n", .Some(.X86_64))
+    let vec_rep = compile_and_verify("target x86_64(+avx2);\nexport proc bad_vec(xs: slice<u64>) {\n  vmovq xmm0, rdi;\n}\n", .Some(.X86_64))
     assert has_diag_code(vec_rep.diags, "E0358")
 }
 
 test "x86 ISA table rejects narrow 8/16-bit GPR (E0354), mul byte [mem] (E0302), and non-BMI2 var shift (E0302)" {
-    let c_narrow = mallow.ir.compile_to_ir("target x86_64;\nproc bad_narrow(x: u64) {\n  add al, 1;\n}\n", .Some(.X86_64))
+    let c_narrow = mallow.ir.compile_to_ir("target x86_64;\nexport proc bad_narrow(x: u64) {\n  add al, 1;\n}\n", .Some(.X86_64))
     let r_narrow = verify_module(c_narrow.ir, VerifyConfig.default())
     assert has_diag_code(c_narrow.diags, "E0354") || has_diag_code(r_narrow.diags, "E0354")
 
-    let c_mul = mallow.ir.compile_to_ir("target x86_64;\nproc bad_mul(x: u64) {\n  mul byte [rdi];\n}\n", .Some(.X86_64))
+    let c_mul = mallow.ir.compile_to_ir("target x86_64;\nexport proc bad_mul(x: u64) {\n  mul byte [rdi];\n}\n", .Some(.X86_64))
     let r_mul = verify_module(c_mul.ir, VerifyConfig.default())
     assert has_diag_code(c_mul.diags, "E0302") || has_diag_code(r_mul.diags, "E0302")
 
@@ -221,42 +221,42 @@ test "x86 ISA table rejects narrow 8/16-bit GPR (E0354), mul byte [mem] (E0302),
     assert has_diag_code(mallow.isa.check_x86_safe_asm("mul", ["word ptr [rdi]"], f0, sp0).diags, "E0302")
     assert mallow.isa.check_x86_safe_asm("mov", ["byte ptr [rdi]", "al"], f0, sp0).diags.is_empty()
 
-    let no_bmi2 = compile_and_verify("target x86_64;\nproc bad_shift(x: u64, sh: u64) -> u64 {\n  return x >> sh;\n}\n", .Some(.X86_64))
+    let no_bmi2 = compile_and_verify("target x86_64;\nexport proc bad_shift(x: u64, sh: u64) -> u64 {\n  return x >> sh;\n}\n", .Some(.X86_64))
     assert has_diag_code(no_bmi2.diags, "E0302")
 
-    let with_bmi2 = compile_and_verify("target x86_64(+bmi2);\nproc ok_shift(x: u64, sh: u64) -> u64 {\n  return x >> sh;\n}\n", .Some(.X86_64))
+    let with_bmi2 = compile_and_verify("target x86_64(+bmi2);\nexport proc ok_shift(x: u64, sh: u64) -> u64 {\n  return x >> sh;\n}\n", .Some(.X86_64))
     assert with_bmi2.diags.is_empty()
 }
 
 test "rejects direct and mutual recursion (E0356)" {
-    let direct = mallow.ir.compile_to_ir("target x86_64;\nproc rec(n: u64) -> u64 {\n  return rec(n);\n}\n", .Some(.X86_64))
+    let direct = mallow.ir.compile_to_ir("target x86_64;\nexport proc rec(n: u64) -> u64 {\n  return rec(n);\n}\n", .Some(.X86_64))
     let r_direct = verify_module(direct.ir, VerifyConfig.default())
     assert has_diag_code(direct.diags, "E0356") || has_diag_code(r_direct.diags, "E0356")
 
-    let mutual = mallow.ir.compile_to_ir("target x86_64;\nproc a(n: u64) -> u64 {\n  return b(n);\n}\nproc b(n: u64) -> u64 {\n  return a(n);\n}\n", .Some(.X86_64))
+    let mutual = mallow.ir.compile_to_ir("target x86_64;\nexport proc a(n: u64) -> u64 {\n  return b(n);\n}\nproc b(n: u64) -> u64 {\n  return a(n);\n}\n", .Some(.X86_64))
     let r_mutual = verify_module(mutual.ir, VerifyConfig.default())
     assert has_diag_code(mutual.diags, "E0356") || has_diag_code(r_mutual.diags, "E0356")
 }
 
 test "Round 9 P0-4 & P0-3: rejects io_reclaim on gpu_in_flight (E0346) and live ymm across gpu_dispatch (E0324)" {
-    let r9_p0_4 = compile_and_verify("target x86_64, ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nio proc bad_reclaim(v: mut vram<f32>) {\n  gpu_dispatch(k, 1, (v));\n  io_reclaim(v);\n  gpu_wait();\n}\n", .Some(.X86_64))
+    let r9_p0_4 = compile_and_verify("target x86_64, ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nexport io proc bad_reclaim(v: mut vram<f32>) {\n  gpu_dispatch(k, 1, (v));\n  io_reclaim(v);\n  gpu_wait();\n}\n", .Some(.X86_64))
     assert has_diag_code(r9_p0_4.diags, "E0346")
 
-    let r9_p0_3_bad = compile_and_verify("target x86_64(+avx2), ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nproc bad_ymm(v: mut vram<f32>) {\n  vpxor ymm0, ymm0, ymm0;\n  gpu_dispatch(k, 1, (v));\n  gpu_wait();\n}\n", .Some(.X86_64))
+    let r9_p0_3_bad = compile_and_verify("target x86_64(+avx2), ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nexport proc bad_ymm(v: mut vram<f32>) {\n  vpxor ymm0, ymm0, ymm0;\n  gpu_dispatch(k, 1, (v));\n  gpu_wait();\n}\n", .Some(.X86_64))
     assert has_diag_code(r9_p0_3_bad.diags, "E0324")
 
-    let r9_p0_3_ok = compile_and_verify("target x86_64(+avx2), ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nproc ok_ymm(v: mut vram<f32>) {\n  vpxor ymm0, ymm0, ymm0;\n  vzeroupper;\n  gpu_dispatch(k, 1, (v));\n  gpu_wait();\n}\n", .Some(.X86_64))
+    let r9_p0_3_ok = compile_and_verify("target x86_64(+avx2), ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nexport proc ok_ymm(v: mut vram<f32>) {\n  vpxor ymm0, ymm0, ymm0;\n  vzeroupper;\n  gpu_dispatch(k, 1, (v));\n  gpu_wait();\n}\n", .Some(.X86_64))
     assert r9_p0_3_ok.diags.is_empty()
 }
 
 test "rejects read-only write (E0342), aliased mut slices (E0348), ensures violation (E0349), and GPU alignment/divergence (E0344/E0365)" {
-    let ro = compile_and_verify("target x86_64;\nproc bad_ro(xs: slice<u64>) {\n  if xs.len > 0 {\n    xs[0] = 7;\n  }\n}\n", .Some(.X86_64))
+    let ro = compile_and_verify("target x86_64;\nexport proc bad_ro(xs: slice<u64>) {\n  if xs.len > 0 {\n    xs[0] = 7;\n  }\n}\n", .Some(.X86_64))
     assert has_diag_code(ro.diags, "E0342")
 
-    let alias = compile_and_verify("target x86_64;\nproc sink(a: mut slice<u64>, b: mut slice<u64>) {\n}\nproc bad_alias(x: mut slice<u64>) {\n  sink(x, x);\n}\n", .Some(.X86_64))
+    let alias = compile_and_verify("target x86_64;\nproc sink(a: mut slice<u64>, b: mut slice<u64>) {\n}\nexport proc bad_alias(x: mut slice<u64>) {\n  sink(x, x);\n}\n", .Some(.X86_64))
     assert has_diag_code(alias.diags, "E0348")
 
-    let bad_ens = compile_and_verify("target x86_64;\nproc bad_ens(xs: slice<u64>, n: u64) -> u64\n  ensures ret <= xs.len\n{\n  return n;\n}\n", .Some(.X86_64))
+    let bad_ens = compile_and_verify("target x86_64;\nexport proc bad_ens(xs: slice<u64>, n: u64) -> u64\n  ensures ret <= xs.len\n{\n  return n;\n}\n", .Some(.X86_64))
     assert has_diag_code(bad_ens.diags, "E0349")
 
     let bad_align = compile_and_verify("target ptx;\ngpu proc bad_v4(a: buffer<f32>) workgroup(64) {\n  lease idx: u32 = local_id.x;\n  if u64(idx) + 4 <= a.len {\n    lease v: f32x4 = ld_v4_f32(a, idx);\n  }\n}\n", .Some(.Ptx))
@@ -765,7 +765,7 @@ test "little-endian slice loads retain exact unsigned bounds in inference and re
     for width in [2u64, 4u64, 8u64] {
         let bits = width * 8
         let src = """
-            proc read_le(b: slice<u8>) -> u64 {
+            export proc read_le(b: slice<u8>) -> u64 {
               if b.len < $width { return 0; }
               return u64(load_u${bits}_le(b, 0));
             }
@@ -798,14 +798,14 @@ test "check static fails closed for negative signed values, unknowns and non-boo
         "if n < 10 {} check static n < 10;",
         "lease y: i64 = -1; check static y > 0xffffffffffffffff;"
     ] {
-        let r = compile_and_verify("proc f(n: u64) { $body }", .Some(.X86_64))
+        let r = compile_and_verify("export proc f(n: u64) { $body }", .Some(.X86_64))
         assert has_diag_code(r.diags, "E0341")
     }
 }
 
 test "check static uses branch, boolean, signed and high-bit constant facts" {
     let r = compile_and_verify("""
-        proc guarded(xs: slice<u64>, i: u64) {
+        export proc guarded(xs: slice<u64>, i: u64) {
           lease y: i64 = 10;
           check static y >= 5;
           check static true;
@@ -822,7 +822,7 @@ test "check static uses branch, boolean, signed and high-bit constant facts" {
 
 test "runtime check refines the continuation within and across blocks" {
     let r = compile_and_verify("""
-        proc guarded(xs: slice<u64>, i: u64) -> u64 {
+        export proc guarded(xs: slice<u64>, i: u64) -> u64 {
           check i < xs.len;
           check static i < xs.len;
           if i > 0 { return xs[i]; }
@@ -833,18 +833,18 @@ test "runtime check refines the continuation within and across blocks" {
     assert r.diags.is_empty()
     assert r.total_checks == 4 && r.elided_checks == 3
     assert r.procs[0].proved_assertions.len() == 1
-    let always = compile_and_verify("proc trap_now() { check 5 < 1; }", .Some(.X86_64))
+    let always = compile_and_verify("export proc trap_now() { check 5 < 1; }", .Some(.X86_64))
     assert always.diags.is_empty() && always.elided_checks == 0
 }
 
 test "Round 11 negation wraps at signed minima and preserves safe intervals" {
     for ty in ["i32", "i64"] {
-        let neg = "proc f(x: $ty) { if x < 0 { check static -x > 0; } }"
+        let neg = "export proc f(x: $ty) { if x < 0 { check static -x > 0; } }"
         assert has_diag_code(compile_and_verify(neg, .Some(.X86_64)).diags, "E0341")
         let guarded = neg.replace("x < 0", "x < 0 && x >= -100")
         assert compile_and_verify(guarded, .Some(.X86_64)).diags.is_empty()
     }
-    let min = "proc f(x: i32) { if x == -2147483648 { lease y: i32 = -x; check static y > 0; } }"
+    let min = "export proc f(x: i32) { if x == -2147483648 { lease y: i32 = -x; check static y > 0; } }"
     assert has_diag_code(compile_and_verify(min, .Some(.X86_64)).diags, "E0341")
     assert compile_and_verify(min.replace("y > 0", "y == -2147483648"), .Some(.X86_64)).diags.is_empty()
 }
@@ -853,9 +853,9 @@ test "signed division requires both a nonzero divisor and an overflow guard" {
     for target in [mallow.syntax.TargetArch.X86_64, .Arm64] {
         for (ty, min) in [("i8", "-128"), ("i16", "-32768"), ("i32", "-2147483648"), ("i64", "-9223372036854775808")] {
             let guard = "d == 0 || n == $min"
-            let src = "proc f(n: $ty, d: $ty) -> $ty { if $guard { return 0; } return n / d; }"
+            let src = "export proc f(n: $ty, d: $ty) -> $ty { if $guard { return 0; } return n / d; }"
             assert compile_and_verify(src, .Some(target)).diags.is_empty()
-            let positive = "proc f(n: $ty, d: $ty) -> $ty { if d != 0 && n != $min { return n % d; } return 0; }"
+            let positive = "export proc f(n: $ty, d: $ty) -> $ty { if d != 0 && n != $min { return n % d; } return 0; }"
             assert compile_and_verify(positive, .Some(target)).diags.is_empty()
             for weak in ["d == 0", "n == $min", "d == 0 || n == -1"] {
                 assert check_has_code(src.replace(guard, weak), .Some(target), "E0341")
@@ -867,7 +867,7 @@ test "signed division requires both a nonzero divisor and an overflow guard" {
 
 test "signed division by min with a negative upper bound excludes zero and minus one" {
     for ty in ["i32", "i64"] {
-        let src = "proc f(n: $ty, d: $ty) -> $ty { return n / min(d, $ty(-2)); }"
+        let src = "export proc f(n: $ty, d: $ty) -> $ty { return n / min(d, $ty(-2)); }"
         assert compile_and_verify(src, .None).diags.is_empty()
         assert check_has_code(src.replace("-2", "-1"), .None, "E0341")
     }
@@ -875,7 +875,7 @@ test "signed division by min with a negative upper bound excludes zero and minus
 
 test "Round 11 scans and division check nonzero at the operation width" {
     for body in ["bsf reg32(d), x;", "bsr reg32(d), x;", "tzcnt reg32(d), x;", "d = d / u32(x);", "d = d % u32(x);"] {
-        let src = "proc f(x: u64) -> u32 { lease d: u32 = 1; if x >= 1 { $body } return d; }"
+        let src = "export proc f(x: u64) -> u32 { lease d: u32 = 1; if x >= 1 { $body } return d; }"
         assert has_diag_code(compile_and_verify(src, .Some(.X86_64)).diags, "E0341")
         let bounded = src.replace("x >= 1", "x >= 1 && x <= 4294967295")
         assert compile_and_verify(bounded, .Some(.X86_64)).diags.is_empty()
@@ -886,7 +886,7 @@ test "Round 11 scans and division check nonzero at the operation width" {
 
 test "mixed-width division widens before arithmetic but a narrow IR operation still checks the low word" {
     for op in ["/", "%"] {
-        let src = "proc f(x: u64) -> u32 { lease d: u32 = 1; if x == 4294967296 { d = d $op x; } return d; }"
+        let src = "export proc f(x: u64) -> u32 { lease d: u32 = 1; if x == 4294967296 { d = d $op x; } return d; }"
         let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
         assert c.diags.is_empty()
         assert verify_module(c.ir, VerifyConfig.default()).diags.is_empty()
@@ -906,7 +906,7 @@ test "Round 11 bswap and vmovq write hardware width and SIMD displacement must f
     for body in ["bswap b;", "bswap reg32(b);", "vmovq xmm0, x; vmovq b, xmm0;"] {
         let src = """
             target x86_64(+avx2);
-            proc f(x: u64, tab: slice<u64>) -> u64 {
+            export proc f(x: u64, tab: slice<u64>) -> u64 {
               if tab.len < 256 { return 0; }
               lease b: u8 = u8(x);
               $body
@@ -917,7 +917,7 @@ test "Round 11 bswap and vmovq write hardware width and SIMD displacement must f
         let masked = src.replace("tab[b]", "tab[b & 255]")
         assert compile_and_verify(masked, .Some(.X86_64)).diags.is_empty()
     }
-    let disp = "target x86_64(+avx2); proc f(xs: slice<u8>) { vmovdqu ymm0, [xs.ptr + 9223372036854775807]; vzeroupper; }"
+    let disp = "target x86_64(+avx2); export proc f(xs: slice<u8>) { vmovdqu ymm0, [xs.ptr + 9223372036854775807]; vzeroupper; }"
     assert has_diag_code(compile_and_verify(disp, .Some(.X86_64)).diags, "E0341")
 }
 
@@ -980,7 +980,7 @@ priv fn assert_unproved(ir: mallow.ir.IrModule) {
 
 test "Round 11 narrowing copies, phi arguments, tags and extrema cannot constrain the source" {
     let copy = """
-        proc f(n: u64) -> u64 {
+        export proc f(n: u64) -> u64 {
           if n >= 4294967296 { if n < 4294967304 {
             lease b: u8 = n;
             return u64(100) / u64(b);
@@ -995,7 +995,7 @@ test "Round 11 narrowing copies, phi arguments, tags and extrema cannot constrai
     assert_unproved(copied.ir)
     let phi = """
         inline proc id(x: u64) -> u32 { return x; }
-        proc f(xs: slice<u64>, x: u64) -> u64 {
+        export proc f(xs: slice<u64>, x: u64) -> u64 {
           lease r: u32 = id(x);
           if r < 16 { if xs.len >= 16 { return xs[x]; } }
           return 0;
@@ -1010,7 +1010,7 @@ test "Round 11 narrowing copies, phi arguments, tags and extrema cannot constrai
     }
     let tag = """
         layout P { a: u64, }
-        proc f(x: i64) {
+        export proc f(x: i64) {
           lease d: index<u32 in P> = index<P>(x);
           if d >= 1 { check static x >= 1; }
         }
@@ -1028,9 +1028,9 @@ test "Round 11 narrowing copies, phi arguments, tags and extrema cannot constrai
     } else { false }
     assert forged
     assert_unproved(tagged.ir)
-    let max = "proc f(y: u64) { lease z: u32 = 0; lease m: u32 = max(z, y); check static y <= 4294967295; }"
+    let max = "export proc f(y: u64) { lease z: u32 = 0; lease m: u32 = max(z, y); check static y <= 4294967295; }"
     assert has_diag_code(compile_and_verify(max, .Some(.X86_64)).diags, "E0341")
-    let min = "proc f(y: u64) { lease z: u32 = 1; lease m: u32 = min(z, y); check static m <= y; }"
+    let min = "export proc f(y: u64) { lease z: u32 = 1; lease m: u32 = min(z, y); check static m <= y; }"
     // min is now computed as u64. Truncating that unsigned result can only
     // decrease it, so m <= y is sound. A narrow call itself has no such proof.
     assert compile_and_verify(min, .Some(.Wasm32)).diags.is_empty()
@@ -1043,11 +1043,11 @@ test "Round 11 narrowing copies, phi arguments, tags and extrema cannot constrai
 }
 
 test "Round 11 only substitute representable return values and call arguments in contracts" {
-    let ret = "proc id(x: u64) -> u32 ensures ret == x { return x; }"
+    let ret = "export proc id(x: u64) -> u32 ensures ret == x { return x; }"
     assert has_diag_code(compile_and_verify(ret, .Some(.X86_64)).diags, "E0349")
     let fit = ret.replace("ensures", "requires x <= 4294967295 ensures")
     assert compile_and_verify(fit, .Some(.X86_64)).diags.is_empty()
-    let arg = "proc h(x: u8) requires x >= 1 {} proc f() { h(256); }"
+    let arg = "proc h(x: u8) requires x >= 1 {} export proc f() { h(256); }"
     assert has_diag_code(compile_and_verify(arg, .Some(.Wasm32)).diags, "E0341")
 }
 
@@ -1063,17 +1063,17 @@ priv fn check_rejected_arithmetic(src: str, target: mallow.syntax.TargetArch, me
 test "Round 11 unsigned extrema reject ambiguous signed comparisons on every CPU target" {
     for target in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
         for name in ["min_u64", "max_u64"] {
-            let src = "proc f(a: i64) -> i64 { lease five: i64 = 5; return ${name}(a, five); }"
+            let src = "export proc f(a: i64) -> i64 { lease five: i64 = 5; return ${name}(a, five); }"
             check_rejected_arithmetic(src, target, "$name requires u64 operands")
             assert compile_and_verify(src.replace("i64", "u64"), .Some(target)).diags.is_empty()
         }
-        let cast = "proc f(m: i64) { if m < 10 { check static u64(m) < 10; } }"
+        let cast = "export proc f(m: i64) { if m < 10 { check static u64(m) < 10; } }"
         assert has_diag_code(compile_and_verify(cast, .Some(target)).diags, "E0341")
     }
 }
 
 test "Round 11 mixed sign sums and signed remainders lose unsigned upper bounds" {
-    let sum = "proc f(a: i64) { lease z: u64 = 5; if a < 5 { check static z + a < 10; } }"
+    let sum = "export proc f(a: i64) { lease z: u64 = 5; if a < 5 { check static z + a < 10; } }"
     check_rejected_arithmetic(sum, .X86_64, "mixed signed and unsigned operands")
     let gpu = """
         target ptx;
@@ -1086,7 +1086,7 @@ test "Round 11 mixed sign sums and signed remainders lose unsigned upper bounds"
         }
         """
     check_rejected_arithmetic(gpu, .Ptx, "mixed signed and unsigned operands")
-    let rem = "proc f(x: u64, y: i64) { if y == 10 { check static x % y < 10; } }"
+    let rem = "export proc f(x: u64, y: i64) { if y == 10 { check static x % y < 10; } }"
     check_rejected_arithmetic(rem, .X86_64, "mixed signed and unsigned operands")
     assert compile_and_verify(rem.replace("i64", "u64"), .Some(.X86_64)).diags.is_empty()
 }
@@ -1117,7 +1117,7 @@ test "Round 11 GPU dispatch checks every kernel requirement against host argumen
 test "Round 11 I/O submission and reclaim require unique buffer identities after a join" {
     for action in ["io_submit", "io_reclaim"] {
         let src = """
-            io proc f(b: mut slice<u8>, c: mut slice<u8>, z: u64) {
+            export io proc f(b: mut slice<u8>, c: mut slice<u8>, z: u64) {
               lease d: mut slice<u8> = b;
               if z > 3 { d = c; }
               $action(d);
@@ -1128,16 +1128,16 @@ test "Round 11 I/O submission and reclaim require unique buffer identities after
 }
 
 test "Round 11 unsigned predicate constants survive substitution without DBM overflow" {
-    let bad = "proc f() -> u64 ensures ret >= 18446744073709551615 { return 0; }"
+    let bad = "export proc f() -> u64 ensures ret >= 18446744073709551615 { return 0; }"
     assert has_diag_code(compile_and_verify(bad, .Some(.X86_64)).diags, "E0349")
     let good = bad.replace("return 0", "return 18446744073709551615")
     assert compile_and_verify(good, .Some(.X86_64)).diags.is_empty()
-    let call = "proc h(x: u64) requires x >= 18446744073709551615 {} proc f() { h(0); }"
+    let call = "proc h(x: u64) requires x >= 18446744073709551615 {} export proc f() { h(0); }"
     assert has_diag_code(compile_and_verify(call, .Some(.X86_64)).diags, "E0341")
-    let signed = "proc f() -> i64 ensures ret >= -1 { return -1; }"
+    let signed = "export proc f() -> i64 ensures ret >= -1 { return -1; }"
     assert compile_and_verify(signed, .Some(.X86_64)).diags.is_empty()
     for req in ["xs.len >= 9223372036854775808", "9223372036854775808 <= xs.len"] {
-        let src = "proc f(xs: slice<u64>) -> u64 requires $req { return xs[99]; }"
+        let src = "export proc f(xs: slice<u64>) -> u64 requires $req { return xs[99]; }"
         assert has_diag_code(compile_and_verify(src, .Some(.X86_64)).diags, "E0341")
     }
 }
@@ -1153,7 +1153,7 @@ test "Round 12 widening signed known bits preserves the sign and low alignment" 
     for target in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
         for ty in ["i8", "i16", "i32"] {
             for expr in ["4294967296 & n", "0 | n", "0 ^ n"] {
-                let src = "proc f() { lease n: $ty = -1; check static ($expr) <= 4294967295; }"
+                let src = "export proc f() { lease n: $ty = -1; check static ($expr) <= 4294967295; }"
                 assert has_diag_code(compile_and_verify(src, .Some(target)).diags, "E0341")
                 assert compile_and_verify(src.replace("-1", "1"), .Some(target)).diags.is_empty()
             }
@@ -1163,7 +1163,7 @@ test "Round 12 widening signed known bits preserves the sign and low alignment" 
 
 test "Round 12 equality never zero extends a negative i32 onto an i64" {
     for comparison in ["x == n", "n == x", "!(x != n)"] {
-        let src = "proc f(x: i64) { lease n: i32 = -1; if $comparison { check static x > 0; } }"
+        let src = "export proc f(x: i64) { lease n: i32 = -1; if $comparison { check static x > 0; } }"
         assert has_diag_code(compile_and_verify(src, .Some(.X86_64)).diags, "E0341")
         assert compile_and_verify(src.replace("x > 0", "x < 0"), .Some(.X86_64)).diags.is_empty()
     }
@@ -1171,7 +1171,7 @@ test "Round 12 equality never zero extends a negative i32 onto an i64" {
 
 test "Round 12 raw bool memory needs normalization before indexing two elements" {
     let src = """
-        proc f(flags: slice<bool>, xs: slice<u8>) -> u8 {
+        export proc f(flags: slice<bool>, xs: slice<u8>) -> u8 {
           if flags.len == 0 || xs.len < 2 { return 0; }
           return xs[flags[0]];
         }
@@ -1189,7 +1189,7 @@ test "Round 12 raw bool memory needs normalization before indexing two elements"
 test "Round 12 raw bool bounds apply to fields, arrays, pools and globals" {
     let decl = "layout Flags { flag: bool, bits: [bool; 2], } global global_bits: [bool; 4];"
     for expr in ["p.flag", "p.bits[0]", "rows[0].flag", "global_bits[0]"] {
-        let src = "$decl proc f(p: ptr<Flags>, rows: pool<Flags>) { if rows.len > 0 { check static u64($expr) <= 1; } }"
+        let src = "$decl export proc f(p: ptr<Flags>, rows: pool<Flags>) { if rows.len > 0 { check static u64($expr) <= 1; } }"
         assert has_diag_code(compile_and_verify(src, .Some(.X86_64)).diags, "E0341")
         assert compile_and_verify(src.replace("<= 1", "<= 255"), .Some(.X86_64)).diags.is_empty()
     }
@@ -1199,20 +1199,20 @@ test "Round 12 mixed u32 and narrow signed comparisons cannot fold or refine" {
     for target in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
         for ty in ["i8", "i16", "i32"] {
             for cmp in ["u < s", "s > u", "s == u", "u != s", "s >= u", "u <= s"] {
-                let src = "proc f(u: u32, s: $ty) -> bool { return $cmp; }"
+                let src = "export proc f(u: u32, s: $ty) -> bool { return $cmp; }"
                 let c = mallow.ir.compile_to_ir(src, .Some(target))
                 let ok_rej = has_diag_code(c.diags, "E0302") || has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0302")
                 assert ok_rej
             }
-            let fold = "proc f() { lease u: u32 = 4294967295; lease s: $ty = 0; check static u < s; }"
+            let fold = "export proc f() { lease u: u32 = 4294967295; lease s: $ty = 0; check static u < s; }"
             let fc = mallow.ir.compile_to_ir(fold, .Some(target))
             let frep = verify_module(fc.ir, VerifyConfig.default())
             assert (has_diag_code(fc.diags, "E0302") || has_diag_code(frep.diags, "E0302")) && frep.elided_checks == 0
-            let branch = "proc f(x: $ty) { if x < u32(2) { check static x < 2; } }"
+            let branch = "export proc f(x: $ty) { if x < u32(2) { check static x < 2; } }"
             let bc = mallow.ir.compile_to_ir(branch, .Some(target))
             let brep = verify_module(bc.ir, VerifyConfig.default())
             assert (has_diag_code(bc.diags, "E0302") || has_diag_code(brep.diags, "E0302")) && brep.elided_checks == 0
-            let cast = "proc f(u: u32, s: $ty) -> bool { return i64(u) < i64(s); }"
+            let cast = "export proc f(u: u32, s: $ty) -> bool { return i64(u) < i64(s); }"
             assert compile_and_verify(cast, .Some(target)).diags.is_empty()
         }
     }
@@ -1235,7 +1235,7 @@ test "Round 12 direct and transitive callees cannot write in-flight globals" {
         global data: [u64; 8];
         global other: [u64; 8];
         proc write_data() { data[0] = 5; }
-        proc relay() { write_data(); }
+        export proc relay() { write_data(); }
         export io proc f() {
           io_submit(data);
           relay();
@@ -1258,8 +1258,8 @@ test "Round 13 vector values cannot survive calls even through branches or loop 
     for ty in ["v128", "v256"] {
         let prefix = """
             target x86_64(+avx2);
-            proc helper() {}
-            proc f(b:mut slice<u8>, c:u64) requires b.len >= 32 {
+            export proc helper() {}
+            export proc f(b:mut slice<u8>, c:u64) requires b.len >= 32 {
                 lease v:$ty;
                 vmovdqu v, [b.ptr];
                 vzeroupper;
@@ -1285,7 +1285,7 @@ test "Round 13 vector values cannot survive calls even through branches or loop 
 }
 
 test "Round 13 vector register budget and raw physical aliases" {
-    let prefix = "target x86_64(+avx2); proc f() { "
+    let prefix = "target x86_64(+avx2); export proc f() { "
     for i in 0..16 { prefix.push("lease a$i:v128; vpxor a$i, a$i, a$i; ") }
     assert compile_and_verify("$prefix }", .None).diags.is_empty()
     // The first 16 are dead when `last` is written, so it can take one of their registers.
@@ -1297,7 +1297,7 @@ test "Round 13 vector register budget and raw physical aliases" {
     for reg in ["xmm0", "ymm15"] {
         let c = mallow.ir.compile_to_ir("$prefix vpand a0, a1, $reg; }", .None)
         assert has_diag_code(c.diags, "E0302")
-        let abi = "target x86_64(+avx2); proc f() { vpxor $reg, $reg, $reg; vzeroupper; }"
+        let abi = "target x86_64(+avx2); export proc f() { vpxor $reg, $reg, $reg; vzeroupper; }"
         assert compile_and_verify(abi, .None).diags.is_empty()
     }
 }
@@ -1306,12 +1306,12 @@ test "Round 13 mixed signedness in ensures rejects definitions and extern signat
     for pred in ["ret <= x", "x >= ret", "ret >= 0 && ret < x", "ret < buf.len"] {
         let sig = "proc f(x:u64, buf:slice<u8>)->i64 ensures $pred"
         assert has_diag_code(compile_and_verify("extern $sig;", .None).diags, "E0302")
-        assert has_diag_code(compile_and_verify("$sig { return 0; }", .None).diags, "E0302")
+        assert has_diag_code(compile_and_verify("export $sig { return 0; }", .None).diags, "E0302")
     }
     assert compile_and_verify("extern proc f(x:i64)->i64 ensures ret <= x && ret >= 0;", .None).diags.is_empty()
     let search = "proc find(xs:slice<u8>)->i64 ensures ret >= -1 && ret < xs.len"
-    assert compile_and_verify("$search { return -1; }", .None).diags.is_empty()
-    assert has_diag_code(compile_and_verify("$search { return -2; }", .None).diags, "E0349")
+    assert compile_and_verify("export $search { return -1; }", .None).diags.is_empty()
+    assert has_diag_code(compile_and_verify("export $search { return -2; }", .None).diags, "E0349")
     assert has_diag_code(compile_and_verify("extern $search;", .None).diags, "E0302")
 }
 
@@ -1320,7 +1320,7 @@ test "Round 13 callee reads of in-flight globals include fields and transitive c
         global data: [u64; 8];
         global spare: [u64; 8];
         proc peek()->u64 { return data[0]; }
-        proc relay()->u64 { return peek(); }
+        export proc relay()->u64 { return peek(); }
         export io proc f() {
           io_submit(data);
           relay();
@@ -1447,7 +1447,7 @@ test "SIMD pointer extents and slice alignment follow the declared pointee" {
     let src = """
         target x86_64(+avx2);
         layout V { a:u32, b:u32, c:u32, d:u32 }
-        proc f(s:slice<V>) requires s.len > 0 {
+        export proc f(s:slice<V>) requires s.len > 0 {
             lease v:v128;
             vmovdqa v, [s.ptr];
         }
@@ -1458,7 +1458,7 @@ test "SIMD pointer extents and slice alignment follow the declared pointee" {
 
 test "vector definitions must reach every read across joins, loops and vzeroupper" {
     for ty in ["v128", "v256", "v512"] {
-        let prefix = "target x86_64(+avx2,+avx512f,+avx512bw); proc f(s:mut slice<u8>, n:u64) requires s.len >= 64 { lease v:$ty;"
+        let prefix = "target x86_64(+avx2,+avx512f,+avx512bw); export proc f(s:mut slice<u8>, n:u64) requires s.len >= 64 { lease v:$ty;"
         let init = if ty == "v512" { "vpxord v, v, v;" } else { "vpxor v, v, v;" }
         let store = if ty == "v512" { "vmovdqu8 [s.ptr], v;" } else { "vmovdqu [s.ptr], v;" }
         for body in [
@@ -1482,7 +1482,7 @@ test "vector definitions must reach every read across joins, loops and vzerouppe
 }
 
 test "read-only views can alias but I/O ownership transfer requires a unique buffer" {
-    let src = "io proc f(s:slice<u8>) { io_submit(s); }"
+    let src = "export io proc f(s:slice<u8>) { io_submit(s); }"
     assert has_diag_code(compile_and_verify(src, .Some(.X86_64)).diags, "E0346")
     let borrowed = src.replace("s:slice", "s:mut slice")
     assert has_diag_code(compile_and_verify(borrowed, .Some(.X86_64)).diags, "E0346")
@@ -1497,17 +1497,17 @@ test "nested fields require each array bound, pool bound, tag and write permissi
         """
     for stmt in ["return s[0].h[i];", "s[0].h[i] = 1;", "s[0].h[16] = 1;", "return s[0].h[-1];",
                  "s[0].m[i].px = 1;", "return s[0].m[i].px;", "s[1].w.px = 1;"] {
-        let src = "$decl proc bad(s:mut pool<S>,i:u64)->u32 { if s.len>0 { $stmt } return 0; }"
+        let src = "$decl export proc bad(s:mut pool<S>,i:u64)->u32 { if s.len>0 { $stmt } return 0; }"
         assert check_has_code(src, .None, "E0341")
     }
     for guard in ["i < 3", "j < 4", "i < 3 && j < 5"] {
-        let src = "$decl proc bad(p:mut ptr<Root>,i:u64,j:u64) { if $guard { p.a[i].m[j].pct = 3; } }"
+        let src = "$decl export proc bad(p:mut ptr<Root>,i:u64,j:u64) { if $guard { p.a[i].m[j].pct = 3; } }"
         assert check_has_code(src, .None, "E0341")
     }
-    assert check_has_code("$decl proc bad(s:pool<S>) { if s.len>0 { s[0].w.px=1; } }", .None, "E0302")
-    assert check_has_code("$decl proc bad(p:ptr<S>) { p.w.pct=1; }", .None, "E0302")
-    assert check_has_code("$decl proc bad(s:pool<S>,i:i64)->u32 { if s.len>0 && i<16 { return s[0].h[i]; } return 0; }", .None, "E0341")
-    assert check_has_code("$decl proc bad(s:mut pool<S>,k:index<u64 in Len>) { if k<s.len { s[k].h[1]=1; } }", .None, "E0359")
+    assert check_has_code("$decl export proc bad(s:pool<S>) { if s.len>0 { s[0].w.px=1; } }", .None, "E0302")
+    assert check_has_code("$decl export proc bad(p:ptr<S>) { p.w.pct=1; }", .None, "E0302")
+    assert check_has_code("$decl export proc bad(s:pool<S>,i:i64)->u32 { if s.len>0 && i<16 { return s[0].h[i]; } return 0; }", .None, "E0341")
+    assert check_has_code("$decl export proc bad(s:mut pool<S>,k:index<u64 in Len>) { if k<s.len { s[k].h[1]=1; } }", .None, "E0359")
 }
 
 test "x86 and arm64 narrow parameter bounds are exact and target specific" {
@@ -1528,7 +1528,7 @@ test "x86 and arm64 narrow parameter bounds are exact and target specific" {
 
 test "short circuit bounds require the enabling edge" {
     for guard in ["i <= s.len && s[i] == 0", "i < s.len || s[i] == 0", "i > s.len || s[i] == 0"] {
-        assert check_has_code("proc f(s:slice<u8>,i:u64) { if $guard { return; } }", .None, "E0341")
+        assert check_has_code("export proc f(s:slice<u8>,i:u64) { if $guard { return; } }", .None, "E0341")
     }
 }
 
@@ -1563,7 +1563,7 @@ test "typed rodata initializer lengths use the declared element count" {
 
 test "unsupported safe x86 rotate and crc32 instructions fail during check" {
     for op in ["rol", "ror", "crc32"] {
-        let r = compile_and_verify("target x86_64; proc f(x:u64,y:u64) { $op x,y; }", .None)
+        let r = compile_and_verify("target x86_64; export proc f(x:u64,y:u64) { $op x,y; }", .None)
         assert r.diags.any { d => d.code == "E0302" && d.message.contains(op) && d.message.contains("allowlist") }
     }
 }
@@ -2229,7 +2229,7 @@ test "little-endian stores require a writable byte slice and the entire width in
     for bits in [16u32, 32u32, 64u32] {
         let width = bits / 8
         let src = """
-            proc put(b:mut slice<u8>, i:u64, v:u$bits) {
+            export proc put(b:mut slice<u8>, i:u64, v:u$bits) {
               if b.len >= $width {
                 if i <= b.len - $width { store_u${bits}_le(b, i, v); }
               }
@@ -2280,7 +2280,7 @@ test "arm64 crypto leases check features, arrangements and accumulator initializ
     }
     for op in ["aese x.4s, k.4s", "pmull x.1q, k.2d, k.2d", "pmull2 x.1q, k.1d, k.1d",
                "sha256h x.4s, k.4s, k.4s", "sha256h2 x, k, k", "sha256su1 x.4s, k.4s"] {
-        let src = "target arm64(+aes,+pmull,+sha2); proc f() { lease x:v128; lease k:v128; $op; }"
+        let src = "target arm64(+aes,+pmull,+sha2); export proc f() { lease x:v128; lease k:v128; $op; }"
         assert has_diag_code(mallow.ir.compile_to_ir(src, .None).diags, "E0302")
     }
 }

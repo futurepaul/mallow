@@ -157,6 +157,8 @@ See `mallow --help` for output formats and launch options. For `pack`, copy a re
 | `gpu proc … workgroup(64)` | A GPU kernel. |
 | `unsafe proc` | Raw instructions, not certified. Needs `--allow-unsafe`. |
 
+Private procedures must be reachable from an export, GPU kernel or inline procedure (`E0208`). Calls in inactive `match target` and `comptime` branches count, as do all handlers and defaults of a reachable table dispatch.
+
 ## Examples
 
 Each builds offline as it stands. The commands are in its first lines.

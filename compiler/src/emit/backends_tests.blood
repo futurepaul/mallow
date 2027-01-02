@@ -53,7 +53,7 @@ test "arm64 backend verifies and emits valid AArch64 GAS for switchblade_search 
 test "arm64 ISA table rejects Round 7 cbz-to-proc (E0308), b.eq-to-proc (E0308), stp ptr-escape (E0358), and NEON ptr-escape (E0358)" {
     let bad_cbz = """
         target arm64;
-        proc helper(x: u64) -> u64 {
+        export proc helper(x: u64) -> u64 {
           return x;
         }
         export proc bad_br(a: u64) -> u64 {
@@ -68,7 +68,7 @@ test "arm64 ISA table rejects Round 7 cbz-to-proc (E0308), b.eq-to-proc (E0308),
 
     let bad_beq = """
         target arm64;
-        proc helper(x: u64) -> u64 {
+        export proc helper(x: u64) -> u64 {
           return x;
         }
         export proc bad_beq(a: u64) -> u64 {
@@ -522,10 +522,10 @@ test "Round 10 PTX soundness: exact storage widths (g06/g09), narrow cast trunca
     let g12_c = mallow.ir.compile_to_ir(g12_src, .Some(.Ptx))
     assert g12_c.diags[0].code == "E0366" && g12_c.diags[0].message.contains("fixed-size array")
     assert g12_c.diags.any { d => d.code == "E0366" && d.message.contains("global/rodata") }
-    let scalar = unsupported_gpu_ir("proc k() { slot acc: u32 = 0; }")
+    let scalar = unsupported_gpu_ir("export proc k() { slot acc: u32 = 0; }")
     scalar.procs[0].slots[0].is_shared = true
     expect_ptx_rejection(scalar, "scalar shared slot")
-    let global_load = unsupported_gpu_ir("rodata lut: [u32; 2] = [1, 2]; proc k() { lease r: u32 = lut[1]; }")
+    let global_load = unsupported_gpu_ir("rodata lut: [u32; 2] = [1, 2]; export proc k() { lease r: u32 = lut[1]; }")
     expect_ptx_rejection(global_load, "rodata/global load")
 
     // 5. g19: non-shared slot array in gpu proc MUST return explicit error diagnostic!
@@ -539,7 +539,7 @@ test "Round 10 PTX soundness: exact storage widths (g06/g09), narrow cast trunca
         """
     let g19_c = mallow.ir.compile_to_ir(g19_src, .Some(.Ptx))
     assert g19_c.diags[0].code == "E0366" && g19_c.diags[0].message.contains("stack allocation")
-    let stack = unsupported_gpu_ir("proc k() { slot tmp: [u32; 4]; tmp[0] = 5; }")
+    let stack = unsupported_gpu_ir("export proc k() { slot tmp: [u32; 4]; tmp[0] = 5; }")
     expect_ptx_rejection(stack, "non-shared slot array store")
 
     // 6. g20: pool<L> load in gpu proc MUST return explicit error diagnostic!
@@ -557,7 +557,7 @@ test "Round 10 PTX soundness: exact storage widths (g06/g09), narrow cast trunca
         """
     let g20_c = mallow.ir.compile_to_ir(g20_src, .Some(.Ptx))
     assert g20_c.diags[0].code == "E0366" && g20_c.diags[0].message.contains("pool<L>")
-    let pool_load = unsupported_gpu_ir("layout L { a: u32, b: u32 } proc k(p: pool<L>) { lease r: u32 = p[index<L>(u32(0))].b; }")
+    let pool_load = unsupported_gpu_ir("layout L { a: u32, b: u32 } export proc k(p: pool<L>) { lease r: u32 = p[index<L>(u32(0))].b; }")
     expect_ptx_rejection(pool_load, "pool field load")
 }
 
@@ -908,7 +908,7 @@ test "little-endian slice loads verify, certify, fold byte offsets and assemble 
 
 test "little-endian slice loads reject undersized proofs, negative offsets, wrong types and PTX" {
     let src = """
-        proc read_le(b: slice<u8>, i: u64) -> u32 {
+        export proc read_le(b: slice<u8>, i: u64) -> u32 {
           if i > b.len { return 0; }
           if i + 4 <= b.len { return load_u32_le(b, i); }
           return 0;
@@ -934,7 +934,7 @@ test "little-endian slice loads reject undersized proofs, negative offsets, wron
                 src.replace("(b, i)", "(b, b)"), src.replace("(b, i)", "(b)")] {
         assert has_code(mallow.ir.compile_to_ir(bad, .Some(.X86_64)).diags, "E0302")
     }
-    let gpu = unsupported_gpu_ir("proc k(b:slice<u8>) { if b.len >= 4 { lease x:u32 = load_u32_le(b,0); } }")
+    let gpu = unsupported_gpu_ir("export proc k(b:slice<u8>) { if b.len >= 4 { lease x:u32 = load_u32_le(b,0); } }")
     assert has_code(mallow.verify.verify_module(gpu, mallow.verify.VerifyConfig.default()).diags, "E0366")
     expect_ptx_rejection(gpu, "unaligned little-endian")
 }

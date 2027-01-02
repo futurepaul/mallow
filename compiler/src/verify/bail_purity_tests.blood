@@ -23,7 +23,7 @@ test "bail purity allows reads, private slots, scratch arrays and readonly helpe
             tmp[0] = local;
             return tmp[0];
         }
-        proc bail(xs:slice<u64>)->u64 on_bail(0) unchanged {
+        export proc bail(xs:slice<u64>)->u64 on_bail(0) unchanged {
             slot tmp:[u64; 2];
             tmp[1] = scratch(xs);
             return 0;
@@ -35,23 +35,23 @@ test "bail purity allows reads, private slots, scratch arrays and readonly helpe
 
 test "bail purity rejects external stores through slices, pointers, pools and globals" {
     for src in [
-        "readonly proc f(b:mut slice<u64>) requires b.len > 0 { b[0] = 1; }",
-        "readonly proc f(b:mut slice<u8>) requires b.len >= 4 { store_u32_le(b, 0, u32(7)); }",
-        "layout Cell { n:u64 } readonly proc f(p:mut ptr<Cell>) { p.n = 1; }",
-        "layout Cell { n:u64 } readonly proc f(p:mut pool<Cell>, i:index<u64 in Cell>) { if i < p.len { p[i].n = 1; } }",
-        "global g:[u64; 2]; readonly proc f() { g[0] = 3; }",
-        "global total:u64; readonly proc f() { @total = 1; }",
-        "proc helper() {} readonly proc f() { helper(); }",
-        "extern proc opaque(); readonly proc f() { opaque(); }",
-        "proc helper()->u64 on_bail(0) unchanged { return 0; } readonly proc f() { helper(); }",
-        "readonly proc f() { unsafe { nop; } }"
+        "export readonly proc f(b:mut slice<u64>) requires b.len > 0 { b[0] = 1; }",
+        "export readonly proc f(b:mut slice<u8>) requires b.len >= 4 { store_u32_le(b, 0, u32(7)); }",
+        "layout Cell { n:u64 } export readonly proc f(p:mut ptr<Cell>) { p.n = 1; }",
+        "layout Cell { n:u64 } export readonly proc f(p:mut pool<Cell>, i:index<u64 in Cell>) { if i < p.len { p[i].n = 1; } }",
+        "global g:[u64; 2]; export readonly proc f() { g[0] = 3; }",
+        "global total:u64; export readonly proc f() { @total = 1; }",
+        "proc helper() {} export readonly proc f() { helper(); }",
+        "extern proc opaque(); export readonly proc f() { opaque(); }",
+        "proc helper()->u64 on_bail(0) unchanged { return 0; } export readonly proc f() { helper(); }",
+        "export readonly proc f() { unsafe { nop; } }"
     ] { rejects_purity(src) }
 }
 
 test "bail purity includes vector and masked stores" {
     rejects_purity("""
         target x86_64(+avx2);
-        readonly proc f(b:mut slice<u8>) requires b.len >= 32 {
+        export readonly proc f(b:mut slice<u8>) requires b.len >= 32 {
             lease v:v256;
             vmovdqu v, [b.ptr];
             vmovdqu [b.ptr], v;
@@ -64,16 +64,16 @@ test "bail purity includes vector and masked stores" {
 test "bail purity checks the sentinel type and representability before verification" {
     for (ty, lit) in [("", "0"), ("->f32", "1"), ("->u8", "256"), ("->i8", "128"),
                       ("->u64", "false"), ("->bool", "2"), ("->u64", "18446744073709551616")] {
-        let c = mallow.ir.compile_to_ir("proc f() $ty on_bail($lit) unchanged {}", .None)
+        let c = mallow.ir.compile_to_ir("export proc f() $ty on_bail($lit) unchanged {}", .None)
         assert mallow.diag.has_code(c.diags, "E0810")
     }
     for (ty, lit) in [("bool", "false"), ("bool", "true"), ("u8", "0xFF"), ("u64", "18446744073709551615")] {
-        assert purity_report("proc f()->$ty on_bail($lit) unchanged { return $lit; }").diags.is_empty()
+        assert purity_report("export proc f()->$ty on_bail($lit) unchanged { return $lit; }").diags.is_empty()
     }
 }
 
 test "bail purity checks every return and points to the first dirty operation" {
-    let prefix = "proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 {\n  b[0] = 1;\n"
+    let prefix = "export proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 {\n  b[0] = 1;\n"
     assert purity_report("$prefix return 1; }").diags.is_empty()
     let report = purity_report("$prefix  b[0] = 2;\n  if x > 0 { return x; }\n  return 0;\n}")
     assert report.diags.len() == 2
@@ -81,27 +81,27 @@ test "bail purity checks every return and points to the first dirty operation" {
         assert d.code == "E0810" && (d.line == 4 || d.line == 5)
         assert d.message.contains("return") && d.help.contains("2:3")
     }
-    rejects_purity("global g:u64; proc f()->u8 on_bail(0) unchanged { @g = 1; return 256; }")
-    rejects_purity("global g:u64; proc f()->u64 on_bail(1) unchanged { @g = 1; return 1; }")
-    rejects_purity("proc h() {} proc f()->u64 on_bail(0) unchanged { h(); return 0; }")
-    rejects_purity("global g:u64; readonly proc h(x:u64)->u64 { return x; } proc f(x:u64)->u64 on_bail(0) unchanged { @g = 1; return h(x); }")
+    rejects_purity("global g:u64; export proc f()->u8 on_bail(0) unchanged { @g = 1; return 256; }")
+    rejects_purity("global g:u64; export proc f()->u64 on_bail(1) unchanged { @g = 1; return 1; }")
+    rejects_purity("proc h() {} export proc f()->u64 on_bail(0) unchanged { h(); return 0; }")
+    rejects_purity("global g:u64; readonly proc h(x:u64)->u64 { return x; } export proc f(x:u64)->u64 on_bail(0) unchanged { @g = 1; return h(x); }")
 }
 
 test "bail purity refines both branch directions and joins SSA arguments at a diamond" {
-    let prefix = "global g:u64; proc f(x:u64, flag:bool)->u64 on_bail(0) unchanged {"
+    let prefix = "global g:u64; export proc f(x:u64, flag:bool)->u64 on_bail(0) unchanged {"
     for body in [
         "if x != 0 { @g = 1; return x; } return 0;",
         "if 0 == x { return 0; } @g = 1; lease y:u64 = x; return y;",
         "if x == 0 { return 0; } lease y:u64 = 1; if flag { @g = 1; y = x; } return y;"
     ] { assert purity_report("$prefix $body }").diags.is_empty() }
     rejects_purity("$prefix lease y:u64 = 0; if flag { @g = 1; y = x; } return y; }")
-    rejects_purity("global g:u64; proc f(x:u64)->u8 on_bail(0) unchanged { if x != 0 { @g = 1; return x; } return 0; }")
+    rejects_purity("global g:u64; export proc f(x:u64)->u8 on_bail(0) unchanged { if x != 0 { @g = 1; return x; } return 0; }")
 }
 
 test "bail purity composes only the immediate matching call result and preserves prior dirt" {
     let prefix = """
         proc attempt(x:u64)->u64 on_bail(0) unchanged { return x; }
-        proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 {
+        export proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 {
         """
     let call = "lease r:u64 = attempt(x);"
     for body in [
@@ -121,18 +121,18 @@ test "bail purity composes only the immediate matching call result and preserves
 
 test "bail purity direct boolean conditions distinguish true and false sentinels" {
     for lit in ["false", "true"] {
-        let prefix = "proc h(x:bool)->bool on_bail($lit) unchanged { return x; } proc f(x:bool)->bool on_bail($lit) unchanged { lease r:bool = h(x);"
+        let prefix = "proc h(x:bool)->bool on_bail($lit) unchanged { return x; } export proc f(x:bool)->bool on_bail($lit) unchanged { lease r:bool = h(x);"
         assert purity_report("$prefix if r { return true; } return false; }").diags.is_empty()
         rejects_purity("$prefix if r { return false; } return true; }")
     }
 }
 
 test "bail purity reaches a fixed point across loop back edges" {
-    let prefix = "proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 { slot tmp:[u64; 1]; lease i:u64 = 0; while i < x {"
+    let prefix = "export proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 { slot tmp:[u64; 1]; lease i:u64 = 0; while i < x {"
     let suffix = "i += 1; } return 0; }"
     assert purity_report("$prefix tmp[0] = x; $suffix").diags.is_empty()
     rejects_purity("$prefix b[0] = x; $suffix")
-    rejects_purity("global g:u64; proc f(x:u64)->u64 on_bail(0) unchanged { lease r:u64 = 1; @g = 1; while r < x { r = 0; } return r; }")
+    rejects_purity("global g:u64; export proc f(x:u64)->u64 on_bail(0) unchanged { lease r:u64 = 1; @g = 1; while r < x { r = 0; } return r; }")
 }
 
 test "bail purity requires every table target and default to be readonly" {
@@ -140,7 +140,7 @@ test "bail purity requires every table target and default to be readonly" {
         table entries = [one];
         readonly proc one(x:u64)->u64 { return x; }
         readonly proc other(x:u64)->u64 { return x; }
-        readonly proc f(x:u64)->u64 { return tailcall entries[x else other](x); }
+        export readonly proc f(x:u64)->u64 { return tailcall entries[x else other](x); }
         """
     assert purity_report(src).diags.is_empty()
     rejects_purity(src.replace("readonly proc one", "proc one"))

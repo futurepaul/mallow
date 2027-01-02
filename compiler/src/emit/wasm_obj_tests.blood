@@ -281,9 +281,12 @@ priv fn wasm_object_node() -> str {
     assert.equal(f.find_byte(4096,5,7,0), 5n);
     assert.equal(f.find_byte(4096,0,7,0), 0n);
     const p = load('paeth_select');
+    const select = load('select');
     for (const a of [0,1,100,255]) for (const b of [0,10,255]) for (const c of [0,1,255]) {
         const x = Math.abs(b-c), y = Math.abs(a-c), z = Math.abs(a+b-2*c);
         assert.equal(p.paeth(a,b,c), x<=y && x<=z ? a : y<=z ? b : c);
+        assert.equal(select.paeth(a,b,c), p.paeth(a,b,c));
+        assert.equal(select.paeth_ref(a,b,c), select.paeth(a,b,c));
     }
     const e = load('suite');
     new Uint8Array(e.memory.buffer,4096,6).set([1,2,3,4,5,6]);
@@ -317,8 +320,9 @@ priv fn wasm_object_node() -> str {
     lanes.set([0,7,0x80000000,0xffffffff]);
     v.twice(4096,1);
     assert.deepEqual(Array.from(lanes),[0,14,0,0xfffffffe]);
-    const select = load('select');
     assert.equal(select.magnitude(-17),17);
+    assert.equal(select.magnitude_ref(-17),select.magnitude(-17));
+    assert.equal(select.smaller_ref(14n,7n),select.smaller(14n,7n));
     assert.equal(select.smaller(14n,7n),7n);
     new Uint8Array(select.memory.buffer,4096,2).set([3,7]);
     assert.equal(select.safe_at(4096,2,3n),3);
@@ -696,7 +700,9 @@ test "wasm32 linking rejects missing bodies, duplicate exports and drifting cont
         assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
         assert emit_wasm_linked([entry.clone(), link_module(body), link_module(body)]) is .Err(e) && e.contains("more than one linked module")
         // A private body in another module never satisfies an import.
-        assert emit_wasm_linked([entry, link_module(body.replace("export ", ""))]) is .Err(e) && e.contains("unsupported call 'css_g'")
+        let local = body.replace("export ", "")
+        local.push(" export proc local(m:mut slice<u32>) -> u32 { return css_g(0, m); }")
+        assert emit_wasm_linked([entry, link_module(local)]) is .Err(e) && e.contains("unsupported call 'css_g'")
         assert emit_wasm_linked([]) is .Err(_)
     }
 }
@@ -761,7 +767,7 @@ test "wasm32 CFG-TV rejects safety-certified changes to scalar values, branches,
         let add = "export proc probe(a:u32,b:u32)->u32 { return a + b; }"
         let branch = "export proc probe(a:u32,b:u32)->u32 { if a < b { return a; } return b; }"
         let store = "layout Cell { x:u32, } export proc probe(c:mut ptr<Cell>,a:u32,b:u32) { c.x = a; }"
-        let call = "proc id(a:u32)->u32 { return a; } proc other(a:u32)->u32 { return a + 1; } export proc probe(a:u32,b:u32)->u32 { return id(a); }"
+        let call = "proc id(a:u32)->u32 { return a; } export proc other(a:u32)->u32 { return a + 1; } export proc probe(a:u32,b:u32)->u32 { return id(a); }"
         let doubles = "layout Triple { x:f64, y:f64, z:f64, } export proc probe(t:mut ptr<Triple>, x:f64) { t.y = x; }"
         let mixed = "export proc probe(a:u32,b:u32,x:f64)->u32 { if x < 0.0 { return a + b; } return a; }"
         let fp_call = "proc take(x:f64,a:u32)->u32 { return a + u32(x); } export proc probe(x:f64,a:u32,b:u32)->u32 { return take(x,a); }"

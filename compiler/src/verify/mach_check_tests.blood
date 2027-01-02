@@ -167,7 +167,7 @@ test "MWP1 closes exports, entry permissions and imports independently of MWC1" 
 
 test "MWP1 rejects a dropped body or promotion of a private procedure" {
     provide { std.sys.Host, MwCert } {
-        let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {} proc g() {}", .None)
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f() { g(); } proc g() {}", .None)
         assert c.diags.is_empty()
         let policy = public_policy_wire(c.ir)
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
@@ -295,9 +295,9 @@ test "every safe x86 corpus procedure encodes a well-formed live Lean MachInsn s
             }
         }
         // Shared imports (e.g. http_proactor) are counted only once.
-        assert checked == 307
+        assert checked == 304
         // Two ownership annotations in c_ok are zero-byte ghost instructions.
-        assert instructions == 38280
+        assert instructions == 38184
     }
 }
 
@@ -401,7 +401,7 @@ test "x86 vector shuffles encode imm8 and PTEST invalidates flags in the certifi
 
 test "x86 lowering rejects invalid SIMD widths, immediates, and extra operands" {
     for asm in ["vpshufd xmm1, xmm0, 256", "vpxor xmm0, ymm1, xmm2", "vzeroupper xmm0", "vmovd xmm0, xmm1"] {
-        let c = mallow.ir.compile_to_ir("target x86_64(+avx2); proc bad() { $asm; }", .None)
+        let c = mallow.ir.compile_to_ir("target x86_64(+avx2); export proc bad() { $asm; }", .None)
         assert c.diags.is_empty()
         let result = try mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))
         assert result is .Err(e) && e.message.contains("proc 'bad'")
@@ -412,8 +412,8 @@ test "x86 raw assembly is confined to unsafe bodies and unsafe blocks cannot be 
     provide { MwCert } {
         let c = mallow.ir.compile_to_ir("""
             target x86_64;
-            unsafe proc raw() { syscall; }
-            proc mixed() { unsafe { nop; } }
+            export unsafe proc raw() { syscall; }
+            export proc mixed() { unsafe { nop; } }
             """, .None)
         assert c.diags.is_empty()
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
@@ -879,7 +879,7 @@ test "x86 build gates output on MWC1 acceptance and honors deny-unsafe across im
             layout Cell { n: u64 }
             export io proc wrong(p:mut ptr<Cell>) { io_reclaim(comp: p); }
             """
-        for src in [never, opaque.clone(), "$opaque unsafe proc raw() { nop; }"] {
+        for src in [never, opaque.clone(), "$opaque export unsafe proc raw() { nop; }"] {
             std.sys.write_text(file, src)?
             assert cmd_check(["check", file.clone()]) == 0
             assert cmd_build(["build", file.clone(), "-o", asm.clone()]) == 1
@@ -888,7 +888,7 @@ test "x86 build gates output on MWC1 acceptance and honors deny-unsafe across im
             assert cmd_build(["build", "--emit", "elf", file.clone()]) == 1
             assert !std.sys.Fs.exists(asm)? && !std.sys.Fs.exists(obj)?
         }
-        for boundary in ["unsafe proc raw() { nop; }", "proc raw() { unsafe { nop; } }"] {
+        for boundary in ["export unsafe proc raw() { nop; }", "export proc raw() { unsafe { nop; } }"] {
             std.sys.write_text(file, "target x86_64; $boundary export proc ok() {}")?
             assert cmd_build(["build", "--deny-unsafe", file.clone(), "-o", asm.clone()]) == 1
             assert cmd_check(["check", "--deny-unsafe", file.clone()]) == 1
@@ -1122,7 +1122,7 @@ test "Lean checks direct ELF bytes for the full safe corpus" {
                 }
             }
         }
-        assert modules == 30 && procs == 307 && decoded == 38278
+        assert modules == 30 && procs == 304 && decoded == 38182
         // Complete coverage of the remaining
         // instruction families in a reachable, straight-line procedure.
         let c = mallow.ir.compile_to_ir("target x86_64; global data: [u64; 8]; export proc f() {}", .None)
@@ -1269,8 +1269,8 @@ test "fused AVX2 reads require the entire displaced vector in both verifiers" {
 test "memory ALU checks AVX2 and keeps the left vector live across calls" {
     let src = """
         target x86_64(+avx2);
-        proc helper() {}
-        proc f(xs:slice<u8>) requires xs.len >= 16 {
+        export proc helper() {}
+        export proc f(xs:slice<u8>) requires xs.len >= 16 {
             lease v:v128;
             vmovdqu v, [xs.ptr];
             vpaddb v, v, [xs.ptr];
@@ -1323,8 +1323,8 @@ test "T2.3 FMA needs both features and reads its accumulator across calls" {
     for rhs in ["vb", "[xs.ptr]"] {
         let src = """
             target x86_64(+avx2, +fma);
-            proc helper() {}
-            proc f(xs:slice<f32>) requires xs.len >= 4 {
+            export proc helper() {}
+            export proc f(xs:slice<f32>) requires xs.len >= 4 {
                 lease va:v128;
                 lease vb:v128;
                 vmovups va, [xs.ptr];
@@ -1341,7 +1341,7 @@ test "T2.3 FMA needs both features and reads its accumulator across calls" {
     for stmt in ["vaddss ymm0, ymm0, ymm0;", "vmovss ymm0, [xs.ptr];",
         "vbroadcastss ymm0, ymm1;", "vmulps xmm0, ymm0, [xs.ptr];",
         "lease x:f32 = a % b;", "lease x:bool = a < 1;", "lease x:f32 = min(a, 1);"] {
-        let src = "target x86_64(+avx2); proc f(xs:slice<f32>, a:f32, b:f32) requires xs.len >= 8 { $stmt }"
+        let src = "target x86_64(+avx2); export proc f(xs:slice<f32>, a:f32, b:f32) requires xs.len >= 8 { $stmt }"
         assert check_has_code(src, .None, "E0302")
     }
 }
@@ -1400,7 +1400,7 @@ test "T2.4A AVX-512F and BW are independent of AVX2 and VL" {
         ("+avx512f, +avx2", "vpxor zmm1, zmm2, zmm3;"),
         ("+avx512f, +avx2", "vmovdqu zmm1, [s.ptr];")
     ] {
-        let c = mallow.ir.compile_to_ir("target x86_64(${row.0}); proc f(s:mut slice<u8>) { if s.len >= 64 { ${row.1} } }", .None)
+        let c = mallow.ir.compile_to_ir("target x86_64(${row.0}); export proc f(s:mut slice<u8>) { if s.len >= 64 { ${row.1} } }", .None)
         assert c.diags.is_empty()
         assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0302")
     }
@@ -1447,12 +1447,12 @@ test "T2.4A ZMM alignment, size hints and physical register bounds" {
         let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
         assert check_cert_wire_inproc(public_policy_wire(c.ir), cert.cert_wire) is .Rejected
         for features in ["+avx2", "+avx2,+avx512f"] {
-            let bad = "target x86_64($features); proc f() { vpaddd ymm16, ymm1, ymm2; }"
+            let bad = "target x86_64($features); export proc f() { vpaddd ymm16, ymm1, ymm2; }"
             assert has_diag_code(mallow.ir.compile_to_ir(bad, .None).diags, "E0302")
         }
         for asm in ["vmovdqu32 zmm0, ymmword ptr [s.ptr]", "vpaddd zmm32, zmm1, zmm2",
             "vpaddd ymm32, ymm1, ymm2", "vmovdqu xmm1, xmm31"] {
-            let bad = "target x86_64(+avx2, +avx512f, +avx512vl); proc f(s:slice<u8>) { $asm; }"
+            let bad = "target x86_64(+avx2, +avx512f, +avx512vl); export proc f(s:slice<u8>) { $asm; }"
             assert has_diag_code(mallow.ir.compile_to_ir(bad, .None).diags, "E0302")
         }
     }
@@ -2278,8 +2278,8 @@ test "prefetcht0 needs no bounds proof, never faults and leaves registers alone"
 test "check and build share one x86 verdict, including unsafe neighbors" {
     provide { std.sys.Host, MwCert } {
         let lane = "export proc lane(m: mut slice<u8>, k: u32) { if m.len < 16 { return; } lease x: v128; lease y: v128; vmovdqu x, [m.ptr]; vmovd y, k; vpsrlw x, x, y; vmovdqu [m.ptr], x; }"
-        for (extra, whole) in [("", true), ("unsafe proc raw() { syscall; }", false),
-            ("proc block() { unsafe { nop; } }", false)] {
+        for (extra, whole) in [("", true), ("export unsafe proc raw() { syscall; }", false),
+            ("export proc block() { unsafe { nop; } }", false)] {
             for (body, accept) in [(lane.clone(), true),
                 (lane.replace("y: v128", "y: v256").replace("vmovd y, k;", "vmovdqu y, [m.ptr];").replace("m.len < 16", "m.len < 32"), false)] {
                 let ws = check_workspace_sources([WorkspaceSource { path: "m.mlw", src: "target x86_64(+avx2);\n$extra\n$body" }], .None)
@@ -2300,7 +2300,7 @@ test "check and build share one x86 verdict, including unsafe neighbors" {
             }
         }
         // A mixed module still sends its safe operands through the encoder.
-        let c = mallow.ir.compile_to_ir("target x86_64(+avx2); unsafe proc raw() { syscall; } export proc f() {}", .None)
+        let c = mallow.ir.compile_to_ir("target x86_64(+avx2); export unsafe proc raw() { syscall; } export proc f() {}", .None)
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
         let y = lane_vec(1, .W256)
         for pr in mut xm.procs {
@@ -2524,7 +2524,7 @@ test "MWP1 hermetic rejects writable globals, externs, IO and unsafe declaration
             "global state: [u64; 1]; export proc f() {}",
             "extern proc hook(); export proc f() {}",
             "export io proc f() {}",
-            "io proc hidden() {} export proc f() {}",
+            "export io proc hidden() {} export proc f() {}",
             "layout Cell { n:u64 } export io proc f(p:mut ptr<Cell>) { io_submit(comp:p); io_reclaim(comp:p); }"
         ] {
             let c = mallow.ir.compile_to_ir("target x86_64; $src", .None)
@@ -2541,7 +2541,7 @@ test "MWP1 hermetic rejects writable globals, externs, IO and unsafe declaration
         // Unsafe bodies cannot be represented in a safe certificate. Even a
         // matching, pure object cannot satisfy a policy with unsafe source.
         let (_, cert, elf) = generated_object()?
-        for body in ["unsafe proc raw() { syscall; }", "proc mixed() { unsafe { nop; } }"] {
+        for body in ["export unsafe proc raw() { syscall; }", "export proc mixed() { unsafe { nop; } }"] {
             let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {} $body", .None)
             assert c.diags.is_empty()
             assert check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, elf) is .Ok
@@ -2590,15 +2590,15 @@ test "bounded validates argument placement, effects and return type, and formats
     let c = mallow.ir.compile_to_ir(fmt, .None)
     assert c.diags.is_empty() && c.ir.procs[0].fuel_reg() == .Some(2)
     for decl in [
-        "bounded(f) proc bad(n:u64) {}",
-        "bounded(f) proc bad(f:i64) {}",
-        "bounded(f) proc bad(a:slice<u8>, b:slice<u8>, c:slice<u8>, f:u64) {}",
-        "bounded(f) proc bad(f:u64) -> bool { return true; }",
-        "bounded(f) proc bad(f:u64) { while true { f += 1; } }",
-        "bounded(f) proc bad(f:u64) { bad(f); }",
-        "proc wait() { loop {} } bounded(f) proc bad(f:u64) { wait(); }",
-        "extern proc foreign(); bounded(f) proc bad(f:u64) { foreign(); }",
-        "bounded(f) proc bad(f:u64) { unsafe { nop; } }"
+        "export bounded(f) proc bad(n:u64) {}",
+        "export bounded(f) proc bad(f:i64) {}",
+        "export bounded(f) proc bad(a:slice<u8>, b:slice<u8>, c:slice<u8>, f:u64) {}",
+        "export bounded(f) proc bad(f:u64) -> bool { return true; }",
+        "export bounded(f) proc bad(f:u64) { while true { f += 1; } }",
+        "export bounded(f) proc bad(f:u64) { bad(f); }",
+        "proc wait() { loop {} } export bounded(f) proc bad(f:u64) { wait(); }",
+        "extern proc foreign(); export bounded(f) proc bad(f:u64) { foreign(); }",
+        "export bounded(f) proc bad(f:u64) { unsafe { nop; } }"
     ] {
         assert !mallow.ir.compile_to_ir("target x86_64; $decl", .None).diags.is_empty()
     }

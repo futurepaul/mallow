@@ -29,19 +29,19 @@ test "CLI native diff compares deep copies and shrinks, saves and replays a miss
         build_cli("$dir/mallow")?
         std.sys.write_text("$dir/procs.mlw", """
             target x86_64;
-            proc slow(dst:mut slice<u64>, x:u64)->u64 requires dst.len > 0 {
+            export proc slow(dst:mut slice<u64>, x:u64)->u64 requires dst.len > 0 {
                 if x < 17 { dst[0] = dst[0] + x; }
                 return 1;
             }
-            proc good(buf:mut slice<u64>, n:u64)->u64 requires buf.len > 0 {
+            export proc good(buf:mut slice<u64>, n:u64)->u64 requires buf.len > 0 {
                 if n <= 16 { buf[0] = n + buf[0]; }
                 return 1;
             }
-            proc buggy(buf:mut slice<u64>, n:u64)->u64 requires buf.len > 0 {
+            export proc buggy(buf:mut slice<u64>, n:u64)->u64 requires buf.len > 0 {
                 buf[0] = n + buf[0];
                 return 1;
             }
-            proc read(src:slice<u64>, n:u64)->u64 { return n; }
+            export proc read(src:slice<u64>, n:u64)->u64 { return n; }
             """)?
         assert native_diff(dir, "good", "slow", [], 0)?.stdout.contains("8 of 8 agree")
         assert native_diff(dir, "good", "read", [], 1)?.stderr.contains("ABI mismatch")
@@ -78,22 +78,22 @@ test "CLI native diff checks on_bail purity, both paths, overrides and non-bail 
         build_cli("$dir/mallow")?
         std.sys.write_text("$dir/procs.mlw", """
             target x86_64;
-            proc slow(dst:mut slice<u64>, x:u64)->u64 requires dst.len > 0 {
+            export proc slow(dst:mut slice<u64>, x:u64)->u64 requires dst.len > 0 {
                 if x < 17 { dst[0] = dst[0] + x; }
                 return 1;
             }
-            proc attempt(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
+            export proc attempt(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
                 if n >= 17 { return 0; }
                 buf[0] = n + buf[0];
                 return 1;
             }
-            proc missed(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
+            export proc missed(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
                 if n == 0 { return 0; }
                 buf[0] = n + buf[0];
                 return 1;
             }
-            proc dead(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged { return 0; }
-            proc never(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
+            export proc dead(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged { return 0; }
+            export proc never(buf:mut slice<u64>, n:u64)->u64 on_bail(0) unchanged requires buf.len > 0 {
                 if n < 17 { buf[0] = n + buf[0]; }
                 return 1;
             }
@@ -124,12 +124,12 @@ test "CLI native diff isolates same-named cross-file exports and compares all mu
             target x86_64;
             enum Kind : u8 { A = 3, B = 7 }
             layout P { kind: Kind, x: u64 }
-            proc change(p:mut ptr<P>, rows:mut pool<P>, k:Kind) requires rows.len > 0 {
+            export proc change(p:mut ptr<P>, rows:mut pool<P>, k:Kind) requires rows.len > 0 {
                 p.kind = k;
                 rows[0].x = p.x + 1;
             }
-            proc echo(x:u64)->u64 { return x; }
-            proc zero(x:u64)->u64 { return 0; }
+            export proc echo(x:u64)->u64 { return x; }
+            export proc zero(x:u64)->u64 { return 0; }
             """
         std.sys.write_text("$dir/procs.mlw", src)?
         let args: Vec<str> = ["--ref-file", "other.mlw"]

@@ -165,7 +165,7 @@ test "lowers pool accesses layout embedded arrays and slot frame alignment" {
 test "rejects E0355 raw safe stack ops outside unsafe but allows inside unsafe" {
     let bad_push = """
         target x86_64;
-        proc bad1() {
+        export proc bad1() {
           push rbx;
           pop rbx;
           return;
@@ -176,7 +176,7 @@ test "rejects E0355 raw safe stack ops outside unsafe but allows inside unsafe" 
 
     let bad_rsp = """
         target x86_64;
-        proc bad2() {
+        export proc bad2() {
           mov rax, [rsp + 16];
           return;
         }
@@ -186,13 +186,13 @@ test "rejects E0355 raw safe stack ops outside unsafe but allows inside unsafe" 
 
     let ok_unsafe = """
         target x86_64;
-        unsafe proc raw_ok() {
+        export unsafe proc raw_ok() {
           push rbx;
           mov rax, [rsp + 8];
           pop rbx;
           return;
         }
-        proc scoped_ok() {
+        export proc scoped_ok() {
           unsafe {
             push rbx;
             pop rbx;
@@ -207,7 +207,7 @@ test "rejects E0355 raw safe stack ops outside unsafe but allows inside unsafe" 
 test "rejects E0354 narrow 8-bit and 16-bit safe GPR ops" {
     let src = """
         target x86_64;
-        proc narrow_bad() {
+        export proc narrow_bad() {
           add al, bl;
           return;
         }
@@ -219,7 +219,7 @@ test "rejects E0354 narrow 8-bit and 16-bit safe GPR ops" {
 test "rejects E0357 bare ptr in safe proc" {
     let src = """
         target x86_64;
-        proc bare_ptr_bad(p: ptr) {
+        export proc bare_ptr_bad(p: ptr) {
           return;
         }
         """
@@ -232,7 +232,7 @@ test "rejects E0358 pointer-containing layout and ptr slot arrays in safe proc" 
         target x86_64;
         layout Node { val: u64 }
         layout BadLink { next: ptr<Node>, val: u64 }
-        proc f(x: ptr<BadLink>) {
+        export proc f(x: ptr<BadLink>) {
           return;
         }
         """
@@ -242,7 +242,7 @@ test "rejects E0358 pointer-containing layout and ptr slot arrays in safe proc" 
     let bad_slot_arr = """
         target x86_64;
         layout Node { val: u64 }
-        proc f() {
+        export proc f() {
           slot ptrs: [ptr<Node>; 4];
           return;
         }
@@ -256,7 +256,7 @@ test "rejects E0359 mismatched pool index tag without explicit cast" {
         target x86_64;
         layout A { x: u32 }
         layout B { y: u32 }
-        proc bad_pool(bs: pool<B>, ia: index<u32 in A>) -> u32 {
+        export proc bad_pool(bs: pool<B>, ia: index<u32 in A>) -> u32 {
           lease v: u32 = bs[ia].y;
           return v;
         }
@@ -271,7 +271,7 @@ test "rejects E0356 direct gpu proc call and direct recursion" {
         gpu proc kern(xs: mut buffer<f32>) workgroup(64) {
           return;
         }
-        proc host(xs: mut buffer<f32>) {
+        export proc host(xs: mut buffer<f32>) {
           kern(xs);
           return;
         }
@@ -281,7 +281,7 @@ test "rejects E0356 direct gpu proc call and direct recursion" {
 
     let bad_rec = """
         target x86_64;
-        proc fact(n: u64) -> u64 {
+        export proc fact(n: u64) -> u64 {
           if n == 0 {
             return 1;
           }
@@ -423,7 +423,7 @@ test "rejects E0358 scalar ptr slot but allows slice slot save and restore" {
     let bad = """
         target x86_64;
         layout Node { tag: u32 }
-        proc f(p: ptr<Node>) {
+        export proc f(p: ptr<Node>) {
           slot saved_p: ptr<Node> = p;
           return;
         }
@@ -433,7 +433,7 @@ test "rejects E0358 scalar ptr slot but allows slice slot save and restore" {
 
     let good = """
         target x86_64;
-        proc g(xs: slice<u64>) -> u64 {
+        export proc g(xs: slice<u64>) -> u64 {
           slot saved_xs: slice<u64> = xs;
           lease r: slice<u64> = saved_xs;
           return r.len;
@@ -447,7 +447,7 @@ test "rejects E0358 scalar ptr slot but allows slice slot save and restore" {
 }
 
 test "diagnostic formatter renders code location source snippet and help" {
-    let src = "target x86_64;\nproc bad(p: ptr) {\n  return;\n}\n"
+    let src = "target x86_64;\nexport proc bad(p: ptr) {\n  return;\n}\n"
     let res = compile_to_ir(src, .Some(.X86_64))
     assert mallow.diag.has_code(res.diags, "E0357")
     let rendered = mallow.diag.format_diags(res.diags, "test.mlw", src)
@@ -502,7 +502,7 @@ test "surface syntax exhaustive match executes on interp x86 and wasm" {
 }
 
 test "surface syntax match rejects missing duplicate and foreign variants" {
-    let prefix = "@repr(u8) enum R { A, B, C } proc f(r:R) { match r { "
+    let prefix = "@repr(u8) enum R { A, B, C } export proc f(r:R) { match r { "
     let missing = compile_to_ir("${prefix}R.A => {} } }", .None)
     assert mallow.diag.has_code(missing.diags, "E0302")
     assert missing.diags[0].message.contains("R.B, R.C")
@@ -522,13 +522,13 @@ test "distinct names survive arithmetic calls and phi nodes while raw aliases ar
         type Hash64 = distinct u64;
         type Flag = distinct bool;
         proc add(x:Q16, y:Q16)->Q16 { return x+y; }
-        proc bits(a:Hash64, b:Hash64)->Hash64 { return (a ^ b) & a; }
-        proc same(a:Q16,b:Q16)->bool { return a == b; }
-        proc off(a:ByteOff,b:ByteOff)->bool { return a < b; }
-        proc boolean(a:bool)->bool { return Flag(a).raw(); }
-        proc wrap(x:i32)->Q16 { return Q16(x); }
-        proc unwrap(x:Q16)->i32 { return x.raw(); }
-        proc compute(x:i32)->i32 {
+        export proc bits(a:Hash64, b:Hash64)->Hash64 { return (a ^ b) & a; }
+        export proc same(a:Q16,b:Q16)->bool { return a == b; }
+        export proc off(a:ByteOff,b:ByteOff)->bool { return a < b; }
+        export proc boolean(a:bool)->bool { return Flag(a).raw(); }
+        export proc wrap(x:i32)->Q16 { return Q16(x); }
+        export proc unwrap(x:Q16)->i32 { return x.raw(); }
+        export proc compute(x:i32)->i32 {
           lease n = Q16(x);
           lease r: i32 = n.raw();
           if r > 0 { n = add(n, Q16(-1)); }
@@ -555,8 +555,8 @@ test "distinct rejects raw or different types in initializers assignments argume
     let prefix = """
         type ByteOff = distinct u32;
         type Count = distinct u32;
-        proc use_off(x: ByteOff) -> ByteOff { return x; }
-        proc f(n:u32, x:ByteOff, y:Count) -> ByteOff {
+        export proc use_off(x: ByteOff) -> ByteOff { return x; }
+        export proc f(n:u32, x:ByteOff, y:Count) -> ByteOff {
         """
     let cases = [
         "lease a: ByteOff = n; return x;",
@@ -594,7 +594,7 @@ test "distinct values retain identity in memory and across inline expansion" {
         type Off = distinct u32;
         layout Header { offset: Off }
         inline proc bump(v: Off) -> Off { return v + Off(1); }
-        proc f(p: mut ptr<Header>, dst: mut slice<Off>, n: u32) -> Off {
+        export proc f(p: mut ptr<Header>, dst: mut slice<Off>, n: u32) -> Off {
           slot a: Off = Off(n);
           lease b = bump(a);
           p.offset = b;
@@ -690,7 +690,7 @@ test "distinct erasure produces identical x86 arm64 and Wasm output" {
             assert mallow.emit.emit_gas(a) == mallow.emit.emit_gas(b)
         }
     }
-    let fp = compile_to_ir("type M = distinct f32; proc meters(x:f32)->f32 { return (M(x) + M(1.0)).raw(); }", .Some(.Wasm32))
+    let fp = compile_to_ir("type M = distinct f32; export proc meters(x:f32)->f32 { return (M(x) + M(1.0)).raw(); }", .Some(.Wasm32))
     assert fp.diags.is_empty()
     let out = eval_proc(fp.ir, "meters", [.Float32(0x3f800000)], DEFAULT_INTERP_STEPS)
     assert out is .Ok(v) && v.value == InterpVal.Float32(0x40000000)
@@ -702,7 +702,7 @@ test "distinct constants retain nominal identity through comptime evaluation" {
         const START: Off = Off(3);
         const NEXT = START + Off(4);
         law dimensions { sizeof(Off) == 4 && NEXT.raw() == 7 }
-        proc f() -> Off { return NEXT; }
+        export proc f() -> Off { return NEXT; }
         """
     let ok = compile_to_ir(src, .None)
     assert ok.diags.is_empty()
@@ -718,7 +718,7 @@ test "Round 11 implicit integer conversions are explicit before stores calls and
     let src = """
         layout P { v: u64 }
         proc take(x: u8) -> u8 { return x; }
-        proc f(n: u64) -> u16 {
+        export proc f(n: u64) -> u16 {
           lease b: u8 = n;
           lease signed: i64 = n;
           b = n;
@@ -754,12 +754,12 @@ test "Round 11 contracts see narrowed arguments and returns" {
     for target in targets {
         let arg = compile_to_ir("""
             proc h(x:u8) -> u64 requires x >= 1 { return 100 / u64(x); }
-            proc f(v:u64) -> u64 requires v == 256 { return h(v); }
+            export proc f(v:u64) -> u64 requires v == 256 { return h(v); }
             """, .Some(target))
         assert arg.diags.is_empty()
         let report = mallow.verify.verify_module(arg.ir, mallow.verify.VerifyConfig.default())
         assert mallow.diag.has_code(report.diags, "E0341")
-        let ret = compile_to_ir("proc f(x:u64) -> u32 ensures ret == x { return x; }", .Some(target))
+        let ret = compile_to_ir("export proc f(x:u64) -> u32 ensures ret == x { return x; }", .Some(target))
         assert ret.diags.is_empty()
         let bad = mallow.verify.verify_module(ret.ir, mallow.verify.VerifyConfig.default())
         assert mallow.diag.has_code(bad.diags, "E0349")
@@ -769,7 +769,7 @@ test "Round 11 contracts see narrowed arguments and returns" {
 test "Round 11 inline return and for induction casts precede phi inputs" {
     let ir = interp_module("""
         inline proc narrow(x:u64) -> u32 { if x > 0 { return x; } return 0; }
-        proc f(s:u64, e:u32) -> u64 {
+        export proc f(s:u64, e:u32) -> u64 {
           lease n:u64 = narrow(s);
           for i in s..e { n += 1; }
           return n;
@@ -789,14 +789,14 @@ test "Round 11 inline return and for induction casts precede phi inputs" {
 test "Round 11 mixed arithmetic rejects incompatible signs and widens before division remainder and max" {
     for expr in ["a + b", "a - b", "b * a", "a / b", "b % a", "min(a,b)", "max(b,a)",
                  "min_u64(a,a)", "max_u64(a,b)", "max_u64(b,b)", "a + 9223372036854775808"] {
-        let c = compile_to_ir("proc f(a:i64, b:u64) -> i64 { return $expr; }", .None)
+        let c = compile_to_ir("export proc f(a:i64, b:u64) -> i64 { return $expr; }", .None)
         assert mallow.diag.has_code(c.diags, "E0302")
     }
     let ir = interp_module("""
-        proc quot(x:u32,y:u64)->u64 { return x / y; }
-        proc rem(x:u32,y:u64)->u64 { return x % y; }
-        proc top(x:u32,y:u64)->u32 { return max(x,y); }
-        proc plus(x:i32)->i32 { return 1 + x + 2; }
+        export proc quot(x:u32,y:u64)->u64 { return x / y; }
+        export proc rem(x:u32,y:u64)->u64 { return x % y; }
+        export proc top(x:u32,y:u64)->u32 { return max(x,y); }
+        export proc plus(x:i32)->i32 { return 1 + x + 2; }
         """)
     check_int(ir, "quot", [.Int(7), .Int(4294967296)], 0)
     check_int(ir, "rem", [.Int(7), .Int(4294967296)], 7)
@@ -806,7 +806,7 @@ test "Round 11 mixed arithmetic rejects incompatible signs and widens before div
 
 test "Round 11 block declarations shadow without losing earlier assignments or escaping on loop edges" {
     let ir = interp_module("""
-        proc f(n:u64)->u64 {
+        export proc f(n:u64)->u64 {
           lease x:u64 = 1;
           lease i:u64 = 10;
           for i in 0..n {
@@ -821,8 +821,8 @@ test "Round 11 block declarations shadow without losing earlier assignments or e
           loop { lease x:u64 = 99; break; }
           return x + i;
         }
-        proc g(n:u64)->u64 { slot x:u64 = 1; lease x:u64 = n; x = 7; return x; }
-        proc h(n:u64)->u64 { slot x:u64 = n; if n > 0 { lease x:u64 = 1; x = 7; } return x; }
+        export proc g(n:u64)->u64 { slot x:u64 = 1; lease x:u64 = n; x = 7; return x; }
+        export proc h(n:u64)->u64 { slot x:u64 = n; if n > 0 { lease x:u64 = 1; x = 7; } return x; }
         """)
     check_int(ir, "f", [.Int(0)], 11)
     check_int(ir, "f", [.Int(4)], 13)
@@ -830,7 +830,7 @@ test "Round 11 block declarations shadow without losing earlier assignments or e
     check_int(ir, "h", [.Int(22)], 22)
     for block in ["for i in 0..n { lease y:u64 = 1; }", "loop { slot y:u64 = 1; break; }",
                   "while n > 0 { lease y:u64 = 1; break; }", "if n > 0 { return 1; } else { slot y:u64 = n; }"] {
-        let c = compile_to_ir("proc f(n:u64)->u64 { $block return y; }", .None)
+        let c = compile_to_ir("export proc f(n:u64)->u64 { $block return y; }", .None)
         assert mallow.diag.has_code(c.diags, "E0301")
     }
 }
@@ -839,11 +839,11 @@ test "Round 11 enums require exact variants and unique representable discriminan
     let prefix = """
         @repr(u8) enum E { A, B = 1 }
         @repr(u8) enum F { A, B }
-        proc take(e:E)->E { return e; }
+        export proc take(e:E)->E { return e; }
         """
     for body in ["return 1;", "return F.A;", "lease e:E = x; return e;", "lease e:E = E.A; e = F.B; return e;",
                  "slot e:E = x; return e;", "return take(x);", "return take(F.B);", "if E.A == F.A {} return E.A;"] {
-        let c = compile_to_ir("$prefix proc f(x:u64)->E { $body }", .None)
+        let c = compile_to_ir("$prefix export proc f(x:u64)->E { $body }", .None)
         assert mallow.diag.has_code(c.diags, "E0302")
     }
     for decl in ["u8 { A=256 }", "i8 { A=128 }", "i8 { A=-129 }", "u32 { A=-1 }", "u8 { A=255, B }",
@@ -855,7 +855,7 @@ test "Round 11 enums require exact variants and unique representable discriminan
         enum E: u8 { A, B, C }
         enum F: i8 { Low=-128, High=127 }
         enum G: u64 { Max=18446744073709551615 }
-        proc f(e:E)->u64 { match e { E.A => return 1; E.B => return 2; E.C => return 3; } }
+        export proc f(e:E)->u64 { match e { E.A => return 1; E.B => return 2; E.C => return 3; } }
         """)
     assert ir.procs[0].ops[0] is .Cast { to_ty: .Enum { repr: .U8, .. }, .. }
     check_int(ir, "f", [.Int(257)], 2)
@@ -863,13 +863,13 @@ test "Round 11 enums require exact variants and unique representable discriminan
 
 test "Round 11 distinct identities survive min max ranges contracts and laws" {
     let prefix = "type M = distinct u64; type F = distinct u64;"
-    for decl in ["proc f(m:M,g:F)->M { return min_u64(m,g); }", "proc f(m:M,g:F)->M { return max_u64(m,g); }",
-                 "proc f(m:M,g:F) { for i in m..g {} }", "proc f(m:M,g:F) requires m <= g {}",
-                 "proc f(m:M,g:F)->M ensures ret == g { return m; }", "law bad { M(1) == F(1) }"] {
+    for decl in ["export proc f(m:M,g:F)->M { return min_u64(m,g); }", "export proc f(m:M,g:F)->M { return max_u64(m,g); }",
+                 "export proc f(m:M,g:F) { for i in m..g {} }", "export proc f(m:M,g:F) requires m <= g {}",
+                 "export proc f(m:M,g:F)->M ensures ret == g { return m; }", "law bad { M(1) == F(1) }"] {
         let c = compile_to_ir("$prefix $decl", .None)
         assert mallow.diag.has_code(c.diags, "E0302")
     }
-    let ok = compile_to_ir("$prefix proc f(m:M,g:M)->M requires m <= g ensures ret == g { for i in m..g { lease j:M = i; } return max_u64(m,g); }", .None)
+    let ok = compile_to_ir("$prefix export proc f(m:M,g:M)->M requires m <= g ensures ret == g { for i in m..g { lease j:M = i; } return max_u64(m,g); }", .None)
     assert ok.diags.is_empty()
 }
 
@@ -877,7 +877,7 @@ test "Round 11 nested inline expressions expand fully and while conditions run p
     let ir = interp_module("""
         inline proc inc(x:u64)->u64 { return x + 1; }
         inline proc twice(x:u64)->u64 { return u64(inc(inc(x:x))); }
-        proc f(x:u64)->u64 {
+        export proc f(x:u64)->u64 {
           slot s:u64 = inc(x);
           while inc(s) < 5 { s += 1; continue; }
           if inc(s) == 5 { return u64(twice(s)) + inc(1); }
@@ -893,7 +893,7 @@ test "Round 11 nested inline expressions expand fully and while conditions run p
 }
 
 test "Round 11 buffered io_reclaim lowers to IoReclaim on the submitted argument" {
-    let ir = interp_module("io proc f(b:mut slice<u8>) { io_submit(b); io_reclaim(b); }")
+    let ir = interp_module("export io proc f(b:mut slice<u8>) { io_submit(b); io_reclaim(b); }")
     let pr = ir.procs[0]
     assert pr.ops[1] is .IoReclaim { args } && args == [pr.abi_params[0].val]
 }
@@ -902,7 +902,7 @@ test "Round 11 inline effects follow earlier reads and calls" {
     let ir = interp_module("""
         inline proc write(b:mut slice<u8>)->u64 { b[0] = 8; return 1; }
         proc read(b:slice<u8>)->u64 { return b[0]; }
-        proc f(b:mut slice<u8>)->u64 { return read(b) + write(b); }
+        export proc f(b:mut slice<u8>)->u64 { return read(b) + write(b); }
         """)
     let out = run_case(ir, "f", [.Buffer { bytes: [4], is_mut: true }])
     assert out.value == InterpVal.Int(5) && out.buffers[0][0] == 8
@@ -910,11 +910,11 @@ test "Round 11 inline effects follow earlier reads and calls" {
 
 test "Round 11 verifier no longer infers bounds through truncating operations" {
     let cases = [
-        "proc f(xs:slice<u8>,y:u64)->u64 { if xs.len < 4294967296 { return 0; } lease m:u32 = max(u32(0),y); return u64(xs[y]) + u64(m); }",
-        "inline proc id(x:u64)->u32 { return x; } proc f(xs:slice<u64>,x:u64)->u64 { if id(x) < 16 { if xs.len >= 16 { return xs[x]; } } return 0; }",
-        "proc f(xs:slice<u64>,s:u64,e:u32)->u64 { if s >= 4294967296 { for i in s..e { return xs[99999]; } } return 0; }",
-        "layout P { v:u64 } proc f(xs:slice<u64>,x:i64)->u64 { if xs.len < 100 { return 0; } if index<P>(x) >= 1 { if x < 100 { return xs[x]; } } return 0; }",
-        "proc f(n:u64)->u64 { if n >= 4294967296 { if n < 4294967304 { lease b:u8 = n; return u64(100)/u64(b); } } return 0; }"
+        "export proc f(xs:slice<u8>,y:u64)->u64 { if xs.len < 4294967296 { return 0; } lease m:u32 = max(u32(0),y); return u64(xs[y]) + u64(m); }",
+        "inline proc id(x:u64)->u32 { return x; } export proc f(xs:slice<u64>,x:u64)->u64 { if id(x) < 16 { if xs.len >= 16 { return xs[x]; } } return 0; }",
+        "export proc f(xs:slice<u64>,s:u64,e:u32)->u64 { if s >= 4294967296 { for i in s..e { return xs[99999]; } } return 0; }",
+        "layout P { v:u64 } export proc f(xs:slice<u64>,x:i64)->u64 { if xs.len < 100 { return 0; } if index<P>(x) >= 1 { if x < 100 { return xs[x]; } } return 0; }",
+        "export proc f(n:u64)->u64 { if n >= 4294967296 { if n < 4294967304 { lease b:u8 = n; return u64(100)/u64(b); } } return 0; }"
     ]
     for src in cases {
         let c = compile_to_ir(src, .Some(.Wasm32))
@@ -924,7 +924,7 @@ test "Round 11 verifier no longer infers bounds through truncating operations" {
         assert mallow.diag.has_code(report.diags, "E0341")
     }
     let ok = interp_module("""
-        proc f(v:u64, xs:slice<u64>)->u64 requires xs.len >= 256 {
+        export proc f(v:u64, xs:slice<u64>)->u64 requires xs.len >= 256 {
           slot s:u8 = v;
           slot b:bool = v;
           lease a = xs[u64(s)];
@@ -941,12 +941,12 @@ test "Round 12 declared procedures override builtins even for forward calls" {
                  "load_u16_le", "load_u32_le", "load_u64_le", "min", "max", "min_u64", "max_u64",
                  "ld_v4_f32", "warp_shfl_down"] {
         let ir = interp_module("""
-            proc caller(x:u64) -> u64 { return ${name}(x); }
+            export proc caller(x:u64) -> u64 { return ${name}(x); }
             proc ${name}(x:u64) -> u64 { return x + 7; }
             """)
         check_int(ir, "caller", [.Int(8)], 15)
     }
-    let ir = interp_module("proc barrier() { return; } proc caller() { barrier(); }")
+    let ir = interp_module("proc barrier() { return; } export proc caller() { barrier(); }")
     let calls: u32 = 0
     for op in ir.procs[1].ops {
         assert !(op is .Barrier)
@@ -958,19 +958,19 @@ test "Round 12 declared procedures override builtins even for forward calls" {
 test "Round 12 invalid compile-time calls diagnose instead of folding to zero" {
     for expr in ["sizeof(Typo)", "alignof(Typo)", "offsetof(Foo, Bad)", "offsetof(Typo, x)",
                  "is_pow2(n)", "log2(n)", "log2(0)", "cache_lines(n)", "sizeof()"] {
-        let c = compile_to_ir("layout Foo { x:u64 } proc f(n:u64)->u64 { return $expr; }", .None)
+        let c = compile_to_ir("layout Foo { x:u64 } export proc f(n:u64)->u64 { return $expr; }", .None)
         assert mallow.diag.has_code(c.diags, "E0302")
         assert c.diags[0].message.contains("expects")
     }
     for decl in ["rodata a:[u64;1] = [sizeof(Typo)];", "layout Foo align(alignof(Typo)) { x:u64 }",
-                 "const n = 7; proc f(n:u64)->u64 { return is_pow2(n + 1); }",
-                 "proc is_pow2(x:u64)->u64 { return x; } proc f()->u64 { return log2(is_pow2(8)); }"] {
+                 "const n = 7; export proc f(n:u64)->u64 { return is_pow2(n + 1); }",
+                 "proc is_pow2(x:u64)->u64 { return x; } export proc f()->u64 { return log2(is_pow2(8)); }"] {
         let c = compile_to_ir(decl, .None)
         assert mallow.diag.has_code(c.diags, "E0302")
     }
     let ir = interp_module("""
         layout Foo { x:u64 }
-        proc f()->u64 { return sizeof(Foo) + alignof(Foo) + offsetof(Foo,x) + log2(8) + cache_lines(Foo) + is_pow2(3); }
+        export proc f()->u64 { return sizeof(Foo) + alignof(Foo) + offsetof(Foo,x) + log2(8) + cache_lines(Foo) + is_pow2(3); }
         """)
     check_int(ir, "f", [], 20)
 }
@@ -978,7 +978,7 @@ test "Round 12 invalid compile-time calls diagnose instead of folding to zero" {
 test "Round 12 SIMD memory widths and movemasks respect types and explicit xmm wrappers" {
     let ir = interp_module("""
         target x86_64(+avx2);
-        proc f(buf:mut slice<u8>, xmm_scalar:u64) -> u64 {
+        export proc f(buf:mut slice<u8>, xmm_scalar:u64) -> u64 {
           lease xmm_v:v256;
           lease small:v128;
           vmovdqu xmm_v, [buf.ptr];
@@ -1012,7 +1012,7 @@ test "Round 12 compound assignments reuse the exact index for every load and sto
         global a:[u64;2];
         global g:[Node;2];
         proc next()->u64 { return 0; }
-        proc f(arr:mut slice<u64>, s:mut ptr<State>, p:mut pool<Node>) {
+        export proc f(arr:mut slice<u64>, s:mut ptr<State>, p:mut pool<Node>) {
           slot tmp:[u64;2];
           arr[next()] += 5;
           s.data[next()] -= 1;
@@ -1044,14 +1044,14 @@ test "Round 12 compound assignments reuse the exact index for every load and sto
 
 test "Round 12 parenthesized negation stays signed and mixed comparison requires a cast" {
     let ir = interp_module("""
-        proc f(x:i32)->bool { return -(16) < 0 && -16 < 0 && x < (5) && 0 <= x; }
-        proc g(x:u32,y:i16)->bool { return i64(x) > i64(y); }
+        export proc f(x:i32)->bool { return -(16) < 0 && -16 < 0 && x < (5) && 0 <= x; }
+        export proc g(x:u32,y:i16)->bool { return i64(x) > i64(y); }
         """)
     check_int(ir, "f", [.Int(4)], 1)
     check_int(ir, "g", [.Int(1), .Int(0xffff)], 1)
     for ty in ["i8", "i16", "i32", "i64"] {
         for expr in ["x < y", "y <= x", "x > y", "y >= x", "x == y", "y != x"] {
-            let c = compile_to_ir("proc f(x:u32,y:$ty)->bool { return $expr; }", .None)
+            let c = compile_to_ir("export proc f(x:u32,y:$ty)->bool { return $expr; }", .None)
             assert mallow.diag.has_code(c.diags, "E0302")
             assert c.diags[0].message.contains("explicit cast")
         }
@@ -1066,7 +1066,7 @@ test "Round 12 a side-effecting subscript updates the element that was read" {
           counter[0] = i + 1;
           return i;
         }
-        proc f()->u64 {
+        export proc f()->u64 {
           slot a:[u64;2];
           a[0] = 3;
           a[1] = 7;
@@ -1093,7 +1093,7 @@ test "Round 13 SIMD size hints cannot shrink verified accesses" {
         for hint in ["byte", "word", "dword", "qword", "QWORD", "xmmword", "ymmword", "zmmword"] {
             let c = compile_to_ir("""
                 target x86_64(+avx2);
-                proc f(b:mut slice<u8>) {
+                export proc f(b:mut slice<u8>) {
                     lease v:$ty;
                     vmovdqu v, $hint ptr [b.ptr];
                     vmovdqu $hint [b.ptr], v;
@@ -1110,7 +1110,7 @@ test "Round 13 SIMD size hints cannot shrink verified accesses" {
     }
     let ir = interp_module("""
         target x86_64(+avx2);
-        proc f(b:slice<u8>) {
+        export proc f(b:slice<u8>) {
             lease v:v256;
             vmovd xmm(v), dword [b.ptr];
             vmovq xmm(v), qword [b.ptr];
@@ -1125,7 +1125,7 @@ test "Round 13 SIMD size hints cannot shrink verified accesses" {
 test "Round 13 sibling vector leases keep unique typed operands through x86 lowering" {
     let ir = interp_module("""
         target x86_64(+avx2);
-        proc f(b:mut slice<u8>, c:u64) requires b.len >= 32 {
+        export proc f(b:mut slice<u8>, c:u64) requires b.len >= 32 {
             if c != 0 {
                 lease v:v128;
                 vmovdqu v, [b.ptr];
@@ -1162,7 +1162,7 @@ test "Round 13 sibling vector leases keep unique typed operands through x86 lowe
 }
 
 test "Round 13 eq is reserved for procedure symbols" {
-    for src in ["proc eq() {}", "extern proc eq();"] {
+    for src in ["export proc eq() {}", "extern proc eq();"] {
         assert mallow.diag.has_code(compile_to_ir(src, .None).diags, "E0301")
     }
 }
@@ -1175,10 +1175,10 @@ test "opt is explicit syntax and restricted to unsafe procedure signatures" {
     assert parsed.module.types[tid.idx.to_u64()].kind is .Opt(_)
     assert compile_to_ir(src, .None).diags.is_empty()
     for bad in [
-        "proc f(p:opt<ptr<P>>) -> u32 { return p.a; }",
+        "export proc f(p:opt<ptr<P>>) -> u32 { return p.a; }",
         "extern proc f(p:opt<ptr<P>>);",
-        "proc f() -> opt<u32> { return 0; }",
-        "proc f() { lease a:opt<u64> = 0; }",
+        "export proc f() -> opt<u32> { return 0; }",
+        "export proc f() { lease a:opt<u64> = 0; }",
         "const BAD:opt<u64> = 0;",
         "layout Bad { a:opt<u64> }"
     ] {
@@ -1198,7 +1198,7 @@ test "pointee resolution covers every primitive width and rejects unknown target
     }
     for name in ["Missing", "void"] {
         assert idx.resolve_pointee_size(name).is_none()
-        assert mallow.diag.has_code(compile_to_ir("proc f(p:ptr<$name>) {}", .None).diags, "E0301")
+        assert mallow.diag.has_code(compile_to_ir("export proc f(p:ptr<$name>) {}", .None).diags, "E0301")
     }
     let malformed = c.ir
     malformed.index.distinct_types = Map.new()
@@ -1219,7 +1219,7 @@ test "nested aggregate offsets fold from the root and compound indices evaluate 
         layout Len { px:i32, pct:i32 }
         layout S { n:u32, w:Len, m:[Len;4], h:[u32;16] }
         proc next()->u64 { return 1; }
-        proc f(s:mut pool<S>, p:mut ptr<S>) {
+        export proc f(s:mut pool<S>, p:mut ptr<S>) {
           s[0].w.px = 7;
           s[0].m[2].pct = 11;
           s[0].h[3] = 1;
@@ -1648,7 +1648,7 @@ priv fn load_order(head: str, body: str) -> str {
         layout H { seq: u32, len: u32 }
         inline proc is3(x: u8) -> bool { return x == 3; }
         inline proc low(x: u32) -> bool { return x < 3; }
-        proc both(a: u8, b: bool) -> u64 { if b { return u64(a); } return 0; }
+        export proc both(a: u8, b: bool) -> u64 { if b { return u64(a); } return 0; }
         $head -> u64 { if m.len < 8 { return 0; } $body }
         """, .None)
     for d in c.diags { dbg(d.message.clone()) }

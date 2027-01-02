@@ -513,3 +513,15 @@ test "an imported inline body keeps its own diagnostic path and source" {
     assert ws_has_code(ws.diags, "E0341")
     assert ws.error_details.any({ msg => msg.contains("_imp.mlw:2:") && msg.contains("return a[3];") })
 }
+
+test "E0208 checks private procedures only in their defining module" {
+    let files: Map<str, str> = Map.new()
+    let lib = "proc unused() {} inline proc inc(x:u64)->u64 { return x + 1; } export proc other() {}"
+    files.insert("lib.mlw", lib.clone())
+    let parsed = mallow.syntax.parse_source("import \"lib.mlw\"; export proc entry(x:u64)->u64 { return inc(x); }")
+    let ds = parsed.diags
+    let _ = compile_with_imports("main.mlw", .X86_64, files, move parsed.module, mut ds)
+    assert ds.is_empty()
+    let own = mallow.ir.compile_to_ir(lib, .None)
+    assert own.diags.len() == 1 && own.diags[0].code == "E0208"
+}

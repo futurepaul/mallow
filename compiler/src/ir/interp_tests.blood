@@ -27,20 +27,20 @@ priv fn check_int(ir: IrModule, name: str, args: Vec<InterpArg>, expected: u64) 
 
 test "interp promotes narrow ALU operands, wraps register widths, sign extends casts and distinguishes logical and arithmetic shifts" {
     let ir = interp_module("""
-        proc a(x:u8) -> u64 { return u64(x + 1); }
-        proc b(x:u16) -> u64 { return u64(x * 3); }
-        proc c(x:u32) -> u64 { return u64(x + 2); }
-        proc d(x:i32) -> i64 { return i64(x + 1); }
-        proc e(x:u64) -> u64 { return x + 1; }
-        proc f(x:i64) -> i64 { return x * i64(2); }
-        proc g(x:u64) -> i64 { return i64(i8(x)) + i64(i16(x)); }
-        proc ar(x:i32, n:u64) -> i64 { return i64(x >> n); }
-        proc lshr(x:u32, n:u64) -> u64 { return u64(x >> n); }
-        proc sh(x:u8, n:u64) -> u64 { return u64(x << n); }
-        proc divmin(x:i64) -> i64 { return x / i64(-1); }
-        proc rem(x:i64) -> i64 { return x % i64(3); }
-        proc inv(x:u8) -> u64 { return u64(~x); }
-        proc inv8(x:u8) -> u64 { return u64(u8(~x)); }
+        export proc a(x:u8) -> u64 { return u64(x + 1); }
+        export proc b(x:u16) -> u64 { return u64(x * 3); }
+        export proc c(x:u32) -> u64 { return u64(x + 2); }
+        export proc d(x:i32) -> i64 { return i64(x + 1); }
+        export proc e(x:u64) -> u64 { return x + 1; }
+        export proc f(x:i64) -> i64 { return x * i64(2); }
+        export proc g(x:u64) -> i64 { return i64(i8(x)) + i64(i16(x)); }
+        export proc ar(x:i32, n:u64) -> i64 { return i64(x >> n); }
+        export proc lshr(x:u32, n:u64) -> u64 { return u64(x >> n); }
+        export proc sh(x:u8, n:u64) -> u64 { return u64(x << n); }
+        export proc divmin(x:i64) -> i64 { return x / i64(-1); }
+        export proc rem(x:i64) -> i64 { return x % i64(3); }
+        export proc inv(x:u8) -> u64 { return u64(~x); }
+        export proc inv8(x:u8) -> u64 { return u64(u8(~x)); }
         """)
     check_int(ir, "a", [.Int(255)], 256)
     check_int(ir, "b", [.Int(65535)], 196605)
@@ -59,7 +59,7 @@ test "interp promotes narrow ALU operands, wraps register widths, sign extends c
 }
 
 test "interp PTX shift counts clamp and CPU counts wrap" {
-    let src = "proc shift(x:i64,n:u64)->i64 { return x >> n; } proc left(x:u32,n:u64)->u32 { return x << n; }"
+    let src = "export proc shift(x:i64,n:u64)->i64 { return x >> n; } export proc left(x:u32,n:u64)->u32 { return x << n; }"
     let targets: Vec<mallow.syntax.TargetArch> = [.Ptx, .X86_64, .Arm64, .Wasm32]
     for t in targets {
         let c = compile_to_ir(src, .Some(t))
@@ -72,11 +72,11 @@ test "interp PTX shift counts clamp and CPU counts wrap" {
 test "interp f32 arithmetic, signed zero, NaN payloads, comparison and conversion" {
     let c = compile_to_ir("""
         target wasm32;
-        proc math(x:f32) -> f32 { return -(x * 3.0 - 1.0) / 2.0 + 0.5; }
-        proc neg(x:f32) -> f32 { return -x; }
-        proc neq(x:f32) -> bool { return x != x; }
-        proc cast(x:i32) -> i64 { return i64(f32(x) / 2.0); }
-        proc load(x:mut slice<f32>) -> f32 { x[0] = -x[0]; return x[0]; }
+        export proc math(x:f32) -> f32 { return -(x * 3.0 - 1.0) / 2.0 + 0.5; }
+        export proc neg(x:f32) -> f32 { return -x; }
+        export proc neq(x:f32) -> bool { return x != x; }
+        export proc cast(x:i32) -> i64 { return i64(f32(x) / 2.0); }
+        export proc load(x:mut slice<f32>) -> f32 { x[0] = -x[0]; return x[0]; }
         """, .Some(.Wasm32))
     if !c.diags.is_empty() { dbg(c.diags.clone()) }
     assert c.diags.is_empty()
@@ -94,7 +94,7 @@ test "interp f32 arithmetic, signed zero, NaN payloads, comparison and conversio
 test "interp CFG loop and branch phis, min/max, independent call frames, exact budget" {
     let ir = interp_module("""
         proc add(a:u64,b:u64) -> u64 { return a + b; }
-        proc fib(n:u64) -> u64 {
+        export proc fib(n:u64) -> u64 {
           lease a:u64 = 0;
           lease b:u64 = 1;
           for i in 0..n {
@@ -106,9 +106,9 @@ test "interp CFG loop and branch phis, min/max, independent call frames, exact b
           return a;
         }
         proc inner(x:u64) -> u64 { slot s:u64 = x; return s + 1; }
-        proc outer(x:u64) -> u64 { slot s:u64 = 10; return inner(x) + s; }
-        proc clamp(x:i32) -> i32 { return min(max(x,i32(-5)), i32(5)); }
-        proc twice(x:u64) -> u64 { return add(x,x); }
+        export proc outer(x:u64) -> u64 { slot s:u64 = 10; return inner(x) + s; }
+        export proc clamp(x:i32) -> i32 { return min(max(x,i32(-5)), i32(5)); }
+        export proc twice(x:u64) -> u64 { return add(x,x); }
         """)
     check_int(ir, "fib", [.Int(0)], 5)
     check_int(ir, "fib", [.Int(10)], 55)
@@ -125,7 +125,7 @@ test "interp uses storage widths for slices, rodata, slot arrays, typed handles 
         rodata lut: [u16; 4] = [5, 10, 15, 20];
         global scratch: [u32; 2];
         proc fill(out:mut slice<u16>,i:u64,v:u64) { out[i] = v; }
-        proc copy(xs:slice<u8>, out:mut slice<u16>) -> u64 {
+        export proc copy(xs:slice<u8>, out:mut slice<u16>) -> u64 {
           slot saved:slice<u8> = xs;
           slot tmp:[u8;4];
           lease src:slice<u8> = saved;
@@ -150,7 +150,7 @@ test "interp layout and pool fields, nested array stride, little endian and fiel
     let ir = interp_module("""
         layout Item { key:u32, tag:i8 }
         layout State { count:u16, bins:[u16;2], items:[Item;2] }
-        proc edit(st:mut ptr<State>, p:mut pool<Item>, raw:u32) -> u64 {
+        export proc edit(st:mut ptr<State>, p:mut pool<Item>, raw:u32) -> u64 {
           lease i:index<u32 in Item> = index<Item>(raw);
           st.count = p.len;
           st.bins[1] = p[i].key;
@@ -158,7 +158,7 @@ test "interp layout and pool fields, nested array stride, little endian and fiel
           p[i].key = 123;
           return u64(st.bins[1]) + u64(st.count) + u64(st.items[1].tag);
         }
-        proc bad(st:ptr<State>) -> u16 { return st.bins[2]; }
+        export proc bad(st:ptr<State>) -> u16 { return st.bins[2]; }
         """)
     let state: InterpArg = .Buffer { bytes: Vec.filled(24, 99u8), is_mut: true }
     let pool: InterpArg = .Buffer { bytes: [0,0,0,0,0,0,0,0,52,18,1,2,255,7,8,9], is_mut: true }
@@ -174,14 +174,14 @@ test "interp layout and pool fields, nested array stride, little endian and fiel
 test "interp reports bounded traps for invalid memory, undefined values, division and nontermination" {
     let ir = interp_module("""
         rodata table: [u8; 2] = [1,2];
-        proc bad(i:u64) -> u8 { return table[i]; }
-        proc store(xs:mut slice<u64>,i:u64) { xs[i] = 0; }
-        proc readonly(xs:slice<u64>) { xs[0] = 1; }
-        proc write_static() { table[0] = 2; }
-        proc div(x:u64) -> u64 { return 12 / x; }
-        proc forever() { loop {} }
-        proc uninit() -> u32 { slot x:[u32;2]; x[0] = 4; return x[1]; }
-        proc missing() -> u64 {}
+        export proc bad(i:u64) -> u8 { return table[i]; }
+        export proc store(xs:mut slice<u64>,i:u64) { xs[i] = 0; }
+        export proc readonly(xs:slice<u64>) { xs[0] = 1; }
+        export proc write_static() { table[0] = 2; }
+        export proc div(x:u64) -> u64 { return 12 / x; }
+        export proc forever() { loop {} }
+        export proc uninit() -> u32 { slot x:[u32;2]; x[0] = 4; return x[1]; }
+        export proc missing() -> u64 {}
         """)
     let buf: InterpArg = .Buffer { bytes: Vec.filled(8, 0u8), is_mut: true }
     let ro: InterpArg = .Buffer { bytes: Vec.filled(8, 0u8), is_mut: false }
@@ -366,7 +366,7 @@ test "interp live Wasm global reset, void result and f32 conversion" {
 
 test "interp scalar bit ops, logical not and select" {
     let ir = interp_module("""
-        proc scan(x:u32)->u64 {
+        export proc scan(x:u32)->u64 {
           lease lo:u32 = 0;
           lease hi:u32 = 0;
           lease count:u32 = 0;
@@ -375,8 +375,8 @@ test "interp scalar bit ops, logical not and select" {
           popcnt reg32 (count), x;
           return u64(lo) + (u64(hi) << 8) + (u64(count) << 16);
         }
-        proc swap(x:u64)->u64 { bswap x; return x; }
-        proc choose(x:u64)->u64 { return select(!(x == 0),x,42); }
+        export proc swap(x:u64)->u64 { bswap x; return x; }
+        export proc choose(x:u64)->u64 { return select(!(x == 0),x,42); }
         """)
     check_int(ir, "scan", [.Int(0)], 0x2020)
     check_int(ir, "scan", [.Int(0x8100_0004)], 0x30002)
@@ -390,8 +390,8 @@ test "interp read-only capabilities survive calls and static layout fields use f
         layout Item { tag:u16, flags:u8 }
         global items:[Item;2];
         proc set(xs:mut slice<u8>) { xs[0] = 22; }
-        proc forward(xs:slice<u8>) { set(xs); }
-        proc update(i:index<u32 in Item>)->u64 {
+        export proc forward(xs:slice<u8>) { set(xs); }
+        export proc update(i:index<u32 in Item>)->u64 {
           items[i].tag += 65539;
           items[i].flags = 5;
           return u64(items[i].tag) + u64(items[i].flags);
@@ -415,9 +415,9 @@ test "interp validation rejects malformed inputs and trapped cases before runnin
 
 test "little-endian slice loads read exactly the requested bytes and trap past the end" {
     let ir = interp_module("""
-        proc r16(b:slice<u8>, i:u64)->u16 { return load_u16_le(b,i); }
-        proc r32(b:mut slice<u8>, i:u64)->u32 { return load_u32_le(b,i); }
-        proc r64(b:slice<u8>, i:u64)->u64 { return load_u64_le(b,i); }
+        export proc r16(b:slice<u8>, i:u64)->u16 { return load_u16_le(b,i); }
+        export proc r32(b:mut slice<u8>, i:u64)->u32 { return load_u32_le(b,i); }
+        export proc r64(b:slice<u8>, i:u64)->u64 { return load_u64_le(b,i); }
         """)
     let buf: InterpArg = .Buffer { bytes: [0,1,254,3,252,5,250,7,248], is_mut: true }
     check_int(ir, "r16", [buf.clone(), .Int(1)], 0xfe01)
@@ -458,7 +458,7 @@ test "little-endian slice loads agree across interp, native x86 and Node V8" {
 
 test "check assertions preserve paired runtime checks and trap in the interpreter" {
     let ir = interp_module("""
-        proc guard(x: u64) -> u64 {
+        export proc guard(x: u64) -> u64 {
           check x < 10 pair "limit";
           check static x < 10;
           return x;
@@ -506,10 +506,10 @@ test "narrow casts and boolean complements agree with native x86 and Wasm while 
 
 test "interp normalizes dirty bool memory and calls user extrema procedures first" {
     let ir = interp_module("""
-        proc read(xs:slice<bool>)->u64 { return u64(xs[0]); }
-        proc bool_arg(b:bool)->u64 { return u64(b); }
+        export proc read(xs:slice<bool>)->u64 { return u64(xs[0]); }
+        export proc bool_arg(b:bool)->u64 { return u64(b); }
         proc min(x:u64,y:u64)->u64 { return x + y; }
-        proc caller(x:u64)->u64 { return min(x, 7); }
+        export proc caller(x:u64)->u64 { return min(x, 7); }
         """)
     check_int(ir, "bool_arg", [.Int(254)], 1)
     check_int(ir, "bool_arg", [.Int(255)], 1)
@@ -524,19 +524,19 @@ test "select accepts compatible scalars and respects nominal types and procedure
     let ir = interp_module("""
         type Off = distinct u32;
         @repr(u8) enum Route { Html, Js }
-        proc tagged(c:bool,a:Off,b:Off)->Off { return select(c,a,b); }
-        proc routed(c:bool,a:Route,b:Route)->Route { return select(c,a,b); }
+        export proc tagged(c:bool,a:Off,b:Off)->Off { return select(c,a,b); }
+        export proc routed(c:bool,a:Route,b:Route)->Route { return select(c,a,b); }
         """)
     check_int(ir, "tagged", [.Int(1), .Int(123), .Int(17)], 123)
     check_int(ir, "routed", [.Int(0), .Int(0), .Int(1)], 1)
     let shadow = interp_module("""
-        proc go(x:u32)->u32 { return select(x); }
+        export proc go(x:u32)->u32 { return select(x); }
         proc select(x:u32)->u32 { return x + 1; }
         """)
     check_int(shadow, "go", [.Int(8)], 9)
     let external = interp_module("""
         extern proc select(c:bool, a:u64, b:u64) -> u64;
-        proc go(x:u64)->u64 { return select(true,x,0); }
+        export proc go(x:u64)->u64 { return select(true,x,0); }
         """)
     assert eval_proc(external, "go", [.Int(8)], 50) is .Err(.UnsupportedOp)
     for expr in ["select(c,x,y)", "select(x,x,x)", "select(c,x,c)", "select(c,x)", "select(c,a,b)",
@@ -545,7 +545,7 @@ test "select accepts compatible scalars and respects nominal types and procedure
             type Off = distinct u32;
             type Count = distinct u32;
             layout Item { x:u32 }
-            proc bad(c:bool,x:i32,y:u32,a:Off,b:Count,xs:slice<u8>,p:ptr<Item>) { $expr; }
+            export proc bad(c:bool,x:i32,y:u32,a:Off,b:Count,xs:slice<u8>,p:ptr<Item>) { $expr; }
             """, .Some(.X86_64))
         assert mallow.diag.has_code(c.diags, "E0302")
     }
@@ -554,7 +554,7 @@ test "select accepts compatible scalars and respects nominal types and procedure
 test "select always checks eager loads and rejects an out of range fallback" {
     for expr in ["xs[select(i < xs.len,i,xs.len)]", "select(i < xs.len,xs[i],u8(0))",
                  "select(true,u8(0),xs[i])"] {
-        let ir = interp_module("proc bad(xs:slice<u8>,i:u64)->u8 { if xs.len > 0 { return $expr; } return 0; }")
+        let ir = interp_module("export proc bad(xs:slice<u8>,i:u64)->u8 { if xs.len > 0 { return $expr; } return 0; }")
         let v = mallow.verify.verify_module(ir, mallow.verify.VerifyConfig.default())
         assert mallow.diag.has_code(v.diags, "E0341")
     }
@@ -589,8 +589,8 @@ test "select signed and unsigned comparisons match native and Wasm on scalar bou
 test "T2.3 x86 min and max preserve operand two on NaNs and signed-zero ties" {
     let ir = interp_module("""
         target x86_64(+avx2);
-        proc low(a:f32,b:f32) -> f32 { return min(a,b); }
-        proc high(a:f32,b:f32) -> f32 { return max(a,b); }
+        export proc low(a:f32,b:f32) -> f32 { return min(a,b); }
+        export proc high(a:f32,b:f32) -> f32 { return max(a,b); }
         """)
     for name in ["low", "high"] {
         for pair in [(0u32, 0x80000000u32), (0x80000000, 0), (0x7fc01234, 0x3f800000),
@@ -605,7 +605,7 @@ test "little-endian stores preserve neighboring bytes and trap on short or read-
     for width in [2u64, 4u64, 8u64] {
         let bits = width * 8
         let ir = interp_module("""
-            proc put(b:mut slice<u8>, i:u64, v:u$bits) -> u$bits {
+            export proc put(b:mut slice<u8>, i:u64, v:u$bits) -> u$bits {
               store_u${bits}_le(b, i, v);
               return load_u${bits}_le(b, i);
             }
@@ -651,14 +651,14 @@ test "little-endian stores and loads agree across interp, native x86 and Node V8
 test "constant integer arithmetic folds at the promoted width and preserves signed shifts" {
     let ir = interp_module("""
         const SEEN = 4096;
-        proc product() -> u64 { return (2 * SEEN) + (SEEN + 16) + (1 << 12); }
-        proc negative() -> i64 { return -5 * i64(3); }
-        proc inverse() -> u32 { return ~u32(1) + u32(1); }
-        proc wrap32() -> u64 { return u64(u32(0xffffffff) + u32(2)); }
-        proc wrap64() -> u64 { return 0xffffffffffffffff + 2; }
-        proc extend() -> i64 { return i64(i32(0x7fffffff) + i32(1)); }
-        proc shift() -> i64 { return i64(i32(0x80000000) >> 33); }
-        proc narrow() -> u64 { return u64(u8(255) + u8(1)); }
+        export proc product() -> u64 { return (2 * SEEN) + (SEEN + 16) + (1 << 12); }
+        export proc negative() -> i64 { return -5 * i64(3); }
+        export proc inverse() -> u32 { return ~u32(1) + u32(1); }
+        export proc wrap32() -> u64 { return u64(u32(0xffffffff) + u32(2)); }
+        export proc wrap64() -> u64 { return 0xffffffffffffffff + 2; }
+        export proc extend() -> i64 { return i64(i32(0x7fffffff) + i32(1)); }
+        export proc shift() -> i64 { return i64(i32(0x80000000) >> 33); }
+        export proc narrow() -> u64 { return u64(u8(255) + u8(1)); }
         """)
     for pr in ir.procs { assert !pr.ops.any({ op => op is .BinOp { .. } }) }
     check_int(ir, "product", [], 16400)

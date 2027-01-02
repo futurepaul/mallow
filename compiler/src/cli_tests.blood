@@ -9,7 +9,7 @@ test "doc-test extracts and validates mlw fences and catches broken snippets" {
     assert rep.passed == 2
     assert rep.failures.is_empty()
 
-    let bad_md = "# Bad\n\n```mlw\ntarget x86_64;\nproc bad(p: ptr) {\n  push rbx;\n}\n```\n"
+    let bad_md = "# Bad\n\n```mlw\ntarget x86_64;\nexport proc bad(p: ptr) {\n  push rbx;\n}\n```\n"
     let bad_rep = run_doc_tests(bad_md, "bad.md")
     assert bad_rep.total == 1
     assert bad_rep.passed == 0
@@ -241,7 +241,7 @@ test "CLI direct ELF builds publish only the accepted bytes without external too
         let rejected = isolated_build(bin, ["--emit", "elf", "-o", bad.clone(), file.clone()], 1)?
         assert rejected.stderr.contains("E0701") && rejected.stderr.contains("Rejected")
         assert !std.sys.Fs.exists(bad)?
-        std.sys.write_text(file, "unsafe proc raw() { nop; } export proc safe_fn() {}")?
+        std.sys.write_text(file, "export unsafe proc raw() { nop; } export proc safe_fn() {}")?
         let unsafe_elf = isolated_build(bin, ["--emit", "elf", "-o", bad.clone(), file.clone()], 1)?
         assert unsafe_elf.stderr.contains("E0701") && unsafe_elf.stderr.contains("--emit gas")
         assert !std.sys.Fs.exists(bad)?
@@ -281,7 +281,7 @@ test "CLI lint, bindgen, constant laws, diff-check and external assumptions" {
         let bad = std.path.join(dir, "broken.mlw")
         std.sys.write_text(bad, "proc unfinished(")?
         assert run_cli(bin, ["lint", dir.clone()], 1)?.stdout.contains("broken.mlw:")
-        std.sys.write_text(bad, "proc done() { return; }")?
+        std.sys.write_text(bad, "export proc done() { return; }")?
 
         let h = std.path.join(dir, "test.h")
         let asm = std.path.join(dir, "test.s")
@@ -328,9 +328,9 @@ test "CLI lint, bindgen, constant laws, diff-check and external assumptions" {
 test "CLI lint distinguishes wildcard match arms from explicit last alternatives" {
     let r = mallow.verify.lint_source("""
         @repr(u8) enum Route { Html, Wasm, Json, Other }
-        proc dispatch(route: Route) { match route { Route.Html | Route.Wasm => 1 + 2; _ => return; } }
-        proc full(route: Route) { match route { Route.Html | Route.Wasm => return; Route.Json | Route.Other => return; } }
-        proc all(route: Route) { match route { _ => return; } }
+        export proc dispatch(route: Route) { match route { Route.Html | Route.Wasm => 1 + 2; _ => return; } }
+        export proc full(route: Route) { match route { Route.Html | Route.Wasm => return; Route.Json | Route.Other => return; } }
+        export proc all(route: Route) { match route { _ => return; } }
         """, true)
     assert r.warnings == 2 && r.errors == 0
     let out = mallow.verify.format_lint_report("match.mlw", r)
@@ -341,7 +341,7 @@ test "CLI lint distinguishes wildcard match arms from explicit last alternatives
 test "CLI verifier proves unguarded KV offsets only with nonwrapping strict bounds" {
     // Keep mutations independent of the demo's two-cursor while loop.
     let clean = """
-        proc kv_key_eq(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
+        export proc kv_key_eq(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
           if off > arena.len { return 0; }
           lease rem: u64 = arena.len - off;
           if key.len > rem { return 0; }
@@ -566,7 +566,7 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
             }
         }
         // ARM64 has no partial certificate, so unsafe code blocks every format.
-        std.sys.write_text(file, "target arm64; unsafe proc raw() { nop; } export proc ok() {}")?
+        std.sys.write_text(file, "target arm64; export unsafe proc raw() { nop; } export proc ok() {}")?
         for ext in ["s", "o"] {
             let refused = isolated_build(bin, ["-o", "$dir/unsafe.$ext", file.clone()], 1)?
             assert refused.stderr.contains("E0701") && !std.sys.Fs.exists("$dir/unsafe.$ext")?
@@ -621,7 +621,7 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
                 "--certify-inproc", "--deny-unsafe", file.clone()], 1)?
             assert check.stderr.contains(reason)
         }
-        std.sys.write_text(file, "target x86_64; proc raw() { unsafe { nop; } } export proc ok() {}")?
+        std.sys.write_text(file, "target x86_64; export proc raw() { unsafe { nop; } } export proc ok() {}")?
         assert run_cli(bin, ["check", "--certify-inproc", file.clone()], 1)?.stderr.contains("proc 'raw' contains an unproved `unsafe` block")
         // An import takes the same path: both commands accept, or both reject.
         let root = "$dir/linked_root.mlw"
@@ -843,7 +843,7 @@ test "CLI verify checks artifacts on disk against source and rejects any changed
         std.sys.write_text("$dir/other.mlw", std.sys.Fs.read_text(find)?.replace("find_byte", "find_other"))?
         assert run_cli(bin, ["verify", "$dir/x86.o", "--against", "$dir/other.mlw"], 1)?.stderr.contains("REJECTED")
         assert run_cli(bin, ["verify", "$dir/x86.o", "--against", find.clone(), "--target", "arm64"], 1)?.stderr.contains("not arm64")
-        std.sys.write_text("$dir/unsafe.mlw", "target x86_64; unsafe proc raw() { nop; } export proc ok() {}")?
+        std.sys.write_text("$dir/unsafe.mlw", "target x86_64; export unsafe proc raw() { nop; } export proc ok() {}")?
         assert run_cli(bin, ["verify", "$dir/x86.o", "--against", "$dir/unsafe.mlw"], 1)?.stderr.contains("unsafe")
         assert run_cli(bin, ["verify", "$dir/x86.o"], 2)?.stderr.contains("usage: mallow verify")
     }
@@ -913,7 +913,7 @@ test "CLI build --emit-cert saves a certificate that verify --cert checks agains
         // Problems outside Lean.
         std.sys.write_text("$dir/broken.mlw", "target x86_64; export proc entry( {}")?
         assert run_cli(bin, ["verify", "--cert", cert.clone(), "--against", "$dir/broken.mlw", object.clone()], 1)?.stderr.contains("error[")
-        std.sys.write_text("$dir/unsafe.mlw", "target x86_64; unsafe proc raw() { nop; } export proc ok() {}")?
+        std.sys.write_text("$dir/unsafe.mlw", "target x86_64; export unsafe proc raw() { nop; } export proc ok() {}")?
         assert run_cli(bin, ["verify", "--cert", cert.clone(), "--against", "$dir/unsafe.mlw", object.clone()], 1)?.stderr.contains("unsafe")
         assert run_cli(bin, ["verify", "--cert", "$dir/missing", "--against", linked.clone(), object.clone()], 1)?.stderr.contains("failed to read")
         let find = "../examples/find_byte.mlw"
@@ -1046,7 +1046,7 @@ test "CLI build --allow-unsafe certifies safe procs, lists unsafe ones and runs 
             assert rejected.stderr.contains("E0701") && rejected.stderr.contains("Rejected by Lean") && !std.sys.Fs.exists(bad)?
         }
         // So does the encoder for assembly it cannot write.
-        std.sys.write_text(file, "target x86_64;\nunsafe proc odd() { vmcall; }\n$safe\n")?
+        std.sys.write_text(file, "target x86_64;\nexport unsafe proc odd() { vmcall; }\n$safe\n")?
         assert isolated_build(bin, ["--allow-unsafe", "--emit", "elf", "-o", bad.clone(), file.clone()], 1)?.stderr.contains("cannot encode `vmcall`")
         assert !std.sys.Fs.exists(bad)?
 
@@ -1143,9 +1143,9 @@ test "CLI hermetic ELF bounds an infinite guest, returns normally, and rejects h
         for bad in [
             "global state: [u64; 1];",
             "extern proc host();",
-            "io proc io_helper() {}",
-            "unsafe proc raw() { syscall; }",
-            "proc mixed() { unsafe { nop; } }"
+            "export io proc io_helper() {}",
+            "export unsafe proc raw() { syscall; }",
+            "export proc mixed() { unsafe { nop; } }"
         ] {
             std.sys.write_text(file, "target x86_64; export proc f() {} $bad")?
             let _ = run_cli(bin, ["check", "--hermetic", file.clone()], 1)?
@@ -1332,7 +1332,7 @@ test "CLI export-lean names every skipped proc and exports one with --only" {
         std.sys.write_text(file, """
             target x86_64;
             export proc f(a: bool, b: bool) -> u32 { if a & b { return 1; } return 0; }
-            export proc g(x: u64) -> u64 requires x >= 1 { return x; }
+            export proc g(x: u64) -> u64 requires x >= 1 { return inner(x); }
             proc inner(x: u64) -> u64 { return mulhi(x, x); }
             """)?
         let args: Vec<str> = ["export-lean", file.clone(), "-o", out.clone()]
@@ -1431,7 +1431,7 @@ test "CLI diff-lean compares native code with Lean and shrinks the first differe
                 for i in 0..s.len { if i != 4 { n = n + u64(s[i]); } }
                 return n;
             }
-            proc main(x: u64) -> u64 { return twice(x) + 1; }
+            export proc main(x: u64) -> u64 { return twice(x) + 1; }
             export proc quiet(x: u64) { }
             """)?
         let types = run_diff(bin, dir, "touch", "Spec.touch", ["--emit-types", "$dir/Types.lean"], 1)?
@@ -1505,7 +1505,7 @@ test "CLI hermetic and export-lean cover arm64 ELF, Mach-O and wasm32" {
             if emit == "macho" { args.push("--emit"); args.push(emit.clone()) }
             let _ = run_cli(bin, args, 0)?
             assert std.sys.Fs.read_text(out)?.contains("namespace $ns")
-            for bad in ["global state:[u8;1];", "extern proc host();", "io proc edge() {}", "unsafe proc raw() { syscall; }"] {
+            for bad in ["global state:[u8;1];", "extern proc host();", "export io proc edge() {}", "export unsafe proc raw() { syscall; }"] {
                 std.sys.write_text(file, "$src $bad")?
                 let _ = run_cli(bin, ["check", "--hermetic", file.clone()], 1)?
                 let _ = isolated_build(bin, ["--hermetic", "--emit", emit.clone(), "-o", "$dir/refused", file.clone()], 1)?

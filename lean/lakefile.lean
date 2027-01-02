@@ -15,7 +15,8 @@ lean_lib MallowCert where
     .one `MallowCert.Wgsl.Mach, .one `MallowCert.Wgsl.Machine, .one `MallowCert.Wgsl.Certify,
     .one `MallowCert.Wgsl.Object, .one `MallowCert.Wgsl.Ffi,
     .one `MallowCert.Ptx.CfgTvFfi, .one `MallowCert.Core.Ieee754, .one `MallowCert.Core.Guard, .one `MallowCert.X86.Guard,
-    .one `MallowCert.Core.IoRingGuard, .one `MallowCert.X86.IoRingGuard]
+    .one `MallowCert.Core.IoRingGuard, .one `MallowCert.X86.IoRingGuard,
+    .one `MallowCert.Core.ArithFlags]
 
 @[default_target]
 lean_lib Audit where
@@ -121,3 +122,7 @@ lean_lib StencilAudit where
 
 lean_exe «mw-gen-stencil» where
   root := `MallowCert.ExportStencilBlood
+
+@[default_target]
+lean_lib ArithFlagsAudit where
+  roots := #[`MallowCert.Core.ArithFlagsAudit]

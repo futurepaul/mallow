@@ -748,3 +748,39 @@ test "format_diag keeps short lines intact and truncates long lines with exact c
     let out_oob = mallow.diag.format_diag(mallow.diag.Diag.at("E0204", mallow.diag.Span.new(0, 0, 1, 999999), "oob"), "gen.mlw", long_line)
     assert out_oob.len() < 400
 }
+
+test "bail purity qualifiers and clauses have an idempotent canonical order" {
+    let src = """
+        target x86_64;
+        readonly export proc first() {}
+        readonly cold proc second() {}
+        proc third(x:u64)->u64 requires x>0 on_bail(0) unchanged no_spill {return x;}
+        proc hex()->u8 on_bail(0xFF) unchanged {return 1;}
+        proc flag()->bool on_bail(false) unchanged {return true;}
+        """
+    let .Ok(once) = format_source(src) else { assert false; return }
+    assert once.contains("export readonly proc first()")
+    assert once.contains("cold readonly proc second()")
+    assert once.contains("no_spill on_bail(0) unchanged\n  requires")
+    assert once.contains("on_bail(0xFF) unchanged")
+    assert once.contains("on_bail(false) unchanged")
+    assert format_source(once) == .Ok(once.clone())
+}
+
+test "bail purity rejects unsupported proc kinds and malformed or redundant clauses" {
+    for kind in ["inline", "unsafe", "io", "gpu", "extern"] {
+        for decl in ["readonly $kind proc f() {}", "$kind readonly proc f() {}", "$kind proc f()->u64 on_bail(0) unchanged { return 0; }"] {
+            assert mallow.diag.has_code(parse_source(decl).diags, "E0810")
+        }
+    }
+    for decl in [
+        "readonly readonly proc f() {}",
+        "readonly proc f()->u64 on_bail(0) unchanged { return 0; }",
+        "proc f()->u64 on_bail(0) unchanged on_bail(1) unchanged { return 0; }",
+        "proc f()->u64 on_bail(0) { return 0; }",
+        "proc f()->u64 on_bail(-1) unchanged { return 0; }",
+        "proc f(x:u64)->u64 on_bail(x) unchanged { return x; }"
+    ] {
+        assert mallow.diag.has_code(parse_source(decl).diags, "E0810")
+    }
+}

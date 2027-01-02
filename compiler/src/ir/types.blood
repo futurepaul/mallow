@@ -241,8 +241,39 @@ pub struct FrozenTable {
     pub span: mallow.diag.Span
 }
 
+/// Source-level external memory contract, shared by local and imported signatures.
+@derive(Copy, Eq, Show)
+pub enum EffectContract {
+    Unrestricted
+    Readonly
+    OnBail(u64)
+}
+
+priv fn freeze_effect(effect: mallow.syntax.ProcEffect, ret: IrType, mut diags: Vec<mallow.diag.Diag>) -> EffectContract {
+    match effect {
+        .Unrestricted => .Unrestricted
+        .Readonly => .Readonly
+        .OnBail(tok) => {
+            if ret is .Prim(.Bool) && tok.kind is .KwFalse | .KwTrue {
+                return .OnBail(lang_truth_word(tok.kind is .KwTrue))
+            }
+            if ret is .Prim(_) && ret.lang_ty() is .Some(t) && !lang_is_float(t) {
+                if tok.kind is .IntLit && mallow.syntax.parse_int_lit(tok.text) is .Some(w)
+                    && lang_literal_fits(w, t, false) && (!(t is .Bool) || w <= 1) {
+                    return .OnBail(w)
+                }
+                diags.push(mallow.diag.Diag.at("E0810", tok.span, "`on_bail` literal '${tok.text}' does not fit ${ret.display()}"))
+            } else {
+                diags.push(mallow.diag.Diag.at("E0810", tok.span, "`on_bail` requires a scalar integer or bool return type"))
+            }
+            .Unrestricted
+        }
+    }
+}
+
 /// Frozen procedure signature (Parallel Compiler Rule #1).
 pub struct FrozenProcSig {
+    pub effect: EffectContract = .Unrestricted
     pub cold: bool = false
     pub fuel: Option<str> = .None
     pub ret_distinct: str = ""
@@ -1147,6 +1178,7 @@ pub fn freeze_module(
 
         idx.proc_by_name.insert(pr.name.clone(), idx.procs.len())
         idx.procs.push(FrozenProcSig {
+            effect: freeze_effect(pr.effect, ret_ty, mut diags)
             cold: pr.cold
             fuel: pr.fuel.clone()
             id: proc_id
@@ -1212,6 +1244,7 @@ pub fn freeze_module(
         }
         idx.proc_by_name.insert(ep.name.clone(), idx.procs.len())
         idx.procs.push(FrozenProcSig {
+            effect: freeze_effect(ep.effect, ret_ty, mut diags)
             id: proc_id
             name: ep.name.clone()
             ret_distinct: if ep.ret_ty is .Some(tid) { distinct_name(m, idx, tid) } else { "" }

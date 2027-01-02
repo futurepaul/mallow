@@ -1,0 +1,273 @@
+namespace mallow.verify
+
+// Source IR only. Mirrors Core/BailPurity with no write-only exemptions.
+// Absence from the sparse SSA map means Unknown. Absence of a witness means
+// clean, so a join can never lose the first store or call on a dirty path.
+@derive(Copy, Eq)
+priv enum RetVal {
+    Unknown
+    Exact(u64)
+    NotVal(u64)
+}
+
+priv fn RetVal.join(a: RetVal, b: RetVal) -> RetVal {
+    if a == b { return a }
+    if a is .Exact(x) && b is .NotVal(y) && x != y { return b }
+    if b is .Exact(x) && a is .NotVal(y) && x != y { return a }
+    .Unknown
+}
+
+priv fn RetVal.excludes(a: RetVal, w: u64) -> bool {
+    match a {
+        .Unknown => false
+        .Exact(x) => x != w
+        .NotVal(x) => x == w
+    }
+}
+
+priv struct PurityAbs {
+    dirty_span: Option<mallow.diag.Span> = .None
+    cause: str = ""
+    facts: Map<u32, RetVal> = Map.new()
+}
+
+priv fn PurityAbs.mark_dirty(mut a: PurityAbs, pr: mallow.ir.IrProc, i: u64) {
+    a.dirty_span = .Some(pr.op_spans[i])
+    a.cause = match pr.ops[i] {
+        .Call { callee, .. } | .ViewCall { callee, .. } => "call to '$callee'"
+        .TailCallTable { table, .. } => "tail call through '$table'"
+        .InlineAsm { .. } => "inline assembly"
+        _ => "external store"
+    }
+}
+
+priv fn PurityAbs.fact(a: PurityAbs, id: mallow.ir.ValId) -> RetVal {
+    a.facts.get_cloned(id.idx) ?? .Unknown
+}
+
+priv fn PurityAbs.set(mut a: PurityAbs, id: u32, fact: RetVal) {
+    if fact is .Unknown { let _ = a.facts.remove(id) }
+    else { a.facts.insert(id, fact) }
+}
+
+// Each entry can only progress from exact to an exclusion to unknown.
+// The witness changes at most once, including on a loop back edge.
+priv fn PurityAbs.merge(mut a: PurityAbs, incoming: PurityAbs) -> bool {
+    let changed = false
+    if a.dirty_span.is_none() && incoming.dirty_span.is_some() {
+        a.dirty_span = incoming.dirty_span
+        a.cause = incoming.cause.clone()
+        changed = true
+    }
+    for v in a.facts.keys() {
+        let old = a.facts.get_cloned(v) ?? .Unknown
+        let joined = old.join(incoming.facts.get_cloned(v) ?? .Unknown)
+        if old != joined {
+            a.set(v, joined)
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn callee_effect(idx: mallow.ir.ModuleIndex, name: str) -> mallow.ir.EffectContract {
+    if idx.proc_by_name.get_cloned(name) is .Some(i) { return idx.procs[i].effect }
+    if is_math_intrinsic(name) { .Readonly } else { .Unrestricted }
+}
+
+// SlotStore and SlotArrStore address private scratch. A store through a
+// handle loaded from a slot still uses one of the external store operations.
+priv fn external_effect(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp) -> mallow.ir.EffectContract {
+    match op {
+        .Call { callee, .. } | .ViewCall { callee, .. } => callee_effect(idx, callee)
+        .TailCallTable { default_proc, targets, .. } => {
+            if !(callee_effect(idx, default_proc) is .Readonly) { return .Unrestricted }
+            for name in targets {
+                if !(callee_effect(idx, name) is .Readonly) { return .Unrestricted }
+            }
+            .Readonly
+        }
+        .StoreLe { .. } | .StoreSlice { .. } | .StorePoolField { .. } | .StoreLayoutField { .. }
+        | .StoreLayoutArr { .. } | .StoreGlobal { .. } | .StoreGlobalField { .. }
+        | .SimdStore { .. } | .VecStore4 { .. } | .InlineAsm { .. }
+        | .IoSubmit { .. } | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait => .Unrestricted
+        .Const { .. } | .Copy { .. } | .Select { .. } | .BinOp { .. } | .UnOp { .. } | .Cast { .. }
+        | .PoolTagCast { .. } | .LoadLe { .. } | .LoadSlice { .. } | .LoadPoolField { .. }
+        | .LoadLayoutField { .. } | .LoadLayoutArr { .. } | .SlotLoad { .. } | .SlotStore { .. }
+        | .SlotArrLoad { .. } | .SlotArrStore { .. } | .GlobalAddr { .. } | .LoadGlobal { .. }
+        | .LoadGlobalField { .. } | .VecLoad4 { .. } | .SimdLoad { .. } | .PrefixMask { .. }
+        | .MaskFromGpr { .. } | .MaskToGpr { .. } | .MaskAlu { .. } | .SimdMaskOp { .. }
+        | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. } | .ScalarBitOp { .. }
+        | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier | .CheckAssert { .. }
+        | .ArithFlags { .. } | .ViewCheck { .. } | .Return { .. } => .Readonly
+    }
+}
+
+priv fn result_fact(a: PurityAbs, pr: mallow.ir.IrProc, op: mallow.ir.IrOp) -> RetVal {
+    match op {
+        .Const { value, ty, .. } => {
+            if ty.lang_ty() is .Some(t) && !mallow.ir.lang_is_float(t) {
+                return .Exact(mallow.ir.lang_canonical_word(value.to_u64(), t))
+            }
+            .Unknown
+        }
+        .Copy { src, .. } => a.fact(src)
+        .Cast { src, to_ty, .. } => {
+            let from = pr.vals[src.idx.to_u64()].ty
+            if from.lang_ty().is_none() || to_ty.lang_ty().is_none() || from.is_float() || to_ty.is_float() {
+                return .Unknown
+            }
+            if a.fact(src) is .Exact(x) { return .Exact(mallow.ir.eval_const_cast(x, from, to_ty)) }
+            // Truncation can turn a non-sentinel back into the sentinel.
+            if a.fact(src) is .NotVal(x) && from.storage_bits() <= to_ty.storage_bits() && !(to_ty is .Prim(.Bool)) {
+                return .NotVal(mallow.ir.eval_const_cast(x, from, to_ty))
+            }
+            .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+// Record equality for the tested value and any copies back to its definition.
+// Do not look through casts here: a truncated call result proves nothing
+// about the corresponding full-width result.
+priv fn refine_value(mut a: PurityAbs, pr: mallow.ir.IrProc, defs: Map<u32, u64>, value: mallow.ir.ValId, fact: RetVal) {
+    let v = value
+    loop {
+        a.set(v.idx, fact)
+        let .Some(i) = defs.get_cloned(v.idx) else { break }
+        let .Copy { src, .. } = pr.ops[i] else { break }
+        v = src
+    }
+}
+
+priv fn refine_bail_edge(mut a: PurityAbs, pr: mallow.ir.IrProc, defs: Map<u32, u64>, kind: mallow.ir.EdgeKind) {
+    let .CondTrue(cv) | .CondFalse(cv) = kind else { return }
+    let yes = kind is .CondTrue(_)
+    let cond = cv
+    loop {
+        let truth: RetVal = if !yes { .Exact(0) }
+            else if pr.vals[cond.idx.to_u64()].ty is .Prim(.Bool) { .Exact(1) }
+            else { .NotVal(0) }
+        a.set(cond.idx, truth)
+        let .Some(i) = defs.get_cloned(cond.idx) else { return }
+        let op = pr.ops[i]
+        if op is .Copy { src, .. } { cond = src; continue }
+        if op is .UnOp { op: .Not, operand, .. } { cond = operand; yes = !yes; continue }
+        let .BinOp { op: cmp, lhs, rhs, .. } = op else { return }
+        if !(cmp is .Eq | .Ne) { return }
+        let equal = (cmp is .Eq) == yes
+        for (v, other) in [(lhs, rhs), (rhs, lhs)] {
+            let .Exact(w) = a.fact(other) else { continue }
+            let ty = pr.vals[v.idx.to_u64()].ty
+            if ty.lang_ty() is .Some(t) && !mallow.ir.lang_is_float(t)
+                && mallow.ir.lang_canonical_word(w, t) == w {
+                refine_value(mut a, pr, defs, v, if equal { .Exact(w) } else { .NotVal(w) })
+            }
+        }
+        return
+    }
+}
+
+priv fn bail_destination(
+    pr: mallow.ir.IrProc, edge: mallow.ir.IrEdge, live: Set<u32>, state: PurityAbs
+) -> PurityAbs {
+    let dst = PurityAbs { dirty_span: state.dirty_span, cause: state.cause.clone() }
+    for v in live.items_view() {
+        if state.facts.get_cloned(v) is .Some(fact) { dst.facts.insert(v, fact) }
+    }
+    // Parallel assignment, including swaps on loop back edges.
+    let params = pr.blocks[edge.to.idx.to_u64()].params
+    for k in 0..params.len() {
+        let fact: RetVal = if k < edge.args.len() { state.fact(edge.args[k]) } else { .Unknown }
+        dst.set(params[k].idx, fact)
+    }
+    dst
+}
+
+priv fn check_bail_purity(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut diags: Vec<mallow.diag.Diag>) {
+    if pr.has_unsafe_block {
+        diags.push(mallow.diag.Diag.at("E0810", pr.span, "cannot verify `readonly` or `on_bail` across an unsafe block"))
+        return
+    }
+    if pr.effect is .Readonly {
+        for i in 0..pr.ops.len() {
+            let op = pr.ops[i]
+            if external_effect(idx, op) is .Readonly { continue }
+            let reason = match op {
+                .Call { callee, .. } | .ViewCall { callee, .. } => "calls '$callee' without a readonly contract"
+                .TailCallTable { .. } => "has a tailcall target without a readonly contract"
+                _ => "may write external memory"
+            }
+            diags.push(mallow.diag.Diag.at("E0810", pr.op_spans[i], "readonly proc '${pr.name}' $reason"))
+        }
+        return
+    }
+    let .OnBail(w) = pr.effect else { return }
+    let n = pr.blocks.len()
+    if n == 0 { return }
+    let live = live_on_entry(pr)
+    let defs = build_def_op_map(pr)
+    let outgoing: Vec<Vec<u64>> = Vec.filled(n, [])
+    for i in 0..pr.edges.len() { outgoing[pr.edges[i].from.idx.to_u64()].push(i) }
+    let states: Vec<PurityAbs> = Vec.filled(n, PurityAbs {})
+    let seen = Vec.filled(n, false)
+    let queued = Vec.filled(n, false)
+    let work: Vec<u64> = [0]
+    seen[0] = true
+    let reported: Set<u64> = Set.new()
+    while !work.is_empty() {
+        let bi = work.pop() ?? break
+        queued[bi] = false
+        let a = states[bi].clone()
+        let block = pr.blocks[bi]
+        let start = block.op_start.to_u64()
+        // Delay just the immediately tested call. A missing test, another
+        // operation or a nonmatching edge commits its possible write.
+        let pending: Option<(mallow.ir.ValId, u64, u64)> = .None
+        for i in start..(start + block.op_len.to_u64()) {
+            let op = pr.ops[i]
+            if pending is .Some((_, _, at)) && !(op is .Copy { .. } | .Const { .. }
+                | .BinOp { op: .Eq | .Ne, .. } | .UnOp { op: .Not, .. }) {
+                a.mark_dirty(pr, at)
+                pending = .None
+            }
+            if op.dst_val() is .Some(dst) {
+                let fact = result_fact(a, pr, op)
+                a.set(dst, fact)
+            }
+            if op is .ArithFlags { flag, .. } { a.set(flag.idx, .Unknown) }
+            if a.dirty_span.is_none() {
+                let effect = external_effect(idx, op)
+                if effect is .OnBail(sentinel) && op is .Call { dst: .Some(v), .. } {
+                    pending = .Some((v, sentinel, i))
+                } else if !(effect is .Readonly) {
+                    a.mark_dirty(pr, i)
+                }
+            }
+            if op is .Return { .. } | .TailCallTable { .. } && a.dirty_span is .Some(at) {
+                if op is .Return { value: .Some(v) } && a.fact(v).excludes(w) { continue }
+                if reported.insert(i) {
+                    diags.push(mallow.diag.Diag.with_help("E0810", pr.op_spans[i],
+                        "return in '${pr.name}' may violate `on_bail($w) unchanged`",
+                        "${a.cause} at ${at.line}:${at.col} may change external memory. Prove the return value differs from $w"))
+                }
+            }
+        }
+        for ei in outgoing[bi] {
+            let edge = pr.edges[ei]
+            let next = edge.to.idx.to_u64()
+            let path = a.clone()
+            refine_bail_edge(mut path, pr, defs, edge.kind)
+            if pending is .Some((v, sentinel, at)) && path.fact(v) != .Exact(sentinel) {
+                path.mark_dirty(pr, at)
+            }
+            let incoming = bail_destination(pr, edge, live[next], path)
+            if !seen[next] {
+                states[next] = move incoming
+                seen[next] = true
+            } else if !states[next].merge(incoming) { continue }
+            if !queued[next] { work.push(next); queued[next] = true }
+        }
+    }
+}

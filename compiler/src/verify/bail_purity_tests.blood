@@ -1,0 +1,171 @@
+namespace mallow.verify
+
+priv fn purity_report(src: str) -> ModuleVerifyReport {
+    let compiled = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert compiled.diags.is_empty()
+    verify_module(compiled.ir, VerifyConfig.default())
+}
+
+priv fn rejects_purity(src: str) {
+    let report = purity_report(src)
+    assert mallow.diag.has_code(report.diags, "E0810")
+}
+
+test "bail purity allows reads, private slots, scratch arrays and readonly helpers" {
+    let report = purity_report("""
+        readonly proc read(xs:slice<u64>)->u64 {
+            if xs.len == 0 { return 0; }
+            return xs[0];
+        }
+        export readonly proc scratch(xs:slice<u64>)->u64 {
+            slot tmp:[u64; 2];
+            slot local:u64 = read(xs);
+            tmp[0] = local;
+            return tmp[0];
+        }
+        proc bail(xs:slice<u64>)->u64 on_bail(0) unchanged {
+            slot tmp:[u64; 2];
+            tmp[1] = scratch(xs);
+            return 0;
+        }
+        """)
+    assert report.diags.is_empty()
+    assert report.assumptions.any({ s => s.contains("source IR only") })
+}
+
+test "bail purity rejects external stores through slices, pointers, pools and globals" {
+    for src in [
+        "readonly proc f(b:mut slice<u64>) requires b.len > 0 { b[0] = 1; }",
+        "readonly proc f(b:mut slice<u8>) requires b.len >= 4 { store_u32_le(b, 0, u32(7)); }",
+        "layout Cell { n:u64 } readonly proc f(p:mut ptr<Cell>) { p.n = 1; }",
+        "layout Cell { n:u64 } readonly proc f(p:mut pool<Cell>, i:index<u64 in Cell>) { if i < p.len { p[i].n = 1; } }",
+        "global g:[u64; 2]; readonly proc f() { g[0] = 3; }",
+        "global total:u64; readonly proc f() { @total = 1; }",
+        "proc helper() {} readonly proc f() { helper(); }",
+        "extern proc opaque(); readonly proc f() { opaque(); }",
+        "proc helper()->u64 on_bail(0) unchanged { return 0; } readonly proc f() { helper(); }",
+        "readonly proc f() { unsafe { nop; } }"
+    ] { rejects_purity(src) }
+}
+
+test "bail purity includes vector and masked stores" {
+    rejects_purity("""
+        target x86_64(+avx2);
+        readonly proc f(b:mut slice<u8>) requires b.len >= 32 {
+            lease v:v256;
+            vmovdqu v, [b.ptr];
+            vmovdqu [b.ptr], v;
+            vzeroupper;
+        }
+        """)
+    rejects_purity(masked_probe().replace("export proc", "export readonly proc"))
+}
+
+test "bail purity checks the sentinel type and representability before verification" {
+    for (ty, lit) in [("", "0"), ("->f32", "1"), ("->u8", "256"), ("->i8", "128"),
+                      ("->u64", "false"), ("->bool", "2"), ("->u64", "18446744073709551616")] {
+        let c = mallow.ir.compile_to_ir("proc f() $ty on_bail($lit) unchanged {}", .None)
+        assert mallow.diag.has_code(c.diags, "E0810")
+    }
+    for (ty, lit) in [("bool", "false"), ("bool", "true"), ("u8", "0xFF"), ("u64", "18446744073709551615")] {
+        assert purity_report("proc f()->$ty on_bail($lit) unchanged { return $lit; }").diags.is_empty()
+    }
+}
+
+test "bail purity checks every return and points to the first dirty operation" {
+    let prefix = "proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 {\n  b[0] = 1;\n"
+    assert purity_report("$prefix return 1; }").diags.is_empty()
+    let report = purity_report("$prefix  b[0] = 2;\n  if x > 0 { return x; }\n  return 0;\n}")
+    assert report.diags.len() == 2
+    for d in report.diags {
+        assert d.code == "E0810" && (d.line == 4 || d.line == 5)
+        assert d.message.contains("return") && d.help.contains("2:3")
+    }
+    rejects_purity("global g:u64; proc f()->u8 on_bail(0) unchanged { @g = 1; return 256; }")
+    rejects_purity("global g:u64; proc f()->u64 on_bail(1) unchanged { @g = 1; return 1; }")
+    rejects_purity("proc h() {} proc f()->u64 on_bail(0) unchanged { h(); return 0; }")
+    rejects_purity("global g:u64; readonly proc h(x:u64)->u64 { return x; } proc f(x:u64)->u64 on_bail(0) unchanged { @g = 1; return h(x); }")
+}
+
+test "bail purity refines both branch directions and joins SSA arguments at a diamond" {
+    let prefix = "global g:u64; proc f(x:u64, flag:bool)->u64 on_bail(0) unchanged {"
+    for body in [
+        "if x != 0 { @g = 1; return x; } return 0;",
+        "if 0 == x { return 0; } @g = 1; lease y:u64 = x; return y;",
+        "if x == 0 { return 0; } lease y:u64 = 1; if flag { @g = 1; y = x; } return y;"
+    ] { assert purity_report("$prefix $body }").diags.is_empty() }
+    rejects_purity("$prefix lease y:u64 = 0; if flag { @g = 1; y = x; } return y; }")
+    rejects_purity("global g:u64; proc f(x:u64)->u8 on_bail(0) unchanged { if x != 0 { @g = 1; return x; } return 0; }")
+}
+
+test "bail purity composes only the immediate matching call result and preserves prior dirt" {
+    let prefix = """
+        proc attempt(x:u64)->u64 on_bail(0) unchanged { return x; }
+        proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 {
+        """
+    let call = "lease r:u64 = attempt(x);"
+    for body in [
+        "if r == 0 { return 0; } b[0] = x; return 1;",
+        "if r != 0 { b[0] = x; return r; } return r;",
+        "lease y:u64 = r; if 0 == y { return 0; } return r;"
+    ] { assert purity_report("$prefix $call $body }").diags.is_empty() }
+    for body in [
+        "$call return 0;",
+        "$call if r == 1 { return 0; } return 1;",
+        "$call if r == 0 { return r; } return 0;",
+        "b[0] = x; $call if r == 0 { return 0; } return 1;",
+        "$call b[0] = x; if r == 0 { return 0; } return 1;",
+        "$call if x == 0 { return 0; } return 1;"
+    ] { rejects_purity("$prefix $body }") }
+}
+
+test "bail purity direct boolean conditions distinguish true and false sentinels" {
+    for lit in ["false", "true"] {
+        let prefix = "proc h(x:bool)->bool on_bail($lit) unchanged { return x; } proc f(x:bool)->bool on_bail($lit) unchanged { lease r:bool = h(x);"
+        assert purity_report("$prefix if r { return true; } return false; }").diags.is_empty()
+        rejects_purity("$prefix if r { return false; } return true; }")
+    }
+}
+
+test "bail purity reaches a fixed point across loop back edges" {
+    let prefix = "proc f(b:mut slice<u64>, x:u64)->u64 on_bail(0) unchanged requires b.len > 0 { slot tmp:[u64; 1]; lease i:u64 = 0; while i < x {"
+    let suffix = "i += 1; } return 0; }"
+    assert purity_report("$prefix tmp[0] = x; $suffix").diags.is_empty()
+    rejects_purity("$prefix b[0] = x; $suffix")
+    rejects_purity("global g:u64; proc f(x:u64)->u64 on_bail(0) unchanged { lease r:u64 = 1; @g = 1; while r < x { r = 0; } return r; }")
+}
+
+test "bail purity requires every table target and default to be readonly" {
+    let src = """
+        table entries = [one];
+        readonly proc one(x:u64)->u64 { return x; }
+        readonly proc other(x:u64)->u64 { return x; }
+        readonly proc f(x:u64)->u64 { return tailcall entries[x else other](x); }
+        """
+    assert purity_report(src).diags.is_empty()
+    rejects_purity(src.replace("readonly proc one", "proc one"))
+    rejects_purity(src.replace("readonly proc other", "proc other"))
+    rejects_purity(src.replace("readonly proc one", "proc one").replace("readonly proc f(x:u64)->u64", "proc f(x:u64)->u64 on_bail(0) unchanged"))
+}
+
+test "bail purity imports verified exports and checks the defining module" {
+    let root = WorkspaceSource { path: "main.mlw", src: """
+        import "lib.mlw";
+        export proc f(x:u64)->u64 on_bail(0) unchanged {
+            observe();
+            lease r:u64 = attempt(x);
+            if r == 0 { return 0; }
+            return r;
+        }
+        """ }
+    let lib = WorkspaceSource { path: "lib.mlw", src: """
+        export readonly proc observe() {}
+        export proc attempt(x:u64)->u64 on_bail(0) unchanged { return x; }
+        """ }
+    assert check_workspace_sources([root.clone(), lib.clone()], .None).diags.is_empty()
+    for changed in [lib.src.replace("readonly ", ""), lib.src.replace("on_bail(0) unchanged", ""),
+                    lib.src.replace("return x;", "observe(); return x;").replace("observe() {}", "observe() { unsafe { nop; } }")] {
+        let bad = WorkspaceSource { path: "lib.mlw", src: changed.clone() }
+        assert mallow.diag.has_code(check_workspace_sources([root.clone(), bad], .None).diags, "E0810")
+    }
+}

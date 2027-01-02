@@ -239,6 +239,7 @@ pub struct SliceView {
 
 /// One lowered procedure in flat arena-indexed `MwIr` form.
 pub struct IrProc {
+    pub effect: EffectContract = .Unrestricted
     pub cold: bool = false
     pub views: Map<u32, SliceView> = Map.new()
     pub id: u32
@@ -341,7 +342,8 @@ pub fn dump_ir_module(m: IrModule) -> str {
             .Gpu => "gpu"
             .Unsafe => "unsafe"
         }
-        out.push("${exp}${kind_s} proc ${pr.name} [target=${pr.target.name()}")
+        let qualifier = if pr.effect is .Readonly { "readonly " } else { "" }
+        out.push("${exp}${qualifier}${kind_s} proc ${pr.name} [target=${pr.target.name()}")
         if pr.workgroup_size > 0 {
             out.push(", workgroup=${pr.workgroup_size}")
         }
@@ -359,6 +361,7 @@ pub fn dump_ir_module(m: IrModule) -> str {
             }
             out.push("  param v${param.val.idx} ${param.name}: ${param.ty.display()} @ [$loc_s]\n")
         }
+        if pr.effect is .OnBail(w) { out.push("  on_bail($w) unchanged\n") }
         for req in pr.requires_clauses {
             out.push("  requires $req\n")
         }

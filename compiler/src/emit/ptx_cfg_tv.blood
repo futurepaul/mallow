@@ -1,0 +1,211 @@
+namespace mallow.emit
+
+/// One PXT1 witness per certified .entry. The PTX backend gives every
+/// value its own register name. Only the PC hints come from emission.
+pub struct PtxCfgReport {
+    pub wire: Vec<u8> = []
+    pub coverage: mallow.verify.TvCoverageReport = mallow.verify.TvCoverageReport {}
+}
+
+priv fn ptx_cfg_skip(pr: mallow.ir.IrProc, elided: Set<u64>) -> str {
+    if pr.has_unsafe_block { return "unsafe" }
+    for v in pr.vals {
+        if v.ty is .Prim(.F16 | .I8 | .I16) { return "half or narrow signed value" }
+    }
+    for i in 0..pr.ops.len() {
+        match pr.ops[i] {
+            .CheckAssert { is_static, .. } if !is_static && !elided.contains(i) => return "runtime guard"
+            .InlineAsm { .. } => return "inline assembly"
+            .LoadLe { .. } | .UnpackF16x2 { .. } => return "packed access"
+            .Call { callee, .. } if mallow.ir.atomic_arity(callee).is_some() => return "atomic operation"
+            .Call { callee, .. } if callee == "min_u64" || callee == "max_u64" => return "64-bit min/max"
+            .UnOp { op: .Neg, dst, .. } if !pr.vals[dst.idx.to_u64()].ty.is_float() => return "integer negation"
+            .UnOp { op: .BitNot, dst, .. } if mallow.isa.ptx_type_for_ir(pr.vals[dst.idx.to_u64()].ty) is .U64 | .S64 => return "64-bit bit operation"
+            .BinOp { dst, op, .. } => {
+                let t = mallow.isa.ptx_type_for_ir(pr.vals[dst.idx.to_u64()].ty)
+                if t is .U64 | .S64 && op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Div | .Rem {
+                    return "64-bit shift, bit operation or division"
+                }
+                if t is .S32 && op is .Shr | .Div | .Rem { return "signed shift or division" }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+priv fn ptx_cfg_mem(mut out: Vec<u8>, write: bool, reg: u32, base: u32, index: u32,
+    stride: u32, offset: u32, ty: str, slot: str = "", streaming: bool = false) {
+    out.push(if write { CFG_TV_OP_STORE } else { CFG_TV_OP_LOAD })
+    out.push_u32_le(2 * reg)
+    out.push_u32_le(2 * base)
+    out.push_u32_le(2 * index)
+    out.push_u32_le(stride)
+    out.push_u32_le(offset)
+    cfg_name(mut out, if !slot.is_empty() { "shared" } else if streaming { "global.cs" } else { "global" })
+    cfg_name(mut out, ty)
+    if !slot.is_empty() { cfg_name(mut out, slot) }
+}
+
+priv fn ptx_cfg_call(mut out: Vec<u8>, callee: str, d: u32, args: Vec<u32>) {
+    out.push(CFG_TV_OP_CALL)
+    cfg_name(mut out, callee)
+    out.push_u32_le(2 * d)
+    cfg_ids(mut out, args)
+}
+
+priv fn ptx_cfg_op(mut out: Vec<u8>, pr: mallow.ir.IrProc, op: mallow.ir.IrOp) -> bool {
+    match op {
+        .Return { .. } | .CheckAssert { .. } => out.push(CFG_TV_OP_NOP)
+        .Const { dst, value, .. } => {
+            out.push(CFG_TV_OP_CONST)
+            out.push_u32_le(2 * dst.idx)
+            out.push_u64_le(value.to_u64())
+        }
+        .Cast { dst, src, .. } | .Copy { dst, src } => {
+            out.push(if op is .Cast { .. } { CFG_TV_OP_CAST } else { CFG_TV_OP_COPY })
+            out.push_u32_le(2 * dst.idx)
+            out.push_u32_le(2 * src.idx)
+        }
+        .UnOp { dst, op: uop, operand } => {
+            out.push(CFG_TV_OP_UNOP)
+            out.push_u32_le(2 * dst.idx)
+            out.push_u32_le(2 * operand.idx)
+            out.push(if uop is .Not { CFG_TV_UN_NOT } else if uop is .BitNot { CFG_TV_UN_BIT_NOT } else { CFG_TV_UN_NEG })
+        }
+        .BinOp { dst, op: bop, lhs, rhs } => {
+            out.push(CFG_TV_OP_BINOP)
+            out.push_u32_le(2 * dst.idx)
+            out.push_u32_le(2 * lhs.idx)
+            out.push_u32_le(2 * rhs.idx)
+            out.push(cfg_bin(bop))
+        }
+        .Select { dst, cond, true_val, false_val } => {
+            out.push(CFG_TV_OP_SELECT)
+            out.push_u32_le(2 * dst.idx)
+            out.push_u32_le(2 * cond.idx)
+            out.push_u32_le(2 * true_val.idx)
+            out.push_u32_le(2 * false_val.idx)
+        }
+        .LoadLayoutField { dst, base, layout_name, field, offset } => {
+            if layout_name == "fat_handle" && field == "len" {
+                out.push(CFG_TV_OP_RAW_COPY)
+                out.push_u32_le(2 * dst.idx)
+                out.push_u32_le(2 * base.idx + 1)
+            } else if layout_name == "u32x4" {
+                out.push(CFG_TV_OP_SIMD_TO_GPR)
+                out.push_u32_le(2 * dst.idx)
+                out.push_u32_le(2 * base.idx)
+                out.push_u32_le(offset / 4)
+            } else if layout_name == "f32x4" { out.push(CFG_TV_OP_NOP) }
+            else { ptx_cfg_call(mut out, "$layout_name.$field", dst.idx, []) }
+        }
+        .LoadSlice { dst: reg, base, index, elem_size: size } | .StoreSlice { base, index, val: reg, elem_size: size } => {
+            let .Buffer { elem_label, elem_size, .. } = pr.vals[base.idx.to_u64()].ty else { return false }
+            let stride = if size == 0 { elem_size } else { size }
+            let t = ptx_elem_type_for_label(elem_label, stride)
+            if t is .F16 | .Pred { return false }
+            ptx_cfg_mem(mut out, op is .StoreSlice { .. }, reg.idx, base.idx, index.idx, stride, 0, t.ptx_suffix())
+        }
+        .LoadPoolField { dst: reg, pool, index, offset, .. } | .StorePoolField { pool, index, val: reg, offset, .. } => {
+            let .Buffer { elem_size, .. } = pr.vals[pool.idx.to_u64()].ty else { return false }
+            let t = mallow.isa.ptx_type_for_ir(pr.vals[reg.idx.to_u64()].ty)
+            ptx_cfg_mem(mut out, op is .StorePoolField { .. }, reg.idx, pool.idx, index.idx, elem_size, offset, t.ptx_suffix())
+        }
+        .SlotArrLoad { dst: reg, slot, index } | .SlotArrStore { slot, index, val: reg } => {
+            let sl = pr.slots[slot.idx.to_u64()]
+            let .Array { elem_label, elem_size, .. } = sl.ty else { return false }
+            let t = ptx_elem_type_for_label(elem_label, elem_size)
+            if t is .F16 | .Pred { return false }
+            ptx_cfg_mem(mut out, op is .SlotArrStore { .. }, reg.idx, 0, index.idx, elem_size, 0, t.ptx_suffix(), sl.name)
+        }
+        .VecLoad4 { dst: reg, buf, index, .. } | .VecStore4 { buf, index, val: reg } => {
+            let .Buffer { elem_size, .. } = pr.vals[buf.idx.to_u64()].ty else { return false }
+            let t = mallow.isa.ptx_type_for_ir(pr.vals[reg.idx.to_u64()].ty)
+            let cs = if op is .VecLoad4 { streaming, .. } { streaming } else { false }
+            ptx_cfg_mem(mut out, op is .VecStore4 { .. }, reg.idx, buf.idx, index.idx, elem_size, 0, t.ptx_suffix(), "", cs)
+        }
+        .WarpShflDown { dst, val, delta } => ptx_cfg_call(mut out, "warp_shfl_down", dst.idx, [2 * val.idx, 2 * delta.idx])
+        .Barrier => {
+            out.push(CFG_TV_OP_CALL)
+            cfg_name(mut out, "barrier")
+        }
+        .Call { dst: .Some(d), callee, args } => {
+            let t = mallow.isa.ptx_type_for_ir(pr.vals[d.idx.to_u64()].ty)
+            if mallow.ir.shared_row_slot(callee) is .Some((load, slot)) {
+                let ty = if load == "ld_shared_v4_u32" { "v4.u32" } else { "ldmatrix" }
+                ptx_cfg_mem(mut out, false, d.idx, 0, args[0].idx, 4, 0, ty, pr.slots[slot.to_u64()].name)
+            } else if t.is_float() || (t.is_vec4() && mallow.ir.mma_fragment(callee).is_none()) {
+                out.push(CFG_TV_OP_NOP)
+            } else {
+                ptx_cfg_call(mut out, callee, d.idx, args.map { arg => 2 * arg.idx })
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn ptx_cfg_word(pr: mallow.ir.IrProc, v: mallow.ir.ValId) -> bool {
+    let t = mallow.isa.ptx_type_for_ir(pr.vals[v.idx.to_u64()].ty)
+    !t.is_vec4() && !t.is_float()
+}
+
+priv fn ptx_cfg_edge(mut out: Vec<u8>, pr: mallow.ir.IrProc, e: mallow.ir.IrEdge) {
+    let ps = pr.blocks[e.to.idx.to_u64()].params
+    out.push_u32_le(e.to.idx)
+    out.push_u32_le(ps.filter({ v => ptx_cfg_word(pr, v) }).len().to_u32())
+    for i in 0..ps.len() {
+        if !ptx_cfg_word(pr, ps[i]) { continue }
+        out.push_u32_le(2 * ps[i].idx)
+        out.push_u32_le(2 * e.args[i].idx)
+    }
+}
+
+priv fn ptx_cfg_report(mut report: PtxCfgReport, pr: mallow.ir.IrProc, elided: Set<u64>, starts: Vec<u32>, ends: Vec<u32>) {
+    let reason = ptx_cfg_skip(pr, elided)
+    if !reason.is_empty() { report.coverage.skip(pr.name, pr.span.line, reason); return }
+    let out: Vec<u8> = []
+    out.push_u32_le(CFG_TV_PTX_MAGIC)
+    cfg_name(mut out, pr.name)
+    out.push_u32_le(pr.vals.len().to_u32())
+    for v in pr.vals {
+        cfg_name(mut out, if v.ty.is_fat_handle() { "buffer" } else { mallow.isa.ptx_type_for_ir(v.ty).ptx_suffix() })
+    }
+    out.push_u32_le(pr.abi_params.len().to_u32())
+    for arg in pr.abi_params {
+        out.push_u32_le(2 * arg.val.idx)
+        cfg_name(mut out, arg.name)
+    }
+    out.push_u32_le(pr.blocks.len().to_u32())
+    for bi in 0..pr.blocks.len() {
+        let b = pr.blocks[bi]
+        out.push_u32_le(starts[bi])
+        cfg_ids(mut out, b.params.filter({ v => ptx_cfg_word(pr, v) }).map { v => 2 * v.idx })
+        out.push_u32_le(b.op_len)
+        let returned = false
+        for oi in b.op_start.to_u64()..(b.op_start + b.op_len).to_u64() {
+            out.push_u32_le(ends[oi])
+            if !ptx_cfg_op(mut out, pr, pr.ops[oi]) {
+                report.coverage.skip(pr.name, pr.span.line, "extended PTX operation")
+                return
+            }
+            if pr.ops[oi] is .Return { .. } { returned = true }
+        }
+        let edges = pr.edges.filter { e => e.from.idx.to_u64() == bi }
+        if returned { out.push(CFG_TV_EXIT_VOID) }
+        else if edges.len() == 1 {
+            out.push(CFG_TV_EXIT_BR)
+            ptx_cfg_edge(mut out, pr, edges[0])
+        } else if edges.len() == 2 {
+            let (t, f) = if edges[0].kind is .CondTrue(_) { (0u64, 1u64) } else { (1u64, 0u64) }
+            let .CondTrue(c) = edges[t].kind else { out.push(CFG_TV_EXIT_UNREACHABLE); continue }
+            out.push(CFG_TV_EXIT_COND_BR)
+            out.push_u32_le(2 * c.idx)
+            ptx_cfg_edge(mut out, pr, edges[t])
+            ptx_cfg_edge(mut out, pr, edges[f])
+        } else { out.push(CFG_TV_EXIT_UNREACHABLE) }
+    }
+    report.wire = move out
+    report.coverage.compared(pr.name)
+}

@@ -70,7 +70,7 @@ fi
 # Lake's static.export facet uses the pinned llvm-ar and the library's
 # native objects only. The generator and all audits belong to separate targets.
 export LEAN_NUM_THREADS=2
-lake build MallowCert LeanSpecDemo MallowCert.Arm64.CfgTvFfi MallowCert.X86.CfgTvFfi X86CfgTvAudit MallowCert.Wasm.CfgTvFfi WasmCfgTvAudit Audit Arm64Audit WasmAudit PtxAudit LangAudit CoreAudit SpirvAudit MetalAudit WgslAudit SeccompAudit GuardAudit mw-gen-blood
+lake build MallowCert LeanSpecDemo MallowCert.Arm64.CfgTvFfi MallowCert.X86.CfgTvFfi X86CfgTvAudit MallowCert.Wasm.CfgTvFfi WasmCfgTvAudit MallowCert.Ptx.CfgTvFfi PtxCfgTvAudit Audit Arm64Audit WasmAudit PtxAudit LangAudit CoreAudit SpirvAudit MetalAudit WgslAudit SeccompAudit GuardAudit mw-gen-blood
 lake env lean --run MallowCert/LangAudit.lean
 lake exe mw-gen-blood --check
 echo "mw-gen-blood --check passed"

@@ -6,6 +6,7 @@ namespace MallowCert.CfgTvWire
 def x86Magic : UInt32 := 0x31543658 -- X6T1
 def armMagic : UInt32 := 0x31543641 -- A6T1
 def wasmMagic : UInt32 := 0x31543357 -- W3T1
+def ptxMagic : UInt32 := 0x31545850 -- PXT1
 def homeAbsent : UInt32 := 0xffffffff
 def homeImm : UInt32 := 0xfffffffe
 def noResult : UInt32 := 0xffffffff

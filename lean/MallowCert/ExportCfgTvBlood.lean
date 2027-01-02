@@ -13,6 +13,7 @@ def exportCfgTvBlood : String :=
     ("CFG_TV_X86_MAGIC", x86Magic),
     ("CFG_TV_ARM_MAGIC", armMagic),
     ("CFG_TV_WASM_MAGIC", wasmMagic),
+    ("CFG_TV_PTX_MAGIC", ptxMagic),
     ("CFG_TV_HOME_ABSENT", homeAbsent),
     ("CFG_TV_HOME_IMM", homeImm),
     ("CFG_TV_NO_RESULT", noResult),

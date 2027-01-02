@@ -9,6 +9,7 @@ extern void lean_initialize_runtime_module(void);
 // Lean.Shell.Internal.setThreadStackSize in the pinned 4.37 runtime.
 extern lean_obj_res lean_internal_set_thread_stack_size(size_t bytes);
 extern lean_obj_res initialize_mallow_x2dcert_MallowCert(uint8_t builtin);
+extern lean_obj_res initialize_mallow_x2dcert_MallowCert_Ptx_CfgTvFfi(uint8_t builtin);
 extern lean_obj_res initialize_mallow_x2dcert_MallowCert_Spirv_Ffi(uint8_t builtin);
 extern lean_obj_res initialize_mallow_x2dcert_MallowCert_Metal_Ffi(uint8_t builtin);
 extern lean_obj_res initialize_mallow_x2dcert_MallowCert_Wgsl_Ffi(uint8_t builtin);
@@ -72,6 +73,7 @@ static void init_checker(void) {
     lean_initialize_runtime_module();
     lean_obj_res (*modules[])(uint8_t) = {
         initialize_mallow_x2dcert_MallowCert,
+        initialize_mallow_x2dcert_MallowCert_Ptx_CfgTvFfi,
         initialize_mallow_x2dcert_MallowCert_Spirv_Ffi,
         initialize_mallow_x2dcert_MallowCert_Metal_Ffi,
         initialize_mallow_x2dcert_MallowCert_Wgsl_Ffi
@@ -264,9 +266,9 @@ uint64_t mw_cert_decode_mach_stream(const uint8_t *data, size_t len) {
 typedef uint32_t tv_check(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg);
 typedef lean_obj_res tv_explain(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg);
 extern tv_check mw_lean_check_x86_cfg_tv, mw_lean_check_arm64_cfg_tv,
-    mw_lean_check_wasm_cfg_tv;
+    mw_lean_check_wasm_cfg_tv, mw_lean_check_ptx_cfg_tv;
 extern tv_explain mw_lean_explain_x86_cfg_tv, mw_lean_explain_arm64_cfg_tv,
-    mw_lean_explain_wasm_cfg_tv;
+    mw_lean_explain_wasm_cfg_tv, mw_lean_explain_ptx_cfg_tv;
 
 static uint32_t check_tv(tv_check *check, tv_explain *explain, const char *missing,
                          const uint8_t *tv, size_t tv_len, const uint8_t *policy, size_t policy_len,
@@ -301,6 +303,14 @@ uint32_t mw_cert_check_wasm_cfg_tv(const uint8_t *tv, size_t tv_len,
                                     const uint8_t *wire, size_t wire_len,
                                     const uint8_t *object, size_t object_len) {
     return check_tv(mw_lean_check_wasm_cfg_tv, mw_lean_explain_wasm_cfg_tv, "missing W3T1",
+                    tv, tv_len, policy, policy_len, wire, wire_len, object, object_len);
+}
+
+uint32_t mw_cert_check_ptx_cfg_tv(const uint8_t *tv, size_t tv_len,
+                                    const uint8_t *policy, size_t policy_len,
+                                    const uint8_t *wire, size_t wire_len,
+                                    const uint8_t *object, size_t object_len) {
+    return check_tv(mw_lean_check_ptx_cfg_tv, mw_lean_explain_ptx_cfg_tv, "missing PXT1",
                     tv, tv_len, policy, policy_len, wire, wire_len, object, object_len);
 }
 

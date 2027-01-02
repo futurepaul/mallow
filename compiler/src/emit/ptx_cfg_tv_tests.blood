@@ -1,0 +1,89 @@
+namespace mallow.emit
+
+priv fn pxt_checked(a: PtxArtifact) needs { mallow.verify.MwCert } {
+    assert a.cfg.coverage.summary() == "tv: compared 1/1 procs"
+    assert a.cfg.coverage.skipped.is_empty()
+    assert mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx) is .Ok
+    assert mallow.verify.check_ptx_cfg_tv_inproc(a.cfg.wire, a.policy, a.cert, a.ptx) is .Ok
+}
+
+test "PTX CFG-TV compares loops, scalar words, barriers, shared memory, floats and v4" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for path in ["../skills/mallow/examples/gpu_add.mlw", "../benchmarks/ptx_pingpong/tile_2barrier.mlw",
+            "../benchmarks/ptx_pingpong/tile_1barrier_pingpong.mlw", "../benchmarks/bgrep/bgrep_ptx.mlw"] {
+            pxt_checked(gpu_artifact(std.sys.Fs.read_text(path)?))
+        }
+        pxt_checked(gpu_artifact(copy_source()))
+        pxt_checked(gpu_artifact(mma_k16_source()))
+        pxt_checked(gpu_artifact(mma_k32_source()))
+    }
+}
+
+priv fn pxt_probe() -> PtxArtifact {
+    gpu_artifact("""
+        target ptx;
+        gpu proc probe(dst: mut buffer<u32>, x: u32) workgroup(32) {
+          lease tid: u32 = local_id.x;
+          if tid == 0 {
+            if dst.len >= 2 {
+              lease y: u32 = x + 17;
+              if x < 41 {
+                dst[0] = y;
+              }
+            }
+          }
+          barrier();
+        }
+        """)
+}
+
+// Rebuild PTC1 for the changed bytes. Otherwise ordinary byte equality
+// would reject before CFG-TV ever got a chance to compare the programs.
+test "PTX CFG-TV rejects six safety-valid mutations of scalar values, branches, addresses, stores and barriers" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = pxt_probe()
+        pxt_checked(a)
+        let changes: Vec<(str, str)> = [
+            ("add.u32 ", "sub.u32 "),
+            ("setp.lt.u64 ", "setp.ge.u64 "),
+            (", 17;", ", 19;"),
+            (", 0;\n    mul.lo.u64 ", ", 1;\n    mul.lo.u64 "),
+            ("st.global.u32 [%_a0], %r13;", "st.global.u32 [%_a0], %r1;"),
+            ("bar.sync 0;", "mov.u32 %_t0, 0;"),
+        ]
+        for (from, to) in changes {
+            let text = a.ptx.replace(from, to)
+            assert text != a.ptx
+            let cert = encode_ptx_cert(text)
+            assert mallow.verify.check_ptx_inproc(a.policy, cert, text) is .Ok
+            let status = mallow.verify.check_ptx_cfg_tv_inproc(a.cfg.wire, a.policy, cert, text)
+            assert status is .Rejected
+            assert mallow.verify.mach_check_error(status).contains("PTX CFG-TV")
+        }
+    }
+}
+
+test "PTX CFG-TV fails closed on missing, malformed and trailing witness bytes" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = pxt_probe()
+        let tv = a.cfg.wire.clone()
+        assert mallow.verify.check_ptx_artifact_inproc([], a.cfg.coverage, a.policy, a.cert, a.ptx) is .ParseError
+        assert mallow.verify.check_ptx_cfg_tv_inproc(tv[..tv.len()-1], a.policy, a.cert, a.ptx) is .ParseError
+        tv.push(0)
+        assert mallow.verify.check_ptx_cfg_tv_inproc(tv, a.policy, a.cert, a.ptx) is .ParseError
+        tv = a.cfg.wire.clone()
+        tv[0] = 0
+        assert mallow.verify.check_ptx_cfg_tv_inproc(tv, a.policy, a.cert, a.ptx) is .ParseError
+    }
+}
+
+test "PTX CFG-TV reports atomic kernels as skipped while retaining safety certification" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = gpu_artifact(compact_source())
+        assert a.cfg.coverage.checked.is_empty() && a.cfg.wire.is_empty()
+        assert a.cfg.coverage.missing(["compact"], false).len() == 1
+        assert a.cfg.coverage.missing([], true).len() == 1
+        assert mallow.verify.check_ptx_artifact_inproc(a.cfg.wire, a.cfg.coverage, a.policy, a.cert, a.ptx) is .Ok
+        assert mallow.verify.check_ptx_artifact_inproc(a.cfg.wire, a.cfg.coverage, a.policy, a.cert, " ${a.ptx}") is .Rejected
+    }
+}

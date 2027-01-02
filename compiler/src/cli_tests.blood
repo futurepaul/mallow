@@ -474,7 +474,14 @@ test "CLI says which procs Lean compared with their source and can require it" {
             assert run_cli(bin, ["check", "--require-tv-all", "--target", target.clone(), empty.clone()], 1)?.stderr.contains("holds no safe procedure")
         }
         let gpu = "../tests/corpus/gpu_swiglu_f32x4.mlw"
-        assert run_cli(bin, ["check", "--require-tv-all", "--target", "ptx", gpu], 1)?.stderr.contains("no comparison for ptx yet")
+        let checked_gpu = run_cli(bin, ["check", "--require-tv-all", "--tv-report", "--assumptions", "--target", "ptx", gpu.clone()], 0)?
+        assert checked_gpu.stdout.contains("tv: compared 1/1 procs") && !checked_gpu.stdout.contains("uncompared-tv:")
+        let ptx = "$dir/kernel.ptx"
+        let built_gpu = isolated_build(bin, ["--emit", "ptx", "--require-tv", "swiglu_f32x4", "--assumptions", "-o", ptx.clone(), gpu.clone()], 0)?
+        assert built_gpu.stderr.contains("tv: compared 1/1 procs") && !built_gpu.stderr.contains("uncompared-tv:")
+        let verified_gpu = run_cli(bin, ["verify", ptx.clone(), "--against", gpu.clone(), "--require-tv-all", "--tv-report", "--assumptions"], 0)?
+        assert verified_gpu.stdout.contains("tv compared: proc 'swiglu_f32x4'")
+        assert run_cli(bin, ["verify", ptx, "--against", gpu, "--require-tv", "absent"], 1)?.stderr.contains("no safe procedure")
     }
 }
 
@@ -537,7 +544,7 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
         let wait = run_cli(bin, ["check", "--assumptions", "../tests/corpus/c_ok.mlw"], 0)?
         assert wait.stdout.contains("io_reclaim assumes external completion") && !wait.stdout.contains("assumptions: none")
         let launch = run_cli(bin, ["check", "--assumptions", "--target", "ptx", "../tests/corpus/gpu_swiglu_f32x4.mlw"], 0)?
-        assert launch.stdout.contains("assumptions: no unsafe or external code (0 trust boundaries)\nuncompared-tv: 1/1 procs in ../tests/corpus/gpu_swiglu_f32x4.mlw: Lean did not run, and has no comparison for ptx yet\nlaunch preconditions (3):")
+        assert launch.stdout.contains("assumptions: no unsafe or external code (0 trust boundaries)\nuncompared-tv: 1/1 procs in ../tests/corpus/gpu_swiglu_f32x4.mlw: Lean did not run; pass --certify-inproc to compare the object with the source\nlaunch preconditions (3):")
         assert !launch.stdout.contains("assumptions: none")
         assert launch.stdout.contains("requires_align16")
         let cases: Vec<(str,str)> = [("x86_64","elf"), ("arm64","elf"), ("arm64","macho"), ("wasm32","wasm"), ("ptx","ptx")]
